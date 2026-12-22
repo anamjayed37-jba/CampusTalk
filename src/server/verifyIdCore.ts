@@ -45,14 +45,8 @@ export function maskStudentId(rawId: string): string {
 
 export function hasValidImageMagicBytes(base64: string, mimeType: string): boolean {
   try {
-    const sample = base64.replace(/\s+/g, '').slice(0, 32);
-    const padded = sample.slice(0, Math.floor(sample.length / 4) * 4);
-    const binary = atob(padded);
-    if (binary.length < 12) return false;
-    const head = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) {
-      head[i] = binary.charCodeAt(i);
-    }
+    const head = Buffer.from(base64.slice(0, 32), 'base64');
+    if (head.length < 12) return false;
     if (mimeType === 'image/jpeg') {
       return head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff;
     }
@@ -65,9 +59,10 @@ export function hasValidImageMagicBytes(base64: string, mimeType: string): boole
       );
     }
     if (mimeType === 'image/webp') {
-      const riff = String.fromCharCode(head[0], head[1], head[2], head[3]);
-      const webp = String.fromCharCode(head[8], head[9], head[10], head[11]);
-      return riff === 'RIFF' && webp === 'WEBP';
+      return (
+        head.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        head.subarray(8, 12).toString('ascii') === 'WEBP'
+      );
     }
     return false;
   } catch {
@@ -75,29 +70,15 @@ export function hasValidImageMagicBytes(base64: string, mimeType: string): boole
   }
 }
 
-function readProcessEnv(name: string): string | undefined {
-  if (typeof process !== 'undefined' && process.env) {
-    return process.env[name];
-  }
-  return undefined;
-}
-
-function getAllowedHostnames(extraOverrides?: {
-  appUrl?: string;
-  allowedOrigins?: string;
-}): Set<string> {
+function getAllowedHostnames(): Set<string> {
   const hosts = new Set<string>(['localhost', '127.0.0.1']);
-  const vercelUrl = readProcessEnv('VERCEL_URL');
-  const vercelBranchUrl = readProcessEnv('VERCEL_BRANCH_URL');
   const envUrls = [
-    extraOverrides?.appUrl,
-    readProcessEnv('APP_URL'),
-    readProcessEnv('URL'),
-    readProcessEnv('DEPLOY_PRIME_URL'),
-    readProcessEnv('CF_PAGES_URL'),
-    vercelUrl ? `https://${vercelUrl}` : '',
-    vercelBranchUrl ? `https://${vercelBranchUrl}` : '',
-    readProcessEnv('RENDER_EXTERNAL_URL'),
+    process.env.APP_URL,
+    process.env.URL,
+    process.env.DEPLOY_PRIME_URL,
+    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : '',
+    process.env.VERCEL_BRANCH_URL ? `https://${process.env.VERCEL_BRANCH_URL}` : '',
+    process.env.RENDER_EXTERNAL_URL,
   ];
   for (const raw of envUrls) {
     if (!raw) continue;
@@ -109,7 +90,7 @@ function getAllowedHostnames(extraOverrides?: {
       // ignore invalid env url
     }
   }
-  const extra = [readProcessEnv('ALLOWED_ORIGINS') || '', extraOverrides?.allowedOrigins || ''].join(',');
+  const extra = process.env.ALLOWED_ORIGINS || '';
   for (const part of extra.split(',')) {
     const trimmed = part.trim();
     if (!trimmed) continue;
@@ -127,8 +108,7 @@ function getAllowedHostnames(extraOverrides?: {
 export function isOriginAllowed(
   originHeader: string | undefined,
   hostHeader: string | undefined,
-  forwardedHostHeader?: string | undefined,
-  envOverrides?: { appUrl?: string; allowedOrigins?: string }
+  forwardedHostHeader?: string | undefined
 ): boolean {
   if (!originHeader) return true; // non-browser calls / health checks
   try {
@@ -142,7 +122,7 @@ export function isOriginAllowed(
     if (fwdHost && originHost === fwdHost) return true;
     if (directHost && originHost === directHost) return true;
 
-    const allowlist = getAllowedHostnames(envOverrides);
+    const allowlist = getAllowedHostnames();
     return allowlist.has(originHost) || allowlist.has(originHostname);
   } catch {
     return false;
@@ -158,10 +138,8 @@ export async function verifyStudentIdRequest(params: {
   imageBase64: unknown;
   mimeType: unknown;
   clientIp: string;
-  apiKey?: string;
 }): Promise<VerifyIdOutcome> {
-  const { imageBase64, mimeType, clientIp, apiKey } = params;
-  const resolvedApiKey = (apiKey || readProcessEnv('GEMINI_API_KEY') || '').trim();
+  const { imageBase64, mimeType, clientIp } = params;
 
   if (!sharedVerifyLimiter.allow(`verify:${clientIp}`, 15, 10 * 60_000)) {
     return {
@@ -181,7 +159,7 @@ export async function verifyStudentIdRequest(params: {
     };
   }
 
-  if (!resolvedApiKey) {
+  if (!process.env.GEMINI_API_KEY) {
     return {
       status: 503,
       body: {
@@ -222,7 +200,7 @@ export async function verifyStudentIdRequest(params: {
   activeVerifyCount += 1;
   try {
     const ai = new GoogleGenAI({
-      apiKey: resolvedApiKey,
+      apiKey: process.env.GEMINI_API_KEY,
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     });
 
