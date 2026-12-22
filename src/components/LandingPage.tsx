@@ -22,7 +22,6 @@ import { DirectoryModal, UniversityDetailModal } from './UniversityModal';
 
 interface LandingPageProps {
   onStartJoin: () => void;
-  onGoLogin: () => void;
   isAuthenticated: boolean;
   onEnterApp: () => void;
 }
@@ -31,7 +30,6 @@ type UniFilter = 'all' | 'Public' | 'Private';
 
 export const LandingPage: React.FC<LandingPageProps> = ({
   onStartJoin,
-  onGoLogin,
   isAuthenticated,
   onEnterApp,
 }) => {
@@ -90,9 +88,9 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       {/* Intentionally minimal landing entry — no top multi-link header as requested */}
       <main className="flex-1">
         {/* Hero Section */}
-        <section className="max-w-[1240px] mx-auto px-5 sm:px-7 pt-8 sm:pt-12 pb-16 sm:pb-24">
+        <section className="max-w-[1240px] mx-auto px-4 sm:px-7 pt-5 sm:pt-12 pb-14 sm:pb-24">
           {/* Minimal wordmark row without navigation links */}
-          <div className="flex items-center justify-between gap-4 mb-10 sm:mb-14">
+          <div className="flex items-center justify-between gap-4 mb-7 sm:mb-12">
             <div className="flex items-center gap-2.5 font-display font-extrabold text-[22px] tracking-tight whitespace-nowrap shrink-0">
               <span className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#9278ff] to-[#54b8ff] flex items-center justify-center shadow-[0_8px_25px_rgba(111,105,255,0.35)]">
                 <MessageSquare className="w-4 h-4 text-white" />
@@ -103,23 +101,23 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             </div>
 
             <button
-              onClick={isAuthenticated ? onEnterApp : onGoLogin}
-              className="px-4 py-2 rounded-xl text-xs sm:text-sm font-bold text-[#e6eaff] bg-white/[0.06] border border-white/12 hover:bg-white/12 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              onClick={primaryAction}
+              className="px-4 py-2.5 rounded-xl text-sm font-bold text-[#e6eaff] bg-white/[0.08] border border-white/15 hover:bg-white/14 transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
-              {isAuthenticated ? 'Open App →' : 'Log in'}
+              {isAuthenticated ? 'Open App →' : 'Scan ID →'}
             </button>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-[1.05fr_0.95fr] items-center gap-12 lg:gap-10">
+          <div className="grid grid-cols-1 lg:grid-cols-[0.95fr_1.05fr] items-center gap-9 lg:gap-12">
             <div className="max-w-[630px]">
-              <p className="inline-flex items-center gap-2.5 text-xs font-semibold text-[#b9aaff] tracking-wide mb-5">
+              <p className="inline-flex items-center gap-2.5 text-sm font-semibold text-[#b9aaff] tracking-wide mb-4">
                 <span className="w-6 h-px bg-[#9278ff]" aria-hidden="true" />
                 A new kind of campus connection
               </p>
 
               <h1
-                className="font-display font-extrabold text-[#f5f7ff] tracking-[-1.6px] leading-[1.04] mb-6"
-                style={{ fontSize: 'clamp(40px, 5.6vw, 72px)', textWrap: 'balance' }}
+                className="font-display font-extrabold text-[#f5f7ff] tracking-[-1.2px] leading-[1.06] mb-5"
+                style={{ fontSize: 'clamp(36px, 6vw, 68px)', textWrap: 'balance' }}
               >
                 Your campus.
                 <br />
@@ -128,174 +126,199 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 <span className="ct-grad-text">A little less ordinary.</span>
               </h1>
 
-              <p className="text-base sm:text-[17px] text-[#bdc7df] leading-[1.75] max-w-[580px] mb-8">
-                A student-powered space to meet new people, find your kind of conversation, and discover campus communities across Bangladesh. Come as yourself — show only the nickname you choose.
+              <p className="text-[15.5px] sm:text-[17px] text-[#c8d2e8] leading-[1.7] max-w-[580px] mb-7">
+                A student-verified space to meet new people, join anonymous university discussion forums, and build real friendships across Bangladesh. No email, no password, no login — just scan your Student ID card and step right in.
               </p>
 
-              <div className="flex flex-wrap items-center gap-3 mb-7">
+              <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-3 mb-7">
                 <button
                   onClick={primaryAction}
-                  className="ct-btn-primary inline-flex items-center gap-2 px-6 py-3.5 rounded-2xl text-sm font-bold cursor-pointer whitespace-nowrap"
+                  className="ct-btn-primary inline-flex items-center justify-center gap-2 px-6 py-4 sm:py-3.5 rounded-2xl text-[15px] font-bold cursor-pointer whitespace-nowrap"
                 >
-                  <span>{isAuthenticated ? 'Enter CampusTalk' : 'Join CampusTalk'}</span>
+                  <span>{isAuthenticated ? 'Enter CampusTalk' : 'Scan ID & Enter'}</span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
                 <button
                   onClick={() => setDirectoryOpen(true)}
-                  className="inline-flex items-center gap-2 px-5 py-3.5 rounded-2xl text-sm font-bold text-[#e6eaff] bg-white/[0.05] border border-white/12 hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center justify-center gap-2 px-5 py-4 sm:py-3.5 rounded-2xl text-[15px] font-bold text-[#e6eaff] bg-white/[0.06] border border-white/14 hover:bg-white/12 transition-colors cursor-pointer whitespace-nowrap"
                 >
                   <span>Explore universities</span>
                 </button>
               </div>
 
-              <div className="flex items-center gap-3 text-xs text-[#bdc7df] mb-9">
-                <div className="flex -space-x-2">
+              <div className="flex items-center gap-3 text-sm text-[#c6d0e8] mb-8">
+                <div className="flex -space-x-2 shrink-0">
                   {['#9076ff', '#54b8ff', '#6ee7c2', '#ff8eb2'].map((c, idx) => (
                     <span
                       key={c}
-                      className="w-7 h-7 rounded-full border-2 border-[#090f1f] flex items-center justify-center text-[10px] font-bold text-[#090f1f]"
+                      className="w-8 h-8 rounded-full border-2 border-[#090f1f] flex items-center justify-center text-xs font-bold text-[#090f1f]"
                       style={{ background: c }}
                     >
                       {['D', 'B', 'N', 'J'][idx]}
                     </span>
                   ))}
                 </div>
-                <span>One verified student community · Many campuses · Real conversations</span>
+                <span>Verified students · All Bangladesh campuses · Anonymous</span>
               </div>
 
-              <div className="grid grid-cols-3 gap-6 max-w-md pt-6 border-t border-white/10">
+              <div className="grid grid-cols-3 gap-4 sm:gap-6 max-w-md pt-5 border-t border-white/10">
                 <div>
-                  <div className="font-display font-extrabold text-xl sm:text-2xl text-white tabular-nums">1 : 1</div>
-                  <div className="text-[11px] text-[#a9b5ce] mt-0.5">Anonymous chats</div>
+                  <div className="font-display font-extrabold text-2xl text-white tabular-nums">1 : 1</div>
+                  <div className="text-xs sm:text-sm text-[#b3bfd8] mt-0.5">Anonymous chats</div>
                 </div>
                 <div>
-                  <div className="font-display font-extrabold text-xl sm:text-2xl text-white tabular-nums">100+</div>
-                  <div className="text-[11px] text-[#a9b5ce] mt-0.5">BD universities</div>
+                  <div className="font-display font-extrabold text-2xl text-white tabular-nums">100+</div>
+                  <div className="text-xs sm:text-sm text-[#b3bfd8] mt-0.5">BD universities</div>
                 </div>
                 <div>
-                  <div className="font-display font-extrabold text-xl sm:text-2xl text-white tabular-nums">0</div>
-                  <div className="text-[11px] text-[#a9b5ce] mt-0.5">Face data stored</div>
+                  <div className="font-display font-extrabold text-2xl text-white tabular-nums">24h</div>
+                  <div className="text-xs sm:text-sm text-[#b3bfd8] mt-0.5">Forum resets</div>
                 </div>
               </div>
             </div>
 
-            {/* Hero Visual Composition */}
-            <div className="relative min-h-[420px] sm:min-h-[520px] max-w-[540px] w-full mx-auto">
-              <div className="absolute inset-4 sm:inset-5 sm:left-10 rounded-[30px] overflow-hidden border border-white/20 shadow-[0_26px_70px_rgba(0,0,0,0.38)] rotate-[1.2deg] bg-gradient-to-br from-[#1d2a52] to-[#0f1730]">
+            {/* Wide Landscape DU Curzon Hall Hero Frame — never squeezed on mobile */}
+            <div className="w-full space-y-3.5">
+              <div className="relative w-full aspect-[16/9] sm:aspect-[16/9.5] rounded-[24px] sm:rounded-[28px] overflow-hidden border border-white/20 shadow-[0_24px_60px_rgba(0,0,0,0.42)] bg-gradient-to-br from-[#1d2a52] to-[#0f1730]">
                 {!heroBroken ? (
                   <img
                     src="/assets/campuses/du_curzon.jpg"
                     alt="Curzon Hall at University of Dhaka, Bangladesh"
                     referrerPolicy="no-referrer"
                     onError={() => setHeroBroken(true)}
-                    className="w-full h-full object-cover"
+                    className="w-full h-full object-cover object-center"
                   />
                 ) : (
                   <div className="w-full h-full bg-gradient-to-br from-[#1f2f5f] via-[#271f52] to-[#0d152b] flex items-center justify-center font-display font-extrabold text-6xl text-white/15">
                     DU
                   </div>
                 )}
-                <div className="absolute inset-0 bg-gradient-to-t from-[#080e1e]/85 via-[#080e1e]/15 to-transparent" />
-                <div className="absolute right-4 bottom-4 px-2.5 py-1 rounded-full bg-[#080e1e]/65 backdrop-blur-sm border border-white/15 text-[10px] font-medium text-[#d7e0f5]">
-                  Curzon Hall · University of Dhaka
+                <div className="absolute inset-0 bg-gradient-to-t from-[#080e1e]/85 via-[#080e1e]/10 to-transparent" />
+                <div className="absolute left-4 right-4 bottom-3.5 sm:bottom-4 flex items-end justify-between gap-3">
+                  <div>
+                    <div className="text-xs sm:text-sm font-bold text-white drop-shadow">
+                      Curzon Hall · University of Dhaka
+                    </div>
+                    <div className="text-xs text-[#dce4f7]/90">
+                      Historic campus life across Bangladesh
+                    </div>
+                  </div>
+                  <span className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#080e1e]/75 backdrop-blur-sm border border-white/15 text-xs font-semibold text-[#6ee7c2]">
+                    <Sparkles className="w-3.5 h-3.5" />
+                    Verified Student Space
+                  </span>
                 </div>
               </div>
 
-              <div className="absolute top-3 left-0 w-52 sm:w-56 z-10 rounded-2xl p-4 bg-[#141e39]/88 backdrop-blur-md border border-white/15 shadow-2xl ct-float">
-                <div className="text-[11px] font-semibold text-[#aeb9d1]">A conversation is waiting</div>
-                <div className="text-sm font-bold text-white mt-1">Someone who gets your vibe.</div>
-                <div className="flex -space-x-2 mt-3">
-                  <span className="w-6 h-6 rounded-full border-2 border-[#16213e] bg-gradient-to-br from-[#ffc98e] to-[#ff8ea9]" />
-                  <span className="w-6 h-6 rounded-full border-2 border-[#16213e] bg-gradient-to-br from-[#9ce4df] to-[#608efc]" />
-                  <span className="w-6 h-6 rounded-full border-2 border-[#16213e] bg-gradient-to-br from-[#ddb5ff] to-[#8b74ff]" />
+              {/* Clean horizontal feature highlights below the wide campus photo */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="rounded-2xl p-4 bg-[#141e39]/85 border border-white/14 flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-semibold text-[#aeb9d1]">Anonymous 1-on-1</div>
+                    <div className="text-sm sm:text-[15px] font-bold text-white mt-0.5">Someone who gets your vibe.</div>
+                  </div>
+                  <div className="flex -space-x-2 shrink-0">
+                    <span className="w-7 h-7 rounded-full border-2 border-[#16213e] bg-gradient-to-br from-[#ffc98e] to-[#ff8ea9]" />
+                    <span className="w-7 h-7 rounded-full border-2 border-[#16213e] bg-gradient-to-br from-[#9ce4df] to-[#608efc]" />
+                    <span className="w-7 h-7 rounded-full border-2 border-[#16213e] bg-gradient-to-br from-[#ddb5ff] to-[#8b74ff]" />
+                  </div>
                 </div>
-              </div>
 
-              <div className="absolute right-0 bottom-16 sm:bottom-20 w-52 sm:w-56 z-10 rounded-2xl p-4 bg-[#141e39]/88 backdrop-blur-md border border-white/15 shadow-2xl ct-float ct-float-delay-1">
-                <div className="text-[11px] font-semibold text-[#6ee7c2]">Campus circles</div>
-                <div className="text-sm font-bold text-white mt-1">Your university, your corner.</div>
-                <div className="text-[11px] text-[#a8b2ca] mt-1">Study · Sports · Ideas · Life</div>
-              </div>
-
-              <div className="absolute left-4 sm:left-8 bottom-1 z-10 rounded-2xl px-4 py-3 bg-[#141e39]/90 backdrop-blur-md border border-white/15 shadow-2xl ct-float ct-float-delay-2">
-                <div className="text-sm font-bold text-white flex items-center gap-2">
-                  <Sparkles className="w-3.5 h-3.5 text-[#b7a7ff]" />
-                  Meet beyond your campus
+                <div className="rounded-2xl p-4 bg-[#141e39]/85 border border-white/14">
+                  <div className="text-xs font-semibold text-[#6ee7c2]">University Forums</div>
+                  <div className="text-sm sm:text-[15px] font-bold text-white mt-0.5">Daily 24h resets · Mobile GIFs & stickers.</div>
                 </div>
-                <div className="text-[11px] text-[#a8b2ca] mt-0.5">Connect through shared interests</div>
               </div>
             </div>
           </div>
         </section>
 
-        {/* Three ways to connect */}
-        <section className="max-w-[1240px] mx-auto px-5 sm:px-7 py-16 sm:py-24">
-          <div className="max-w-[700px] mb-10">
-            <p className="inline-flex items-center gap-2.5 text-xs font-semibold text-[#b9aaff] mb-3">
+        {/* Ways to connect */}
+        <section className="max-w-[1240px] mx-auto px-4 sm:px-7 py-14 sm:py-24">
+          <div className="max-w-[720px] mb-9">
+            <p className="inline-flex items-center gap-2.5 text-sm font-semibold text-[#b9aaff] mb-3">
               <span className="w-6 h-px bg-[#9278ff]" aria-hidden="true" />
-              One space, many ways to connect
+              One space, four ways to connect
             </p>
-            <h2 className="font-display font-extrabold text-3xl sm:text-[42px] leading-[1.1] tracking-tight text-white mb-3">
+            <h2 className="font-display font-extrabold text-3xl sm:text-[42px] leading-[1.12] tracking-tight text-white mb-3">
               There’s more than one way
               <br />
               to <span className="ct-grad-text">find your people.</span>
             </h2>
-            <p className="text-[#a8b2ca] text-base">
-              Make a new connection, keep up with your campus, or jump into a conversation that starts with something you love.
+            <p className="text-[#b3bfd8] text-[15px] sm:text-base leading-relaxed">
+              Match 1-on-1 globally, connect inside your campus, post anonymously in university forums, or message friends privately — saved in your browser until you clear cookies.
             </p>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <button
               onClick={primaryAction}
-              className="ct-card ct-card-hover text-left rounded-3xl p-7 flex flex-col justify-between min-h-[240px] cursor-pointer"
+              className="ct-card ct-card-hover text-left rounded-3xl p-6 flex flex-col justify-between min-h-[225px] cursor-pointer"
             >
               <div>
-                <div className="w-12 h-12 rounded-2xl bg-[#9278ff]/20 text-[#c8baff] flex items-center justify-center mb-6">
+                <div className="w-12 h-12 rounded-2xl bg-[#9278ff]/20 text-[#c8baff] flex items-center justify-center mb-5">
                   <HeartHandshake className="w-6 h-6" />
                 </div>
                 <h3 className="text-xl font-bold text-white mb-2">Global Chat</h3>
-                <p className="text-sm text-[#a8b2ca] leading-relaxed">
-                  Meet a verified student from any university in Bangladesh anonymously. Only your nickname appears unless you opt in from Profile.
+                <p className="text-sm text-[#b3bfd8] leading-relaxed">
+                  Meet a verified student from any university in Bangladesh anonymously.
                 </p>
               </div>
-              <span className="mt-6 text-sm font-bold text-[#c8baff] inline-flex items-center gap-1.5">
+              <span className="mt-5 text-sm font-bold text-[#c8baff] inline-flex items-center gap-1.5">
                 Start chatting <ArrowRight className="w-4 h-4" />
               </span>
             </button>
 
             <button
               onClick={primaryAction}
-              className="ct-card ct-card-hover text-left rounded-3xl p-7 flex flex-col justify-between min-h-[240px] cursor-pointer"
+              className="ct-card ct-card-hover text-left rounded-3xl p-6 flex flex-col justify-between min-h-[225px] cursor-pointer"
             >
               <div>
-                <div className="w-12 h-12 rounded-2xl bg-[#6ee7c2]/20 text-[#9ef3d5] flex items-center justify-center mb-6">
+                <div className="w-12 h-12 rounded-2xl bg-[#6ee7c2]/20 text-[#9ef3d5] flex items-center justify-center mb-5">
                   <Compass className="w-6 h-6" />
                 </div>
                 <h3 className="text-xl font-bold text-white mb-2">Interest Chat</h3>
-                <p className="text-sm text-[#a8b2ca] leading-relaxed">
-                  Match strictly with students from your own university who share your selected hobbies — from sports and coding to music and books.
+                <p className="text-sm text-[#b3bfd8] leading-relaxed">
+                  Match strictly with students from your own university who share your hobbies.
                 </p>
               </div>
-              <span className="mt-6 text-sm font-bold text-[#9ef3d5] inline-flex items-center gap-1.5">
+              <span className="mt-5 text-sm font-bold text-[#9ef3d5] inline-flex items-center gap-1.5">
                 Find a match <ArrowRight className="w-4 h-4" />
               </span>
             </button>
 
             <button
               onClick={primaryAction}
-              className="ct-card ct-card-hover text-left rounded-3xl p-7 flex flex-col justify-between min-h-[240px] cursor-pointer"
+              className="ct-card ct-card-hover text-left rounded-3xl p-6 flex flex-col justify-between min-h-[225px] cursor-pointer"
             >
               <div>
-                <div className="w-12 h-12 rounded-2xl bg-[#54b8ff]/20 text-[#9ad9ff] flex items-center justify-center mb-6">
+                <div className="w-12 h-12 rounded-2xl bg-[#ffd27a]/20 text-[#ffd27a] flex items-center justify-center mb-5">
+                  <MessageSquare className="w-6 h-6" />
+                </div>
+                <h3 className="text-xl font-bold text-white mb-2">University Forums</h3>
+                <p className="text-sm text-[#b3bfd8] leading-relaxed">
+                  Anonymous discussion groups for every university. Auto-resets every 24 hours with GIF & sticker support.
+                </p>
+              </div>
+              <span className="mt-5 text-sm font-bold text-[#ffd27a] inline-flex items-center gap-1.5">
+                Join forums <ArrowRight className="w-4 h-4" />
+              </span>
+            </button>
+
+            <button
+              onClick={primaryAction}
+              className="ct-card ct-card-hover text-left rounded-3xl p-6 flex flex-col justify-between min-h-[225px] cursor-pointer"
+            >
+              <div>
+                <div className="w-12 h-12 rounded-2xl bg-[#54b8ff]/20 text-[#9ad9ff] flex items-center justify-center mb-5">
                   <Users className="w-6 h-6" />
                 </div>
                 <h3 className="text-xl font-bold text-white mb-2">Friends</h3>
-                <p className="text-sm text-[#a8b2ca] leading-relaxed">
-                  Add students you click with, see live Online or Offline status, send private messages, or unfriend and block anytime.
+                <p className="text-sm text-[#b3bfd8] leading-relaxed">
+                  Private messages stay forever until you delete them, with live online status.
                 </p>
               </div>
-              <span className="mt-6 text-sm font-bold text-[#9ad9ff] inline-flex items-center gap-1.5">
+              <span className="mt-5 text-sm font-bold text-[#9ad9ff] inline-flex items-center gap-1.5">
                 Build your circle <ArrowRight className="w-4 h-4" />
               </span>
             </button>
@@ -453,18 +476,18 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 {[
                   {
                     no: '01',
-                    title: 'Scan on mobile or upload on laptop',
-                    desc: 'Use your phone camera or upload a clear front image of your Student ID card.',
+                    title: 'Scan on mobile or upload any photo',
+                    desc: 'Use your camera or upload any photo format of your Student ID card for an instant check.',
                   },
                   {
                     no: '02',
-                    title: 'Instant student & campus check',
-                    desc: 'Verifies your university against our Bangladesh register, active graduation timeline, and card authenticity cues.',
+                    title: 'Fast student & campus check',
+                    desc: 'Reads your name, Student ID, university, and study period to verify you are an active student.',
                   },
                   {
                     no: '03',
-                    title: 'Create account & pick an anonymous nickname',
-                    desc: 'Enter your email and password, choose your nickname, and step straight into Two Strangers and campus chat.',
+                    title: 'Pick a nickname & step straight in',
+                    desc: 'No email, no password, no login. Everything stays saved on this browser until you clear cookies or history.',
                   },
                 ].map((step) => (
                   <div
@@ -475,8 +498,8 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                       {step.no}
                     </div>
                     <div>
-                      <div className="font-bold text-sm text-white">{step.title}</div>
-                      <p className="text-xs text-[#a8b2ca] mt-1 leading-relaxed">{step.desc}</p>
+                      <div className="font-bold text-[15px] text-white">{step.title}</div>
+                      <p className="text-sm text-[#b3bfd8] mt-1 leading-relaxed">{step.desc}</p>
                     </div>
                   </div>
                 ))}
@@ -590,17 +613,9 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 onClick={primaryAction}
                 className="ct-btn-primary inline-flex items-center gap-2 px-6 py-3.5 rounded-2xl text-sm font-bold cursor-pointer whitespace-nowrap"
               >
-                <span>{isAuthenticated ? 'Open CampusTalk' : 'Join CampusTalk'}</span>
+                <span>{isAuthenticated ? 'Open CampusTalk' : 'Scan ID & Enter'}</span>
                 <ArrowUpRight className="w-4 h-4" />
               </button>
-              {!isAuthenticated && (
-                <button
-                  onClick={onGoLogin}
-                  className="px-5 py-3.5 rounded-2xl text-sm font-bold text-[#e6eaff] bg-white/[0.06] border border-white/12 hover:bg-white/12 transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  Log in
-                </button>
-              )}
             </div>
           </div>
         </section>
@@ -670,17 +685,17 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             </div>
             {infoModal === 'about' && (
               <p className="text-sm text-[#c6d0e8] leading-relaxed">
-                CampusTalk connects verified university students across Bangladesh through anonymous Global Chat, same-university Interest Chat, customizable profiles, and private Friends messaging with live online status.
+                CampusTalk connects verified university students across Bangladesh through anonymous Global Chat, same-university Interest Chat, University Discussion Forums (auto-reset every 24 hours with GIFs & stickers), customizable profiles, and permanent private Friends messaging.
               </p>
             )}
             {infoModal === 'privacy' && (
               <p className="text-sm text-[#c6d0e8] leading-relaxed">
-                We do not analyze, inspect, or store your face photo or Student ID card image. Only your verification status, university, graduation timeline, and nickname-led profile are used. In Global Chat, your university and interests stay hidden unless you opt in from Profile.
+                We never store your face photo, Student ID image, email, or password. Your Student ID card is only checked once as quick proof you are a student. All profile info, friends, and chats live on this browser until you clear cookies/history. Forum messages reset every 24 hours.
               </p>
             )}
             {infoModal === 'guidelines' && (
               <p className="text-sm text-[#c6d0e8] leading-relaxed">
-                Treat every student with respect. CampusTalk enforces an automatic English slang and profanity filter on all chats, nicknames, bios, and custom hobbies. You can skip, report, unfriend, or block any user instantly at any time.
+                Treat every student with respect. CampusTalk enforces an automatic English slang and profanity filter on all chats, forums, nicknames, bios, and custom hobbies. You can skip, report, unfriend, or block any user instantly at any time.
               </p>
             )}
           </div>

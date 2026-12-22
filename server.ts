@@ -1,5 +1,4 @@
 import http from 'http';
-import https from 'https';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
@@ -8,12 +7,38 @@ import express from 'express';
 import dotenv from 'dotenv';
 import { WebSocketServer, WebSocket } from 'ws';
 import { checkSlang } from './src/shared/slangFilter.ts';
+import { UNIVERSITY_DIRECTORY } from './src/shared/universities.ts';
 import {
   SlidingRateLimiter,
   isOriginAllowed,
   sharedVerifyLimiter,
   verifyStudentIdRequest,
+  verifyVerificationToken,
 } from './src/server/verifyIdCore.ts';
+import {
+  FORUM_RETENTION_MS,
+  SESSION_COOKIE_NAME,
+  buildDmRoomId,
+  deleteMediaById,
+  extractMediaIdFromUrl,
+  flushSave,
+  parseCookies,
+  pruneExpiredForumMessages,
+  resolveMediaFile,
+  saveValidatedMedia,
+  scheduleSave,
+  signSessionToken,
+  store,
+  toSessionInfo,
+  verifySessionToken,
+  wipeUserSessionData,
+} from './src/server/authStore.ts';
+import type {
+  DirectMessage,
+  ForumMessage,
+  FriendRequest,
+  PublicProfile,
+} from './src/types.ts';
 
 dotenv.config();
 
@@ -21,14 +46,23 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
-const MAX_WS_PAYLOAD_BYTES = 16 * 1024; // 16 KB
+const MAX_WS_PAYLOAD_BYTES = 16 * 1024;
 const MAX_TOTAL_WS_CLIENTS = 10_000;
-const MAX_WS_PER_IP = 250; // Generous for shared university Wi-Fi / carrier NAT
+const MAX_WS_PER_IP = 250;
 const PRESENCE_BROADCAST_INTERVAL_MS = 450;
 const HEARTBEAT_INTERVAL_MS = 30_000;
 const SKIP_COOLDOWN_MS = 12_000;
 
-// Global crash protection so an unexpected edge-case never takes down all active students
+const VALID_UNIVERSITY_SLUGS = new Set(UNIVERSITY_DIRECTORY.map((u) => u.slug));
+const VALID_REPORT_REASONS = new Set([
+  'Harassment',
+  'Inappropriate behavior',
+  'Spam',
+  'Fake student',
+  'Other',
+]);
+
+// Global crash protection
 process.on('unhandledRejection', (reason) => {
   console.error('[server] unhandledRejection:', reason);
 });
@@ -36,135 +70,23 @@ process.on('uncaughtException', (err) => {
   console.error('[server] uncaughtException:', err);
 });
 
-// Load public Firebase projectId for cryptographic ID token verification
-let firebaseProjectId = process.env.FIREBASE_PROJECT_ID?.trim() || '';
-if (!firebaseProjectId) {
-  try {
-    const candidates = [
-      path.resolve(process.cwd(), 'firebase-applet-config.json'),
-      path.resolve(__dirname, 'firebase-applet-config.json'),
-      path.resolve(__dirname, '..', 'firebase-applet-config.json'),
-    ];
-    for (const cfgPath of candidates) {
-      if (fs.existsSync(cfgPath)) {
-        const rawCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string };
-        if (typeof rawCfg.projectId === 'string' && rawCfg.projectId.trim()) {
-          firebaseProjectId = rawCfg.projectId.trim();
-          break;
-        }
-      }
-    }
-  } catch (err) {
-    console.error('[server] Could not read firebase-applet-config.json:', err);
+process.on('SIGINT', () => {
+  flushSave();
+  process.exit(0);
+});
+process.on('SIGTERM', () => {
+  flushSave();
+  process.exit(0);
+});
+
+// Prune expired 24h forum messages at boot & every 5 minutes
+pruneExpiredForumMessages();
+const forumCleanupTimer = setInterval(() => {
+  const removed = pruneExpiredForumMessages();
+  if (removed > 0) {
+    console.log(`[forums] Auto-reset pruned ${removed} expired message(s) (>24h old).`);
   }
-}
-
-// ---------------------------------------------------------------------------
-// Firebase ID Token Verification (uses Google public x509 certs + Node crypto)
-// ---------------------------------------------------------------------------
-const GOOGLE_CERTS_URL =
-  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
-
-let cachedCerts: Record<string, string> = {};
-let certsExpiresAt = 0;
-let certsFetchPromise: Promise<Record<string, string>> | null = null;
-
-function fetchGoogleCerts(): Promise<Record<string, string>> {
-  if (certsFetchPromise) return certsFetchPromise;
-  const promise = new Promise<Record<string, string>>((resolve, reject) => {
-    const req = https.get(GOOGLE_CERTS_URL, { timeout: 6000 }, (res) => {
-      let body = '';
-      res.on('data', (chunk) => {
-        body += chunk;
-      });
-      res.on('end', () => {
-        try {
-          if (res.statusCode !== 200) {
-            return reject(new Error(`Cert fetch HTTP ${res.statusCode}`));
-          }
-          const parsed = JSON.parse(body) as Record<string, string>;
-          const cacheControl = String(res.headers['cache-control'] || '');
-          const maxAgeMatch = cacheControl.match(/max-age=(\d+)/);
-          const maxAgeSec = maxAgeMatch ? Math.min(Number(maxAgeMatch[1]), 21600) : 3600;
-          cachedCerts = parsed;
-          certsExpiresAt = Date.now() + maxAgeSec * 1000;
-          resolve(parsed);
-        } catch (err) {
-          reject(err);
-        }
-      });
-    });
-    req.on('timeout', () => {
-      req.destroy(new Error('Cert fetch timed out'));
-    });
-    req.on('error', reject);
-  }).finally(() => {
-    certsFetchPromise = null;
-  });
-  certsFetchPromise = promise;
-  return promise;
-}
-
-function base64UrlDecode(str: string): Buffer {
-  const padded = str.replace(/-/g, '+').replace(/_/g, '/');
-  const padLen = (4 - (padded.length % 4)) % 4;
-  return Buffer.from(padded + '='.repeat(padLen), 'base64');
-}
-
-async function verifyFirebaseIdToken(
-  token: string
-): Promise<{ uid: string; email?: string } | null> {
-  if (!firebaseProjectId || typeof token !== 'string' || token.length < 100 || token.length > 8192) {
-    return null;
-  }
-  const parts = token.split('.');
-  if (parts.length !== 3) return null;
-
-  let header: { alg?: string; kid?: string };
-  let payload: {
-    iss?: string;
-    aud?: string;
-    exp?: number;
-    iat?: number;
-    sub?: string;
-    email?: string;
-  };
-  try {
-    header = JSON.parse(base64UrlDecode(parts[0]).toString('utf8'));
-    payload = JSON.parse(base64UrlDecode(parts[1]).toString('utf8'));
-  } catch {
-    return null;
-  }
-
-  if (header.alg !== 'RS256' || typeof header.kid !== 'string') return null;
-
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (payload.aud !== firebaseProjectId) return null;
-  if (payload.iss !== `https://securetoken.google.com/${firebaseProjectId}`) return null;
-  if (typeof payload.sub !== 'string' || payload.sub.length < 1 || payload.sub.length > 128) return null;
-  if (typeof payload.exp !== 'number' || payload.exp <= nowSec - 30) return null;
-  if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) return null;
-
-  try {
-    let certs = cachedCerts;
-    if (Date.now() >= certsExpiresAt || !certs[header.kid]) {
-      certs = await fetchGoogleCerts();
-    }
-    const cert = certs[header.kid];
-    if (!cert) return null;
-
-    const verifier = crypto.createVerify('RSA-SHA256');
-    verifier.update(`${parts[0]}.${parts[1]}`);
-    verifier.end();
-    const sigBuf = base64UrlDecode(parts[2]);
-    if (!verifier.verify(cert, sigBuf)) return null;
-
-    return { uid: payload.sub, email: typeof payload.email === 'string' ? payload.email : undefined };
-  } catch (err) {
-    console.error('[auth] Token verification error:', err instanceof Error ? err.message : err);
-    return null;
-  }
-}
+}, 5 * 60_000);
 
 function getClientIp(req: http.IncomingMessage): string {
   const fwd = req.headers['x-forwarded-for'];
@@ -182,14 +104,47 @@ function isSameOrigin(req: http.IncomingMessage): boolean {
   );
 }
 
+function isHttpsRequest(req: express.Request): boolean {
+  return req.secure || String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
+}
+
+function setSessionCookie(req: express.Request, res: express.Response, token: string) {
+  const maxAge = 365 * 24 * 60 * 60; // Lives until the user clears browser cookies
+  const securePart = isHttpsRequest(req) ? '; Secure; SameSite=None; Partitioned' : '; SameSite=Lax';
+  res.setHeader(
+    'Set-Cookie',
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAge}; HttpOnly${securePart}`
+  );
+}
+
+function clearSessionCookie(req: express.Request, res: express.Response) {
+  const securePart = isHttpsRequest(req) ? '; Secure; SameSite=None; Partitioned' : '; SameSite=Lax';
+  res.setHeader(
+    'Set-Cookie',
+    `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly${securePart}`
+  );
+}
+
+function extractSessionToken(req: http.IncomingMessage): string | null {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+    const t = authHeader.slice(7).trim();
+    if (t) return t;
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  return cookies[SESSION_COOKIE_NAME] || null;
+}
+
+const authRateLimiter = new SlidingRateLimiter();
+const mediaRateLimiter = new SlidingRateLimiter();
+
 // ---------------------------------------------------------------------------
-// Express App & Student ID Verification Endpoint
+// Express App
 // ---------------------------------------------------------------------------
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
-// Baseline safe HTTP headers (no X-Frame-Options so AI Studio iframe preview works smoothly)
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -199,7 +154,6 @@ app.use((_req, res, next) => {
 
 app.use(express.json({ limit: '14mb' }));
 
-// Graceful JSON parsing / payload size error handler
 app.use(
   (
     err: { type?: string; status?: number },
@@ -208,7 +162,7 @@ app.use(
     next: express.NextFunction
   ) => {
     if (err?.type === 'entity.too.large') {
-      return res.status(413).json({ error: 'Image payload is too large. Please upload a smaller photo under 8 MB.' });
+      return res.status(413).json({ error: 'Payload is too large. Please pick a smaller image or GIF.' });
     }
     if (err?.type === 'entity.parse.failed') {
       return res.status(400).json({ error: 'Invalid JSON request body.' });
@@ -217,21 +171,14 @@ app.use(
   }
 );
 
-app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, uptime: Math.floor(process.uptime()) });
-});
-
-app.get('/api/presence', (_req, res) => {
-  res.json(getPresenceSnapshot());
-});
-
-// Explicit CORS for optional split-host deployments (only reflects allowlisted origins, never '*')
+// Explicit CORS (only reflects allowlisted origins)
 app.use('/api', (req, res, next) => {
   const origin = req.headers.origin;
   if (typeof origin === 'string' && isSameOrigin(req)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Vary', 'Origin');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   }
   if (req.method === 'OPTIONS') {
@@ -240,22 +187,759 @@ app.use('/api', (req, res, next) => {
   next();
 });
 
+// Middleware for authenticated routes
+interface AuthedRequest extends express.Request {
+  authUid?: string;
+}
+
+function requireAuth(req: AuthedRequest, res: express.Response, next: express.NextFunction) {
+  if (req.method !== 'GET' && req.method !== 'HEAD' && !isSameOrigin(req)) {
+    return res.status(403).json({ error: 'Cross-origin request rejected.' });
+  }
+  const token = extractSessionToken(req);
+  const session = verifySessionToken(token);
+  if (!session) {
+    return res.status(401).json({ error: 'Please scan your Student ID card to enter CampusTalk.' });
+  }
+  req.authUid = session.uid;
+  next();
+}
+
+// Health & Presence
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, uptime: Math.floor(process.uptime()) });
+});
+
+app.get('/api/presence', (_req, res) => {
+  res.json(getPresenceSnapshot());
+});
+
+// Fast Student ID Verification
 app.post('/api/verify-id', async (req, res) => {
   if (!isSameOrigin(req)) {
     return res.status(403).json({ error: 'Cross-origin verification requests are not allowed.' });
   }
-
   const outcome = await verifyStudentIdRequest({
     imageBase64: req.body?.imageBase64,
     mimeType: req.body?.mimeType,
     clientIp: getClientIp(req),
   });
-
   return res.status(outcome.status).json(outcome.body);
 });
 
 // ---------------------------------------------------------------------------
-// HTTP Server + Scalable Real-Time WebSocket Engine
+// Passwordless Student ID Entry (Browser-Scoped Session — No Email, No Password)
+// ---------------------------------------------------------------------------
+app.post('/api/auth/enter', (req, res) => {
+  if (!isSameOrigin(req)) {
+    return res.status(403).json({ error: 'Cross-origin request rejected.' });
+  }
+  const ip = getClientIp(req);
+  if (!authRateLimiter.allow(`enter:${ip}`, 25, 10 * 60_000)) {
+    return res.status(429).json({ error: 'Too many requests. Please wait a moment and try again.' });
+  }
+
+  const verificationToken = String(req.body?.verificationToken || '');
+  const verifiedPayload = verifyVerificationToken(verificationToken);
+  if (!verifiedPayload) {
+    return res.status(400).json({
+      error: 'Student ID check expired or missing. Please scan your Student ID card again.',
+    });
+  }
+
+  let cleanNickname = String(req.body?.nickname || '').trim().slice(0, 24);
+  if (!cleanNickname) {
+    cleanNickname = `Student${crypto.randomInt(1000, 9999)}`;
+  }
+  if (cleanNickname.length < 2) {
+    return res.status(400).json({ error: 'Choose an anonymous nickname (2–24 characters).' });
+  }
+  if (checkSlang(cleanNickname).blocked) {
+    return res.status(400).json({ error: 'Nickname contains restricted language. Please choose another.' });
+  }
+
+  const chosenDept = String(req.body?.department || verifiedPayload.department || 'Other')
+    .trim()
+    .slice(0, 100);
+  const uid = crypto.randomUUID().replace(/-/g, '').slice(0, 24);
+  const now = Date.now();
+
+  const session = {
+    uid,
+    university: verifiedPayload.university.slice(0, 120),
+    department: chosenDept || 'Other',
+    studyPeriod: verifiedPayload.studyPeriod.slice(0, 60),
+    graduationYear: verifiedPayload.graduationYear,
+    verified: true,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const profile: PublicProfile = {
+    uid,
+    nickname: cleanNickname,
+    university: session.university,
+    department: session.department,
+    bio: '',
+    interests: [],
+    customInterests: [],
+    showUniversityInGlobal: false,
+    showInterestsInGlobal: false,
+    verified: true,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  store.sessions[uid] = session;
+  store.profiles[uid] = profile;
+  store.friends[uid] = {};
+  store.blocked[uid] = {};
+  scheduleSave();
+
+  const token = signSessionToken(uid);
+  setSessionCookie(req, res, token);
+
+  return res.status(201).json({
+    sessionToken: token,
+    profile,
+    sessionInfo: toSessionInfo(session),
+  });
+});
+
+app.post('/api/auth/reset', (req, res) => {
+  if (!isSameOrigin(req)) {
+    return res.status(403).json({ error: 'Cross-origin request rejected.' });
+  }
+  const token = extractSessionToken(req);
+  const verified = verifySessionToken(token);
+  if (verified) {
+    wipeUserSessionData(verified.uid);
+  }
+  clearSessionCookie(req, res);
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+  const uid = req.authUid!;
+  const session = store.sessions[uid];
+  const profile = store.profiles[uid];
+  if (!session || !profile) {
+    return res.status(404).json({ error: 'Session not found.' });
+  }
+  const token = extractSessionToken(req) || signSessionToken(uid);
+  res.json({
+    sessionToken: token,
+    profile,
+    sessionInfo: toSessionInfo(session),
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Profile
+// ---------------------------------------------------------------------------
+app.put('/api/profile', requireAuth, (req: AuthedRequest, res) => {
+  const uid = req.authUid!;
+  const existing = store.profiles[uid];
+  const account = store.sessions[uid];
+  if (!existing || !account) return res.status(404).json({ error: 'Profile not found.' });
+
+  const nickname = String(req.body?.nickname ?? existing.nickname).trim().slice(0, 24);
+  if (nickname.length < 2) {
+    return res.status(400).json({ error: 'Anonymous nickname must be between 2 and 24 characters.' });
+  }
+  if (checkSlang(nickname).blocked) {
+    return res.status(400).json({ error: 'Nickname contains restricted language.' });
+  }
+
+  const bio = String(req.body?.bio ?? existing.bio).trim().slice(0, 280);
+  if (checkSlang(bio).blocked) {
+    return res.status(400).json({ error: 'Bio contains restricted language.' });
+  }
+
+  const rawCustom = Array.isArray(req.body?.customInterests) ? req.body.customInterests : existing.customInterests;
+  const customInterests: string[] = [];
+  for (const item of rawCustom) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim().slice(0, 32);
+    if (!clean) continue;
+    if (checkSlang(clean).blocked) {
+      return res.status(400).json({ error: 'One of your custom hobbies contains restricted language.' });
+    }
+    if (!customInterests.some((x) => x.toLowerCase() === clean.toLowerCase())) {
+      customInterests.push(clean);
+    }
+    if (customInterests.length >= 10) break;
+  }
+
+  const rawInterests = Array.isArray(req.body?.interests) ? req.body.interests : existing.interests;
+  const interests = rawInterests
+    .filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0)
+    .map((x: string) => x.trim().slice(0, 40))
+    .slice(0, 40);
+
+  const university = String(req.body?.university ?? existing.university).trim().slice(0, 120) || existing.university;
+  const department = String(req.body?.department ?? existing.department).trim().slice(0, 100);
+
+  const nextProfile: PublicProfile = {
+    ...existing,
+    nickname,
+    university,
+    department,
+    bio,
+    interests,
+    customInterests,
+    showUniversityInGlobal: Boolean(req.body?.showUniversityInGlobal),
+    showInterestsInGlobal: Boolean(req.body?.showInterestsInGlobal),
+    updatedAt: Date.now(),
+  };
+
+  store.profiles[uid] = nextProfile;
+  account.university = university;
+  account.department = department;
+  account.updatedAt = Date.now();
+  scheduleSave();
+
+  res.json({ profile: nextProfile });
+});
+
+// ---------------------------------------------------------------------------
+// Social: Friends, Requests, Blocked Users, Reports
+// ---------------------------------------------------------------------------
+function buildSocialSnapshot(uid: string) {
+  const friendsMap = store.friends[uid] || {};
+  const blockedMap = store.blocked[uid] || {};
+  const friends = Object.values(friendsMap).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  const blocked = Object.values(blockedMap).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+
+  const incomingRequests: FriendRequest[] = [];
+  const outgoingRequests: FriendRequest[] = [];
+  for (const r of Object.values(store.friendRequests)) {
+    if (r.status !== 'pending') continue;
+    if (r.toUid === uid) incomingRequests.push(r);
+    else if (r.fromUid === uid) outgoingRequests.push(r);
+  }
+  return { friends, blocked, incomingRequests, outgoingRequests };
+}
+
+function pushSocialUpdateToUid(targetUid: string) {
+  const socks = onlineUidSockets.get(targetUid);
+  if (!socks) return;
+  const payload = JSON.stringify({ type: 'social:updated' });
+  for (const cid of socks) {
+    const c = clients.get(cid);
+    if (c) safeSendRaw(c.ws, payload);
+  }
+}
+
+app.get('/api/social', requireAuth, (req: AuthedRequest, res) => {
+  res.json(buildSocialSnapshot(req.authUid!));
+});
+
+app.post('/api/friend-requests', requireAuth, (req: AuthedRequest, res) => {
+  const uid = req.authUid!;
+  const toUid = String(req.body?.toUid || '').trim();
+  const sharedInterest = String(req.body?.sharedInterest || '').trim().slice(0, 60);
+
+  if (!toUid || toUid === uid || !store.profiles[toUid]) {
+    return res.status(400).json({ error: 'Invalid user.' });
+  }
+  if (store.blocked[uid]?.[toUid] || store.blocked[toUid]?.[uid]) {
+    return res.status(403).json({ error: 'Cannot send a friend request to this user.' });
+  }
+  if (store.friends[uid]?.[toUid]) {
+    return res.json({ ok: true, alreadyFriends: true });
+  }
+
+  const fromProfile = store.profiles[uid];
+  const toProfile = store.profiles[toUid];
+  const reqId = `${uid}_${toUid}`;
+  const now = Date.now();
+  const friendReq: FriendRequest = {
+    id: reqId,
+    fromUid: uid,
+    toUid,
+    fromNickname: fromProfile.nickname,
+    fromUniversity: fromProfile.university,
+    toNickname: toProfile.nickname,
+    toUniversity: toProfile.university,
+    sharedInterest,
+    status: 'pending',
+    createdAt: now,
+    updatedAt: now,
+  };
+  store.friendRequests[reqId] = friendReq;
+  scheduleSave();
+
+  pushSocialUpdateToUid(toUid);
+  pushSocialUpdateToUid(uid);
+  res.status(201).json({ ok: true, request: friendReq });
+});
+
+app.post('/api/friend-requests/:id/accept', requireAuth, (req: AuthedRequest, res) => {
+  const uid = req.authUid!;
+  const requestId = req.params.id;
+  const fReq = store.friendRequests[requestId];
+  if (!fReq || fReq.toUid !== uid || fReq.status !== 'pending') {
+    return res.status(404).json({ error: 'Friend request not found.' });
+  }
+
+  const now = Date.now();
+  const roomId = buildDmRoomId(fReq.fromUid, fReq.toUid);
+  fReq.status = 'accepted';
+  fReq.updatedAt = now;
+
+  if (!store.dmRooms[roomId]) {
+    const participants = [fReq.fromUid, fReq.toUid].sort() as [string, string];
+    store.dmRooms[roomId] = {
+      participants,
+      lastMessage: 'You are now friends. Say hello!',
+      lastSenderUid: uid,
+      createdAt: now,
+      updatedAt: now,
+      messages: [],
+    };
+  }
+
+  const myProfile = store.profiles[uid];
+  const otherProfile = store.profiles[fReq.fromUid];
+  if (!store.friends[uid]) store.friends[uid] = {};
+  if (!store.friends[fReq.fromUid]) store.friends[fReq.fromUid] = {};
+
+  store.friends[uid][fReq.fromUid] = {
+    uid: fReq.fromUid,
+    nickname: otherProfile?.nickname || fReq.fromNickname,
+    university: otherProfile?.university || fReq.fromUniversity,
+    department: otherProfile?.department || '',
+    roomId,
+    createdAt: now,
+  };
+  store.friends[fReq.fromUid][uid] = {
+    uid,
+    nickname: myProfile?.nickname || fReq.toNickname,
+    university: myProfile?.university || fReq.toUniversity,
+    department: myProfile?.department || '',
+    roomId,
+    createdAt: now,
+  };
+  scheduleSave();
+
+  pushSocialUpdateToUid(fReq.fromUid);
+  pushSocialUpdateToUid(uid);
+  res.json({ ok: true, social: buildSocialSnapshot(uid) });
+});
+
+app.post('/api/friend-requests/:id/decline', requireAuth, (req: AuthedRequest, res) => {
+  const uid = req.authUid!;
+  const fReq = store.friendRequests[req.params.id];
+  if (!fReq || fReq.toUid !== uid) {
+    return res.status(404).json({ error: 'Friend request not found.' });
+  }
+  fReq.status = 'declined';
+  fReq.updatedAt = Date.now();
+  scheduleSave();
+  pushSocialUpdateToUid(fReq.fromUid);
+  pushSocialUpdateToUid(uid);
+  res.json({ ok: true });
+});
+
+app.delete('/api/friend-requests/:id', requireAuth, (req: AuthedRequest, res) => {
+  const uid = req.authUid!;
+  const fReq = store.friendRequests[req.params.id];
+  if (!fReq || (fReq.fromUid !== uid && fReq.toUid !== uid)) {
+    return res.status(404).json({ error: 'Friend request not found.' });
+  }
+  delete store.friendRequests[req.params.id];
+  scheduleSave();
+  pushSocialUpdateToUid(fReq.fromUid);
+  pushSocialUpdateToUid(fReq.toUid);
+  res.json({ ok: true });
+});
+
+app.delete('/api/friends/:friendUid', requireAuth, (req: AuthedRequest, res) => {
+  const uid = req.authUid!;
+  const friendUid = req.params.friendUid;
+  if (store.friends[uid]) delete store.friends[uid][friendUid];
+  if (store.friends[friendUid]) delete store.friends[friendUid][uid];
+  scheduleSave();
+  pushSocialUpdateToUid(friendUid);
+  pushSocialUpdateToUid(uid);
+  res.json({ ok: true });
+});
+
+app.post('/api/blocked', requireAuth, (req: AuthedRequest, res) => {
+  const uid = req.authUid!;
+  const targetUid = String(req.body?.targetUid || '').trim();
+  const targetNickname = String(req.body?.targetNickname || store.profiles[targetUid]?.nickname || 'Student').slice(0, 24);
+  if (!targetUid || targetUid === uid) {
+    return res.status(400).json({ error: 'Invalid user.' });
+  }
+  if (!store.blocked[uid]) store.blocked[uid] = {};
+  store.blocked[uid][targetUid] = {
+    uid: targetUid,
+    nickname: targetNickname,
+    createdAt: Date.now(),
+  };
+  if (store.friends[uid]) delete store.friends[uid][targetUid];
+  if (store.friends[targetUid]) delete store.friends[targetUid][uid];
+  scheduleSave();
+
+  pushSocialUpdateToUid(targetUid);
+  pushSocialUpdateToUid(uid);
+  res.json({ ok: true });
+});
+
+app.delete('/api/blocked/:blockedUid', requireAuth, (req: AuthedRequest, res) => {
+  const uid = req.authUid!;
+  if (store.blocked[uid]) delete store.blocked[uid][req.params.blockedUid];
+  scheduleSave();
+  res.json({ ok: true });
+});
+
+app.post('/api/reports', requireAuth, (req: AuthedRequest, res) => {
+  const uid = req.authUid!;
+  const reportedUid = String(req.body?.reportedUid || '').trim();
+  const reason = String(req.body?.reason || 'Other');
+  const details = String(req.body?.details || '').trim().slice(0, 400);
+  const context = ['global', 'interest', 'forums', 'friends'].includes(req.body?.context)
+    ? req.body.context
+    : 'global';
+  if (!reportedUid || reportedUid === uid) {
+    return res.status(400).json({ error: 'Invalid report target.' });
+  }
+  if (!VALID_REPORT_REASONS.has(reason)) {
+    return res.status(400).json({ error: 'Invalid report reason.' });
+  }
+  store.reports.push({
+    id: crypto.randomUUID(),
+    reporterUid: uid,
+    reportedUid,
+    reportedNickname: String(req.body?.reportedNickname || 'Student').slice(0, 24),
+    reason,
+    details,
+    context,
+    createdAt: Date.now(),
+  });
+  if (store.reports.length > 5000) {
+    store.reports = store.reports.slice(-5000);
+  }
+  scheduleSave();
+  res.status(201).json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// Permanent Private Friend Direct Messages (stay forever until user deletes!)
+// ---------------------------------------------------------------------------
+function ensureRoomParticipant(roomId: string, uid: string): { ok: true; room: typeof store.dmRooms[string] } | { ok: false; status: number; error: string } {
+  const room = store.dmRooms[roomId];
+  if (!room) {
+    return { ok: false, status: 404, error: 'Conversation not found.' };
+  }
+  if (!room.participants.includes(uid)) {
+    return { ok: false, status: 403, error: 'Access denied.' };
+  }
+  return { ok: true, room };
+}
+
+function pushDmEventToParticipants(roomId: string, participants: [string, string], payload: Record<string, unknown>) {
+  const serialized = JSON.stringify({ ...payload, roomId });
+  for (const pid of participants) {
+    const socks = onlineUidSockets.get(pid);
+    if (!socks) continue;
+    for (const cid of socks) {
+      const c = clients.get(cid);
+      if (c) safeSendRaw(c.ws, serialized);
+    }
+  }
+}
+
+app.get('/api/dm/:roomId', requireAuth, (req: AuthedRequest, res) => {
+  const check = ensureRoomParticipant(req.params.roomId, req.authUid!);
+  if (!check.ok) return res.status(check.status).json({ error: check.error });
+  res.json({
+    roomId: req.params.roomId,
+    messages: check.room.messages,
+  });
+});
+
+app.post('/api/dm/:roomId/messages', requireAuth, (req: AuthedRequest, res) => {
+  const uid = req.authUid!;
+  if (!mediaRateLimiter.allow(`dm:${uid}`, 30, 10_000)) {
+    return res.status(429).json({ error: 'You are sending messages too quickly.' });
+  }
+  const check = ensureRoomParticipant(req.params.roomId, uid);
+  if (!check.ok) return res.status(check.status).json({ error: check.error });
+
+  const text = String(req.body?.text || '').trim().slice(0, 800);
+  const mediaBase64 = typeof req.body?.mediaBase64 === 'string' ? req.body.mediaBase64 : '';
+
+  if (!text && !mediaBase64) {
+    return res.status(400).json({ error: 'Write a message or attach a GIF/sticker.' });
+  }
+  if (text) {
+    const slang = checkSlang(text);
+    if (slang.blocked) {
+      return res.status(400).json({ error: slang.reason || 'This message contains restricted language.' });
+    }
+  }
+
+  let mediaUrl: string | undefined;
+  let mediaMime: string | undefined;
+  if (mediaBase64) {
+    const saved = saveValidatedMedia(mediaBase64, 'dm');
+    if ('error' in saved) {
+      return res.status(400).json({ error: saved.error });
+    }
+    mediaUrl = saved.mediaUrl;
+    mediaMime = saved.mediaMime;
+  }
+
+  const profile = store.profiles[uid];
+  const msg: DirectMessage = {
+    id: crypto.randomUUID(),
+    senderUid: uid,
+    senderNickname: profile?.nickname || 'Student',
+    text,
+    ...(mediaUrl ? { mediaUrl, mediaMime } : {}),
+    createdAt: Date.now(),
+  };
+
+  check.room.messages.push(msg);
+  check.room.lastMessage = text || '[GIF/Sticker]';
+  check.room.lastSenderUid = uid;
+  check.room.updatedAt = msg.createdAt;
+  scheduleSave();
+
+  pushDmEventToParticipants(req.params.roomId, check.room.participants, {
+    type: 'dm:message',
+    message: msg,
+  });
+
+  res.status(201).json({ message: msg });
+});
+
+app.delete('/api/dm/:roomId/messages/:messageId', requireAuth, (req: AuthedRequest, res) => {
+  const uid = req.authUid!;
+  const check = ensureRoomParticipant(req.params.roomId, uid);
+  if (!check.ok) return res.status(check.status).json({ error: check.error });
+
+  const idx = check.room.messages.findIndex((m) => m.id === req.params.messageId);
+  if (idx === -1) return res.status(404).json({ error: 'Message not found.' });
+
+  const target = check.room.messages[idx];
+  if (target.senderUid !== uid) {
+    return res.status(403).json({ error: 'You can only delete your own messages.' });
+  }
+
+  const mediaId = extractMediaIdFromUrl(target.mediaUrl);
+  if (mediaId) deleteMediaById(mediaId);
+  check.room.messages.splice(idx, 1);
+  check.room.updatedAt = Date.now();
+  scheduleSave();
+
+  pushDmEventToParticipants(req.params.roomId, check.room.participants, {
+    type: 'dm:deleted',
+    messageId: req.params.messageId,
+  });
+
+  res.json({ ok: true });
+});
+
+app.delete('/api/dm/:roomId/messages', requireAuth, (req: AuthedRequest, res) => {
+  const uid = req.authUid!;
+  const check = ensureRoomParticipant(req.params.roomId, uid);
+  if (!check.ok) return res.status(check.status).json({ error: check.error });
+
+  for (const m of check.room.messages) {
+    const mediaId = extractMediaIdFromUrl(m.mediaUrl);
+    if (mediaId) deleteMediaById(mediaId);
+  }
+  check.room.messages = [];
+  check.room.lastMessage = 'Chat cleared.';
+  check.room.updatedAt = Date.now();
+  scheduleSave();
+
+  pushDmEventToParticipants(req.params.roomId, check.room.participants, {
+    type: 'dm:cleared',
+  });
+
+  res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// Anonymous University Discussion Forums (auto-reset every 24 hours + GIF/sticker!)
+// ---------------------------------------------------------------------------
+function getForumSubscribersCount(slug: string): number {
+  const subs = forumSubscribers.get(slug);
+  if (!subs) return 0;
+  const uidSet = new Set<string>();
+  for (const cid of subs) {
+    const c = clients.get(cid);
+    if (c && c.uid) uidSet.add(c.uid);
+  }
+  return uidSet.size;
+}
+
+function broadcastToForum(slug: string, payload: Record<string, unknown>) {
+  const subs = forumSubscribers.get(slug);
+  if (!subs || subs.size === 0) return;
+  const serialized = JSON.stringify(payload);
+  for (const cid of subs) {
+    const c = clients.get(cid);
+    if (c) safeSendRaw(c.ws, serialized);
+  }
+}
+
+app.get('/api/forums', requireAuth, (_req, res) => {
+  pruneExpiredForumMessages();
+  const summaries = UNIVERSITY_DIRECTORY.map((u) => {
+    const msgs = store.forumMessages[u.slug] || [];
+    const last = msgs[msgs.length - 1];
+    return {
+      slug: u.slug,
+      messageCount: msgs.length,
+      activeCount: getForumSubscribersCount(u.slug),
+      lastActivityAt: last ? last.createdAt : 0,
+    };
+  });
+  res.json({ summaries, retentionHours: 24 });
+});
+
+app.get('/api/forums/:slug/messages', requireAuth, (req, res) => {
+  const slug = String(req.params.slug || '');
+  if (!VALID_UNIVERSITY_SLUGS.has(slug)) {
+    return res.status(404).json({ error: 'University forum not found.' });
+  }
+  pruneExpiredForumMessages();
+  const messages = store.forumMessages[slug] || [];
+  res.json({
+    slug,
+    messages,
+    activeCount: getForumSubscribersCount(slug),
+    retentionHours: 24,
+  });
+});
+
+app.post('/api/forums/:slug/messages', requireAuth, (req: AuthedRequest, res) => {
+  const uid = req.authUid!;
+  const slug = String(req.params.slug || '');
+  if (!VALID_UNIVERSITY_SLUGS.has(slug)) {
+    return res.status(404).json({ error: 'University forum not found.' });
+  }
+  if (!mediaRateLimiter.allow(`forum:${uid}`, 20, 10_000)) {
+    return res.status(429).json({ error: 'Please slow down a bit before posting again.' });
+  }
+
+  pruneExpiredForumMessages();
+
+  const text = String(req.body?.text || '').trim().slice(0, 800);
+  const mediaBase64 = typeof req.body?.mediaBase64 === 'string' ? req.body.mediaBase64 : '';
+  const hideNickname = Boolean(req.body?.hideNickname);
+
+  if (!text && !mediaBase64) {
+    return res.status(400).json({ error: 'Write a message or attach a GIF/sticker.' });
+  }
+  if (text) {
+    const slang = checkSlang(text);
+    if (slang.blocked) {
+      return res.status(400).json({ error: slang.reason || 'This message contains restricted language.' });
+    }
+  }
+
+  let mediaUrl: string | undefined;
+  let mediaMime: string | undefined;
+  if (mediaBase64) {
+    const saved = saveValidatedMedia(mediaBase64, 'forum');
+    if ('error' in saved) {
+      return res.status(400).json({ error: saved.error });
+    }
+    mediaUrl = saved.mediaUrl;
+    mediaMime = saved.mediaMime;
+  }
+
+  const profile = store.profiles[uid];
+  const now = Date.now();
+  const anonSuffix = crypto
+    .createHash('sha256')
+    .update(`${uid}:${slug}:${Math.floor(now / FORUM_RETENTION_MS)}`)
+    .digest('hex')
+    .slice(0, 4)
+    .toUpperCase();
+
+  const msg: ForumMessage = {
+    id: crypto.randomUUID(),
+    universitySlug: slug,
+    senderUid: uid,
+    senderLabel: hideNickname ? `Anon #${anonSuffix}` : (profile?.nickname || `Anon #${anonSuffix}`),
+    isAnonymousAlias: hideNickname,
+    text,
+    ...(mediaUrl ? { mediaUrl, mediaMime } : {}),
+    createdAt: now,
+    expiresAt: now + FORUM_RETENTION_MS,
+  };
+
+  if (!store.forumMessages[slug]) {
+    store.forumMessages[slug] = [];
+  }
+  store.forumMessages[slug].push(msg);
+  // Safety cap per university per 24h window
+  if (store.forumMessages[slug].length > 500) {
+    const dropped = store.forumMessages[slug].shift();
+    if (dropped) {
+      const mid = extractMediaIdFromUrl(dropped.mediaUrl);
+      if (mid) deleteMediaById(mid);
+    }
+  }
+  scheduleSave();
+
+  broadcastToForum(slug, {
+    type: 'forum:message',
+    slug,
+    message: msg,
+  });
+
+  res.status(201).json({ message: msg });
+});
+
+app.delete('/api/forums/:slug/messages/:messageId', requireAuth, (req: AuthedRequest, res) => {
+  const uid = req.authUid!;
+  const slug = String(req.params.slug || '');
+  const list = store.forumMessages[slug];
+  if (!list) return res.status(404).json({ error: 'Message not found.' });
+
+  const idx = list.findIndex((m) => m.id === req.params.messageId);
+  if (idx === -1) return res.status(404).json({ error: 'Message not found.' });
+  if (list[idx].senderUid !== uid) {
+    return res.status(403).json({ error: 'You can only delete your own messages.' });
+  }
+  const mid = extractMediaIdFromUrl(list[idx].mediaUrl);
+  if (mid) deleteMediaById(mid);
+  list.splice(idx, 1);
+  scheduleSave();
+
+  broadcastToForum(slug, {
+    type: 'forum:deleted',
+    slug,
+    messageId: req.params.messageId,
+  });
+
+  res.json({ ok: true });
+});
+
+// Safe validated GIF / Sticker Media serving
+app.get('/api/media/:mediaId', requireAuth, (req, res) => {
+  const resolved = resolveMediaFile(req.params.mediaId);
+  if (!resolved) {
+    return res.status(404).json({ error: 'Media not found or expired.' });
+  }
+  res.setHeader('Content-Type', resolved.mimeType);
+  res.setHeader('Content-Disposition', 'inline');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, max-age=3600');
+  res.sendFile(resolved.fullPath);
+});
+
+// ---------------------------------------------------------------------------
+// HTTP Server + Real-Time WebSocket Engine (Presence, Strangers, Forums, DMs)
 // ---------------------------------------------------------------------------
 const server = http.createServer(app);
 server.keepAliveTimeout = 65_000;
@@ -303,6 +987,7 @@ interface ClientMeta {
   queueInterest: string;
   queueInterestLower: string;
   activeRoomId: string | null;
+  activeForumSlug: string | null;
   lastPartnerUid: string;
   lastPartnerAt: number;
   limiter: SlidingRateLimiter;
@@ -316,25 +1001,22 @@ interface ActiveRoom {
   uids: [string, string];
 }
 
-// Primary state maps (O(1) lookups & updates)
 const clients = new Map<string, ClientMeta>();
 const connectionsByIp = new Map<string, number>();
-const onlineUidSockets = new Map<string, Set<string>>(); // uid -> Set<clientId>
-const friendSubscribers = new Map<string, Set<string>>(); // targetFriendUid -> Set<subscriberClientId>
+const onlineUidSockets = new Map<string, Set<string>>();
+const friendSubscribers = new Map<string, Set<string>>();
+const forumSubscribers = new Map<string, Set<string>>();
 const rooms = new Map<string, ActiveRoom>();
-
-// FIFO Indexed Matching Queues (O(1) enqueue/dequeue, O(bucket) matching)
-const globalQueue = new Set<string>(); // Set<clientId>
-const interestQueueByUni = new Map<string, Set<string>>(); // universityKey -> Set<clientId>
+const globalQueue = new Set<string>();
+const interestQueueByUni = new Map<string, Set<string>>();
 
 function safeSendRaw(ws: WebSocket, serialized: string) {
   if (ws.readyState !== WebSocket.OPEN) return;
-  // Backpressure protection: skip non-critical pushes to badly stalled sockets
   if (ws.bufferedAmount > 512 * 1024) return;
   try {
     ws.send(serialized);
   } catch {
-    // ignore transient broken pipe; close handler cleans up
+    // ignore broken socket
   }
 }
 
@@ -374,6 +1056,40 @@ function addToQueue(meta: ClientMeta, mode: MatchMode, interest: string) {
   }
 }
 
+function leaveForumSubscription(meta: ClientMeta) {
+  if (!meta.activeForumSlug) return;
+  const prevSlug = meta.activeForumSlug;
+  meta.activeForumSlug = null;
+  const subs = forumSubscribers.get(prevSlug);
+  if (subs) {
+    subs.delete(meta.id);
+    if (subs.size === 0) forumSubscribers.delete(prevSlug);
+  }
+  broadcastToForum(prevSlug, {
+    type: 'forum:presence',
+    slug: prevSlug,
+    activeCount: getForumSubscribersCount(prevSlug),
+  });
+}
+
+function joinForumSubscription(meta: ClientMeta, slug: string) {
+  if (!VALID_UNIVERSITY_SLUGS.has(slug)) return;
+  if (meta.activeForumSlug === slug) return;
+  leaveForumSubscription(meta);
+  meta.activeForumSlug = slug;
+  let subs = forumSubscribers.get(slug);
+  if (!subs) {
+    subs = new Set();
+    forumSubscribers.set(slug, subs);
+  }
+  subs.add(meta.id);
+  broadcastToForum(slug, {
+    type: 'forum:presence',
+    slug,
+    activeCount: getForumSubscribersCount(slug),
+  });
+}
+
 function unregisterFriendSubscriptions(meta: ClientMeta) {
   for (const fid of meta.friendUids) {
     const subs = friendSubscribers.get(fid);
@@ -409,7 +1125,6 @@ function sendFriendOnlineStatus(target: ClientMeta) {
   });
 }
 
-// Notify ONLY friends subscribed to `changedUid` (O(degree), not O(N^2)!)
 function notifyFriendsOfUid(changedUid: string) {
   const subs = friendSubscribers.get(changedUid);
   if (!subs || subs.size === 0) return;
@@ -452,7 +1167,6 @@ function getPresenceSnapshot() {
   };
 }
 
-// Coalesced presence broadcast: even 5,000 events/sec broadcast once every ~450ms with 1 JSON.stringify
 let presenceTimer: NodeJS.Timeout | null = null;
 function schedulePresenceBroadcast() {
   if (presenceTimer) return;
@@ -506,24 +1220,13 @@ function canMatch(a: ClientMeta, b: ClientMeta, ignoreSkipCooldown: boolean): bo
     if (b.lastPartnerUid === a.uid && now - b.lastPartnerAt < SKIP_COOLDOWN_MS) return false;
   }
 
-  if (a.queueMode === 'global') {
-    return true;
-  }
+  if (a.queueMode === 'global') return true;
 
-  // Interest Chat: STRICTLY own university ONLY + matching interest(s)
-  if (!a.universityKey || !b.universityKey || a.universityKey !== b.universityKey) {
-    return false;
-  }
-
+  if (!a.universityKey || !b.universityKey || a.universityKey !== b.universityKey) return false;
   const wantedA = a.queueInterestLower;
   const wantedB = b.queueInterestLower;
-
-  if (wantedA && wantedA !== 'any interest' && !b.interestsSet.has(wantedA) && wantedB !== wantedA) {
-    return false;
-  }
-  if (wantedB && wantedB !== 'any interest' && !a.interestsSet.has(wantedB) && wantedA !== wantedB) {
-    return false;
-  }
+  if (wantedA && wantedA !== 'any interest' && !b.interestsSet.has(wantedA) && wantedB !== wantedA) return false;
+  if (wantedB && wantedB !== 'any interest' && !a.interestsSet.has(wantedB) && wantedA !== wantedB) return false;
   if ((!wantedA || wantedA === 'any interest') && (!wantedB || wantedB === 'any interest')) {
     if (a.interestsSet.size > 0 && b.interestsSet.size > 0) {
       return hasAnySharedInterest(a, b);
@@ -548,17 +1251,12 @@ function buildPartnerPayload(partner: ClientMeta, mode: MatchMode) {
 
 function tryMatch(client: ClientMeta) {
   if (!client.queueMode || client.activeRoomId) return;
-
   const bucket =
-    client.queueMode === 'global'
-      ? globalQueue
-      : interestQueueByUni.get(client.universityKey);
-
+    client.queueMode === 'global' ? globalQueue : interestQueueByUni.get(client.universityKey);
   if (!bucket || bucket.size < 2) return;
 
   let chosen: ClientMeta | null = null;
   let fallback: ClientMeta | null = null;
-
   for (const candidateId of bucket) {
     if (candidateId === client.id) continue;
     const candidate = clients.get(candidateId);
@@ -575,7 +1273,6 @@ function tryMatch(client: ClientMeta) {
     }
   }
 
-  // Only bypass skip cooldown if no fresh stranger is waiting and user waited a moment or queue has only 2
   const candidate = chosen || (bucket.size === 2 && fallback ? fallback : null);
   if (!candidate) return;
 
@@ -612,7 +1309,6 @@ function tryMatch(client: ClientMeta) {
     sharedInterest: clientSeesShared ? rawShared : '',
     partner: buildPartnerPayload(candidate, mode),
   });
-
   safeSend(candidate.ws, {
     type: 'match:found',
     roomId,
@@ -620,7 +1316,6 @@ function tryMatch(client: ClientMeta) {
     sharedInterest: candidateSeesShared ? rawShared : '',
     partner: buildPartnerPayload(client, mode),
   });
-
   schedulePresenceBroadcast();
 }
 
@@ -629,7 +1324,6 @@ function leaveRoom(client: ClientMeta, reason: 'left' | 'disconnected' | 'blocke
   const room = rooms.get(client.activeRoomId);
   client.activeRoomId = null;
   if (!room) return;
-
   rooms.delete(room.id);
   const partnerClientId = room.clients[0] === client.id ? room.clients[1] : room.clients[0];
   const partner = clients.get(partnerClientId);
@@ -643,9 +1337,10 @@ function leaveRoom(client: ClientMeta, reason: 'left' | 'disconnected' | 'blocke
   }
 }
 
-// Heartbeat sweeps zombie connections so online counts & RAM never leak
 const heartbeatTimer = setInterval(() => {
   sharedVerifyLimiter.cleanup();
+  authRateLimiter.cleanup();
+  mediaRateLimiter.cleanup();
   for (const meta of clients.values()) {
     if (!meta.isAlive) {
       meta.ws.terminate();
@@ -662,6 +1357,7 @@ const heartbeatTimer = setInterval(() => {
 
 wss.on('close', () => {
   clearInterval(heartbeatTimer);
+  clearInterval(forumCleanupTimer);
   if (presenceTimer) clearTimeout(presenceTimer);
 });
 
@@ -691,6 +1387,7 @@ wss.on('connection', (ws, req) => {
     queueInterest: '',
     queueInterestLower: '',
     activeRoomId: null,
+    activeForumSlug: null,
     lastPartnerUid: '',
     lastPartnerAt: 0,
     limiter: new SlidingRateLimiter(),
@@ -699,19 +1396,20 @@ wss.on('connection', (ws, req) => {
   clients.set(clientId, meta);
   safeSend(ws, getPresenceSnapshot());
 
+  // Extract cookie token on upgrade so browser session works immediately
+  const upgradeCookies = parseCookies(req.headers.cookie);
+  const cookieToken = upgradeCookies[SESSION_COOKIE_NAME] || '';
+
   ws.on('pong', () => {
     meta.isAlive = true;
   });
 
   ws.on('error', () => {
-    // Prevent uncaught socket error events from bubbling
+    // ignore socket errors
   });
 
-  ws.on('message', async (raw) => {
-    if (!meta.limiter.allow('any', 60, 5000)) {
-      return;
-    }
-
+  ws.on('message', (raw) => {
+    if (!meta.limiter.allow('any', 60, 5000)) return;
     let msg: Record<string, unknown>;
     try {
       msg = JSON.parse(raw.toString());
@@ -723,27 +1421,24 @@ wss.on('connection', (ws, req) => {
     const type = typeof msg.type === 'string' ? msg.type : '';
 
     if (type === 'presence:hello') {
-      if (!meta.limiter.allow('hello', 12, 15_000)) return;
+      if (!meta.limiter.allow('hello', 16, 15_000)) return;
 
-      const idToken = typeof msg.idToken === 'string' ? msg.idToken : '';
       let verifiedUid = '';
-
       if (meta.authenticated && meta.uid) {
-        // Already cryptographically verified on this socket; disallow changing UID
         verifiedUid = meta.uid;
       } else {
-        const verified = await verifyFirebaseIdToken(idToken);
+        const suppliedToken = typeof msg.sessionToken === 'string' ? msg.sessionToken : cookieToken;
+        const verified = verifySessionToken(suppliedToken);
         if (!verified) {
           safeSend(ws, {
             type: 'auth:error',
-            reason: 'Session verification failed. Please sign in again.',
+            reason: 'Session expired. Please sign in with your Student ID and password.',
           });
           return;
         }
         verifiedUid = verified.uid;
       }
 
-      // Guard if socket disconnected while verifying token
       if (ws.readyState !== WebSocket.OPEN || !clients.has(clientId)) return;
 
       const wasFirstSocketForUid = !onlineUidSockets.has(verifiedUid);
@@ -758,45 +1453,25 @@ wss.on('connection', (ws, req) => {
         sockSet.add(clientId);
       }
 
-      const rawNick = typeof msg.nickname === 'string' ? msg.nickname.trim().slice(0, 24) : 'Student';
-      const nickCheck = checkSlang(rawNick);
-      meta.nickname = rawNick && !nickCheck.blocked ? rawNick : 'Student';
-
+      const profile = store.profiles[verifiedUid];
       const prevUniKey = meta.universityKey;
-      meta.university = typeof msg.university === 'string' ? msg.university.trim().slice(0, 120) : '';
+      meta.nickname = profile?.nickname || 'Student';
+      meta.university = profile?.university || '';
       meta.universityKey = meta.university.toLowerCase();
-      meta.department = typeof msg.department === 'string' ? msg.department.trim().slice(0, 100) : '';
+      meta.department = profile?.department || '';
+      const combinedInterests = [
+        ...(profile?.interests || []),
+        ...(profile?.customInterests || []),
+      ];
+      meta.interests = combinedInterests;
+      meta.interestsSet = new Set(combinedInterests.map((x) => x.toLowerCase()));
+      meta.showUniversityInGlobal = Boolean(profile?.showUniversityInGlobal);
+      meta.showInterestsInGlobal = Boolean(profile?.showInterestsInGlobal);
 
-      const cleanInterests = Array.isArray(msg.interests)
-        ? msg.interests
-            .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
-            .map((x) => x.trim().slice(0, 40))
-            .slice(0, 50)
-        : [];
-      meta.interests = cleanInterests;
-      meta.interestsSet = new Set(cleanInterests.map((x) => x.toLowerCase()));
-
-      meta.showUniversityInGlobal = Boolean(msg.showUniversityInGlobal);
-      meta.showInterestsInGlobal = Boolean(msg.showInterestsInGlobal);
-
-      const nextFriends = new Set(
-        Array.isArray(msg.friendUids)
-          ? msg.friendUids
-              .filter((x): x is string => typeof x === 'string' && x.length > 0 && x.length <= 128)
-              .slice(0, 300)
-          : []
-      );
+      const nextFriends = new Set(Object.keys(store.friends[verifiedUid] || {}));
       registerFriendSubscriptions(meta, nextFriends);
+      meta.blockedUids = new Set(Object.keys(store.blocked[verifiedUid] || {}));
 
-      meta.blockedUids = new Set(
-        Array.isArray(msg.blockedUids)
-          ? msg.blockedUids
-              .filter((x): x is string => typeof x === 'string' && x.length > 0 && x.length <= 128)
-              .slice(0, 300)
-          : []
-      );
-
-      // Re-index interest queue if user edited university in Profile while waiting
       if (meta.queueMode === 'interest' && prevUniKey !== meta.universityKey) {
         if (prevUniKey) {
           const oldBucket = interestQueueByUni.get(prevUniKey);
@@ -815,7 +1490,6 @@ wss.on('connection', (ws, req) => {
         }
       }
 
-      // Immediately push auth:ready, friend statuses, and fresh presence snapshot
       safeSend(ws, { type: 'auth:ready', uid: verifiedUid });
       sendFriendOnlineStatus(meta);
       if (wasFirstSocketForUid) {
@@ -827,8 +1501,18 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
-    // All subsequent actions strictly require a cryptographically verified Firebase UID
     if (!meta.authenticated || !meta.uid) return;
+
+    if (type === 'forum:join') {
+      const slug = typeof msg.slug === 'string' ? msg.slug : '';
+      joinForumSubscription(meta, slug);
+      return;
+    }
+
+    if (type === 'forum:leave') {
+      leaveForumSubscription(meta);
+      return;
+    }
 
     if (type === 'queue:join') {
       if (!meta.limiter.allow('queue', 10, 10_000)) return;
@@ -869,7 +1553,6 @@ wss.on('connection', (ws, req) => {
       if (!room) return;
       const text = typeof msg.text === 'string' ? msg.text.trim().slice(0, 800) : '';
       if (!text) return;
-
       const slang = checkSlang(text);
       if (slang.blocked) {
         safeSend(ws, {
@@ -888,7 +1571,6 @@ wss.on('connection', (ws, req) => {
         text,
         timestamp: Date.now(),
       });
-
       for (const cid of room.clients) {
         const target = clients.get(cid);
         if (target) safeSendRaw(target.ws, serialized);
@@ -910,32 +1592,13 @@ wss.on('connection', (ws, req) => {
           isTyping: Boolean(msg.isTyping),
         });
       }
-      return;
-    }
-
-    if (type === 'friend:notify') {
-      if (!meta.limiter.allow('friendNotify', 8, 15_000)) return;
-      const targetUid = typeof msg.toUid === 'string' ? msg.toUid.slice(0, 128) : '';
-      if (!targetUid || targetUid === meta.uid) return;
-      const targetSockets = onlineUidSockets.get(targetUid);
-      if (!targetSockets) return;
-      for (const targetCid of targetSockets) {
-        const target = clients.get(targetCid);
-        if (target && !target.blockedUids.has(meta.uid)) {
-          safeSend(target.ws, {
-            type: 'friend:incoming',
-            fromUid: meta.uid,
-            fromNickname: meta.nickname,
-            fromUniversity: meta.university,
-          });
-        }
-      }
     }
   });
 
   ws.on('close', () => {
     leaveRoom(meta, 'disconnected');
     removeFromQueue(meta);
+    leaveForumSubscription(meta);
     unregisterFriendSubscriptions(meta);
     clients.delete(clientId);
 
@@ -997,7 +1660,6 @@ async function start() {
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`CampusTalk server listening on http://localhost:${PORT}`);
-    console.log(`Firebase Auth token verification project: ${firebaseProjectId || 'not configured'}`);
   });
 }
 

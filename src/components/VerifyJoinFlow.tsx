@@ -3,49 +3,37 @@ import {
   Camera,
   CheckCircle2,
   ChevronLeft,
-  Eye,
-  EyeOff,
   Loader2,
   ShieldCheck,
   Smartphone,
   Laptop,
   Upload,
   AlertCircle,
-  Lock,
   ArrowRight,
   RefreshCw,
 } from 'lucide-react';
-import {
-  createUserWithEmailAndPassword,
-  GoogleAuthProvider,
-  signInWithPopup,
-} from 'firebase/auth';
-import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
-import { auth, db } from '../lib/firebase';
-import { getApiUrl } from '../lib/endpoints';
+import { api, compressImageForScan } from '../lib/api';
 import { checkSlang } from '../shared/slangFilter';
-import { DEPARTMENTS, UNIVERSITY_DIRECTORY } from '../shared/universities';
-import type { PublicProfile, VerificationResult } from '../types';
+import { DEPARTMENTS } from '../shared/universities';
+import type { PublicProfile, SessionInfo, VerificationResult } from '../types';
 
 interface VerifyJoinFlowProps {
   onBackHome: () => void;
-  onGoLogin: () => void;
-  onAccountReady: (profile: PublicProfile) => void;
+  onEntered: (profile: PublicProfile, sessionInfo: SessionInfo) => void;
 }
 
-type Step = 1 | 2 | 3;
+type Step = 1 | 2;
 
 export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
   onBackHome,
-  onGoLogin,
-  onAccountReady,
+  onEntered,
 }) => {
   const [step, setStep] = useState<Step>(1);
   const [isMobile, setIsMobile] = useState(false);
 
-  // Step 1: Camera / Upload & verification
+  // Step 1: Fast Camera / Any-Photo Student ID check (proof of human)
   const [imageDataUrl, setImageDataUrl] = useState<string | null>(null);
-  const [imageMime, setImageMime] = useState<'image/jpeg' | 'image/png' | 'image/webp'>('image/jpeg');
+  const [imageMime, setImageMime] = useState<string>('image/jpeg');
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState('');
   const [verifying, setVerifying] = useState(false);
@@ -55,18 +43,11 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
   const streamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Step 2: Review editable campus metadata
-  const [selectedUni, setSelectedUni] = useState('');
+  // Step 2: Confirm campus & pick anonymous nickname — enter immediately!
   const [department, setDepartment] = useState('');
-
-  // Step 3: Account creation
   const [nickname, setNickname] = useState('');
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [showPass, setShowPass] = useState(false);
-  const [creating, setCreating] = useState(false);
-  const [authError, setAuthError] = useState('');
-  const [needsConsoleGuide, setNeedsConsoleGuide] = useState(false);
+  const [entering, setEntering] = useState(false);
+  const [enterError, setEnterError] = useState('');
 
   useEffect(() => {
     const mobileQuery =
@@ -91,7 +72,11 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
     setVerifyError('');
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
         audio: false,
       });
       streamRef.current = stream;
@@ -103,395 +88,261 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
         }
       });
     } catch {
-      setCameraError('Camera access was denied or unavailable. Please allow camera permission or upload a clear photo of your ID.');
+      setCameraError(
+        'Camera permission was denied or unavailable. Tap "Upload Any Photo" to pick a photo from your device.'
+      );
     }
   };
 
-  const captureFromCamera = () => {
-    const video = videoRef.current;
-    if (!video || !video.videoWidth) {
-      setCameraError('Camera is still warming up. Wait a moment and try again.');
-      return;
-    }
-    const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.drawImage(video, 0, 0);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
-    setImageDataUrl(dataUrl);
-    setImageMime('image/jpeg');
-    setResult(null);
-    setVerifyError('');
-    stopCamera();
-  };
-
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
-      setVerifyError('Please upload a JPG, PNG, or WEBP image.');
-      return;
-    }
-    if (file.size > 8 * 1024 * 1024) {
-      setVerifyError('Please upload an image smaller than 8 MB.');
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setImageDataUrl(reader.result);
-        setImageMime(file.type as 'image/jpeg' | 'image/png' | 'image/webp');
-        setResult(null);
-        setVerifyError('');
-      }
-    };
-    reader.readAsDataURL(file);
-  };
-
-  const runVerification = async () => {
-    if (!imageDataUrl) {
-      setVerifyError('Please scan or upload your Student ID card first.');
-      return;
-    }
+  const runScanWithImage = async (dataUrl: string, mimeType: string) => {
     setVerifying(true);
     setVerifyError('');
     try {
-      const resp = await fetch(getApiUrl('/api/verify-id'), {
+      const resp = await fetch('/api/verify-id', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          imageBase64: imageDataUrl,
-          mimeType: imageMime,
-        }),
+        body: JSON.stringify({ imageBase64: dataUrl, mimeType }),
       });
       const contentType = resp.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) {
-        setVerifyError(
-          resp.status === 404
-            ? 'Verification endpoint (/api/verify-id) was not found on this host. Make sure you deployed with Vercel/Netlify functions or the Node server enabled.'
-            : 'Verification service returned an unexpected response. Please check that GEMINI_API_KEY is configured in your host environment variables and try again.'
-        );
+        setVerifyError('Verification service returned an unexpected response. Please try again.');
         return;
       }
       const data = (await resp.json()) as VerificationResult & { error?: string };
       if (!resp.ok) {
-        setVerifyError(data.error || 'Verification service could not process this image.');
+        setVerifyError(data.error || 'Could not scan this photo. Please try again.');
         return;
       }
       setResult(data);
-      if (data.verified && data.matchedUniversity) {
-        setSelectedUni(data.matchedUniversity.name);
+      if (data.verified && data.matchedUniversity && data.verificationToken) {
         setDepartment(data.department || '');
         setStep(2);
       } else {
         setVerifyError(
-          data.failureReason || 'We could not confirm this as a currently active Bangladesh university student ID.'
+          data.failureReason ||
+            'Could not confirm this as an active Bangladesh student ID. Try a brighter photo showing your university, ID number, and study period.'
         );
       }
     } catch {
-      setVerifyError('Network error while checking your Student ID. Please verify your internet connection and host API settings, then try again.');
+      setVerifyError('Network error while scanning your ID. Check your connection and try again.');
     } finally {
       setVerifying(false);
     }
   };
 
-  const persistNewStudent = async (uid: string, accountEmail: string) => {
-    const cleanNickname = nickname.trim();
-    const uni = selectedUni || result?.matchedUniversity?.name || UNIVERSITY_DIRECTORY[0].name;
-    const dept = department.trim() || 'Other';
-    const gradYear = result?.graduationYear && result.graduationYear >= 2024 ? result.graduationYear : new Date().getFullYear() + 2;
-
-    const publicProfile: PublicProfile = {
-      uid,
-      nickname: cleanNickname.slice(0, 24),
-      university: uni.slice(0, 120),
-      department: dept.slice(0, 100),
-      bio: '',
-      interests: [],
-      customInterests: [],
-      showUniversityInGlobal: false,
-      showInterestsInGlobal: false,
-      verified: true,
-    };
-
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'users', uid), {
-      uid,
-      email: accountEmail.slice(0, 120),
-      studentIdMasked: result?.studentIdMasked || 'Verified',
-      university: uni.slice(0, 120),
-      department: dept.slice(0, 100),
-      graduationYear: gradYear,
-      verified: true,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    batch.set(doc(db, 'profiles', uid), {
-      ...publicProfile,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-
-    await batch.commit();
-
-    // Clear ID preview from memory immediately after account setup
-    setImageDataUrl(null);
-    onAccountReady(publicProfile);
-  };
-
-  const handleEmailSignup = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAuthError('');
-    setNeedsConsoleGuide(false);
-
-    const nickCheck = checkSlang(nickname);
-    if (nickCheck.blocked) {
-      setAuthError('Nickname contains restricted language. Please choose another nickname.');
+  const captureFromCamera = async () => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth) {
+      setCameraError('Camera is warming up — wait a second and tap again.');
       return;
     }
-    if (nickname.trim().length < 2 || nickname.trim().length > 24) {
-      setAuthError('Choose an anonymous nickname between 2 and 24 characters.');
-      return;
-    }
-
-    const existingUser = auth.currentUser;
-    if (!existingUser) {
-      if (!email.trim().includes('@')) {
-        setAuthError('Enter a valid email address.');
-        return;
-      }
-      if (password.length < 8) {
-        setAuthError('Password must be at least 8 characters long.');
-        return;
-      }
-    }
-
-    setCreating(true);
-    try {
-      if (existingUser) {
-        await persistNewStudent(existingUser.uid, existingUser.email || email.trim());
-        return;
-      }
-      const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
-      await persistNewStudent(cred.user.uid, cred.user.email || email.trim());
-    } catch (err: unknown) {
-      const code = (err as { code?: string })?.code || '';
-      if (code === 'auth/operation-not-allowed') {
-        setNeedsConsoleGuide(true);
-        setAuthError(
-          'Email/Password sign-up is not yet enabled in your Firebase project. Enable it in Firebase Console or continue instantly with Google below.'
-        );
-      } else if (code === 'auth/email-already-in-use') {
-        setAuthError('This email already has an account. Please use Log in instead.');
-      } else if (code === 'auth/weak-password') {
-        setAuthError('Password is too weak. Use at least 8 characters with letters and numbers.');
-      } else if (code === 'auth/invalid-email') {
-        setAuthError('Please enter a valid email address.');
-      } else if (code === 'auth/too-many-requests') {
-        setAuthError('Too many attempts. Please wait a few minutes and try again.');
-      } else if (code === 'auth/network-request-failed') {
-        setAuthError('Network error while creating your account. Check your connection and try again.');
+    const maxDim = 1024;
+    let w = video.videoWidth;
+    let h = video.videoHeight;
+    if (w > maxDim || h > maxDim) {
+      if (w >= h) {
+        h = Math.round((h * maxDim) / w);
+        w = maxDim;
       } else {
-        setAuthError((err as Error)?.message || 'Could not create your account right now.');
+        w = Math.round((w * maxDim) / h);
+        h = maxDim;
       }
-    } finally {
-      setCreating(false);
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(video, 0, 0, w, h);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+    setImageDataUrl(dataUrl);
+    setImageMime('image/jpeg');
+    setResult(null);
+    setVerifyError('');
+    stopCamera();
+    await runScanWithImage(dataUrl, 'image/jpeg');
+  };
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = '';
+    setVerifyError('');
+    setResult(null);
+    try {
+      const optimized = await compressImageForScan(file);
+      setImageDataUrl(optimized.dataUrl);
+      setImageMime(optimized.mimeType);
+      await runScanWithImage(optimized.dataUrl, optimized.mimeType);
+    } catch {
+      setVerifyError('Could not read that photo. Please try another image.');
     }
   };
 
-  const handleGoogleSignup = async () => {
-    setAuthError('');
-    const nickCheck = checkSlang(nickname);
-    if (nickCheck.blocked) {
-      setAuthError('Nickname contains restricted language. Please choose another nickname.');
-      return;
-    }
-    if (nickname.trim().length < 2 || nickname.trim().length > 24) {
-      setAuthError('First choose your anonymous nickname (2–24 characters), then continue with Google.');
+  const handleEnter = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setEnterError('');
+
+    if (!result?.verificationToken) {
+      setEnterError('Your ID scan expired. Please scan your Student ID card again.');
       return;
     }
 
-    setCreating(true);
-    try {
-      if (auth.currentUser) {
-        await persistNewStudent(auth.currentUser.uid, auth.currentUser.email || '');
+    const cleanNick = nickname.trim();
+    if (cleanNick) {
+      const nickCheck = checkSlang(cleanNick);
+      if (nickCheck.blocked) {
+        setEnterError('Nickname contains restricted language. Please choose another nickname.');
         return;
       }
-      const provider = new GoogleAuthProvider();
-      const cred = await signInWithPopup(auth, provider);
-      await persistNewStudent(cred.user.uid, cred.user.email || '');
-    } catch (err: unknown) {
-      const code = (err as { code?: string })?.code || '';
-      if (code === 'auth/popup-blocked') {
-        setAuthError('Popup was blocked by your browser. Please allow popups or use Email sign-up above.');
-      } else if (code === 'auth/unauthorized-domain') {
-        setAuthError('This domain is not authorized yet in Firebase Console (Authentication → Settings → Authorized domains).');
-      } else if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
-        setAuthError((err as Error)?.message || 'Google sign-in failed. Please try again.');
+      if (cleanNick.length < 2 || cleanNick.length > 24) {
+        setEnterError('Choose an anonymous nickname between 2 and 24 characters.');
+        return;
       }
+    }
+
+    setEntering(true);
+    try {
+      const data = await api.enterWithStudentId({
+        verificationToken: result.verificationToken,
+        nickname: cleanNick,
+        department: department.trim() || result.department || 'Other',
+      });
+      setImageDataUrl(null);
+      onEntered(data.profile, data.sessionInfo);
+    } catch (err) {
+      setEnterError((err as Error)?.message || 'Could not enter CampusTalk right now.');
     } finally {
-      setCreating(false);
+      setEntering(false);
     }
   };
 
   const nickSlang = checkSlang(nickname);
 
   return (
-    <div className="min-h-screen py-8 sm:py-12 px-5 sm:px-7">
-      <div className="max-w-3xl mx-auto">
-        {/* Top return strip */}
-        <div className="flex items-center justify-between mb-8">
+    <div className="min-h-[100dvh] py-5 sm:py-10 px-4 sm:px-7 ct-safe-top ct-safe-bottom">
+      <div className="max-w-2xl mx-auto">
+        <div className="flex items-center justify-between gap-3 mb-6">
           <button
-            onClick={step === 1 ? onBackHome : () => setStep((s) => (s - 1) as Step)}
-            className="inline-flex items-center gap-2 text-sm font-semibold text-[#bdc7df] hover:text-white transition-colors cursor-pointer"
+            onClick={step === 1 ? onBackHome : () => setStep(1)}
+            className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#c8d2e8] hover:text-white transition-colors cursor-pointer py-1.5"
           >
             <ChevronLeft className="w-4 h-4" />
-            <span>{step === 1 ? 'Back to home' : 'Back'}</span>
+            <span>{step === 1 ? 'Home' : 'Scan again'}</span>
           </button>
 
-          <button
-            onClick={onGoLogin}
-            className="text-xs font-bold text-[#b7a7ff] hover:text-white transition-colors cursor-pointer"
-          >
-            Already have an account? Log in
-          </button>
+          <span className="text-xs sm:text-sm font-semibold text-[#9ef3d5]">
+            No login · No password
+          </span>
         </div>
 
-        {/* Step progress strip */}
-        <div className="grid grid-cols-3 gap-2 mb-8">
+        {/* Simple 2-Step Strip */}
+        <div className="grid grid-cols-2 gap-3 mb-6">
           {[
-            { id: 1, label: 'Verify Student ID' },
-            { id: 2, label: 'Review details' },
-            { id: 3, label: 'Create account' },
+            { id: 1, label: '1. Scan Student ID' },
+            { id: 2, label: '2. Pick Nickname & Enter' },
           ].map((item) => (
-            <div key={item.id} className="space-y-2">
+            <div key={item.id} className="space-y-1.5">
               <div
                 className={`h-1.5 rounded-full transition-colors ${
                   step >= item.id ? 'bg-gradient-to-r from-[#9278ff] to-[#54b8ff]' : 'bg-white/10'
                 }`}
               />
-              <div className={`text-xs font-semibold ${step >= item.id ? 'text-[#f5f7ff]' : 'text-[#7f8ba8]'}`}>
+              <div
+                className={`text-xs sm:text-sm font-semibold ${
+                  step >= item.id ? 'text-[#f5f7ff]' : 'text-[#8492b0]'
+                }`}
+              >
                 {item.label}
               </div>
             </div>
           ))}
         </div>
 
-        {/* STEP 1: Scan or Upload Student ID */}
+        {/* STEP 1: Fast Camera / Any-Photo Scan */}
         {step === 1 && (
-          <div className="ct-card rounded-3xl p-6 sm:p-9 ct-enter">
-            <div className="flex items-start justify-between gap-4 mb-6">
+          <div className="ct-card rounded-3xl p-5 sm:p-8 ct-enter">
+            <div className="flex items-start justify-between gap-3 mb-5">
               <div>
-                <h1 className="font-display font-extrabold text-3xl sm:text-4xl text-white tracking-tight">
-                  Show your <span className="ct-grad-text">Student ID</span>
+                <h1 className="font-display font-extrabold text-2xl sm:text-4xl text-white tracking-tight">
+                  Scan your <span className="ct-grad-text">Student ID</span>
                 </h1>
-                <p className="text-sm text-[#a8b2ca] mt-2 leading-relaxed max-w-xl">
-                  We verify your university against our Bangladesh database, check that your graduation year is currently active, and confirm card authenticity markers.
+                <p className="text-[15px] text-[#b3bfd8] mt-2 leading-relaxed">
+                  No signup, no email, no password. Just scan or upload your Student ID card as quick proof you’re a student and jump straight in.
                 </p>
               </div>
               <div className="hidden sm:flex items-center gap-1.5 text-xs font-semibold text-[#c8baff] bg-[#9278ff]/15 border border-[#9278ff]/30 px-3 py-1.5 rounded-xl shrink-0">
                 {isMobile ? <Smartphone className="w-3.5 h-3.5" /> : <Laptop className="w-3.5 h-3.5" />}
-                <span>{isMobile ? 'Mobile scan' : 'Laptop upload'}</span>
+                <span>Fast scan</span>
               </div>
             </div>
 
-            {/* Privacy Assurance Notice */}
-            <div className="flex items-start gap-3 p-4 rounded-2xl bg-[#6ee7c2]/[0.08] border border-[#6ee7c2]/25 mb-6">
+            <div className="flex items-start gap-3 p-4 rounded-2xl bg-[#6ee7c2]/[0.08] border border-[#6ee7c2]/25 mb-5">
               <ShieldCheck className="w-5 h-5 text-[#6ee7c2] shrink-0 mt-0.5" />
-              <div className="text-xs leading-relaxed text-[#d8f7ec]">
-                <span className="font-bold text-[#9ef3d5]">Privacy first:</span> We do{' '}
-                <strong>not</strong> check your face, take a selfie, or store your Student ID photo or personal details. We only confirm whether you are an active student.
+              <div className="text-sm leading-relaxed text-[#d8f7ec]">
+                <strong>Saved only in this browser:</strong> Everything stays on this device until you clear your cookies or browser history. Your ID photo is never stored.
               </div>
             </div>
-
-            {/* Primary action adapts to Mobile (Camera) vs Laptop (Upload) */}
-            {isMobile ? (
-              <div className="space-y-4">
-                {!cameraActive && !imageDataUrl && (
-                  <button
-                    onClick={startCamera}
-                    className="w-full py-12 px-6 rounded-2xl border-2 border-dashed border-[#9278ff]/50 bg-[#9278ff]/[0.08] hover:bg-[#9278ff]/[0.14] transition-colors flex flex-col items-center justify-center text-center cursor-pointer"
-                  >
-                    <div className="w-14 h-14 rounded-2xl bg-[#9278ff]/25 text-[#d7cbff] flex items-center justify-center mb-4">
-                      <Camera className="w-7 h-7" />
-                    </div>
-                    <div className="text-base font-bold text-white">Scan Student ID with Camera</div>
-                    <div className="text-xs text-[#a8b2ca] mt-1">
-                      Align the front of your card inside the frame
-                    </div>
-                  </button>
-                )}
-
-                <div className="flex justify-center">
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="inline-flex items-center gap-2 text-xs font-bold text-[#b7a7ff] hover:text-white cursor-pointer"
-                  >
-                    <Upload className="w-3.5 h-3.5" />
-                    <span>Or upload a photo from gallery</span>
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                {!cameraActive && !imageDataUrl && (
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="w-full py-12 px-6 rounded-2xl border-2 border-dashed border-[#9278ff]/50 bg-[#9278ff]/[0.08] hover:bg-[#9278ff]/[0.14] transition-colors flex flex-col items-center justify-center text-center cursor-pointer"
-                  >
-                    <div className="w-14 h-14 rounded-2xl bg-[#9278ff]/25 text-[#d7cbff] flex items-center justify-center mb-4">
-                      <Upload className="w-7 h-7" />
-                    </div>
-                    <div className="text-base font-bold text-white">Upload Student ID Image</div>
-                    <div className="text-xs text-[#a8b2ca] mt-1">
-                      JPG, PNG, or WEBP · Clear photo of the front of your card (max 8 MB)
-                    </div>
-                  </button>
-                )}
-
-                <div className="flex justify-center">
-                  <button
-                    type="button"
-                    onClick={cameraActive ? stopCamera : startCamera}
-                    className="inline-flex items-center gap-2 text-xs font-bold text-[#b7a7ff] hover:text-white cursor-pointer"
-                  >
-                    <Camera className="w-3.5 h-3.5" />
-                    <span>{cameraActive ? 'Stop camera' : 'Or scan using webcam / camera'}</span>
-                  </button>
-                </div>
-              </div>
-            )}
 
             <input
               ref={fileInputRef}
               type="file"
-              accept="image/jpeg,image/png,image/webp"
+              accept="image/*"
               onChange={handleFileChange}
               className="hidden"
             />
 
-            {/* Live Camera Feed */}
+            {!cameraActive && !imageDataUrl && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <button
+                  type="button"
+                  onClick={startCamera}
+                  className="py-8 px-5 rounded-2xl border-2 border-dashed border-[#9278ff]/55 bg-[#9278ff]/[0.1] hover:bg-[#9278ff]/[0.16] transition-colors flex flex-col items-center justify-center text-center cursor-pointer"
+                >
+                  <div className="w-14 h-14 rounded-2xl bg-[#9278ff]/25 text-[#d7cbff] flex items-center justify-center mb-3">
+                    <Camera className="w-7 h-7" />
+                  </div>
+                  <div className="text-base font-bold text-white">Open Camera</div>
+                  <div className="text-xs text-[#b3bfd8] mt-1">Instant auto-scan on capture</div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="py-8 px-5 rounded-2xl border-2 border-dashed border-[#54b8ff]/45 bg-[#54b8ff]/[0.07] hover:bg-[#54b8ff]/[0.13] transition-colors flex flex-col items-center justify-center text-center cursor-pointer"
+                >
+                  <div className="w-14 h-14 rounded-2xl bg-[#54b8ff]/20 text-[#9ad9ff] flex items-center justify-center mb-3">
+                    <Upload className="w-7 h-7" />
+                  </div>
+                  <div className="text-base font-bold text-white">Upload Any Photo</div>
+                  <div className="text-xs text-[#b3bfd8] mt-1">Gallery, screenshot, HEIC, PNG, JPG…</div>
+                </button>
+              </div>
+            )}
+
             {cameraActive && (
-              <div className="mt-5 space-y-3">
+              <div className="mt-4 space-y-3">
                 <div className="relative rounded-2xl overflow-hidden bg-black border border-white/15">
-                  <video ref={videoRef} autoPlay playsInline muted className="w-full max-h-[340px] object-cover" />
-                  <div className="absolute inset-6 sm:inset-10 border-2 border-[#6ee7c2]/75 rounded-2xl pointer-events-none" />
+                  <video
+                    ref={videoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className="w-full h-[56vw] max-h-[360px] object-cover"
+                  />
+                  <div className="absolute inset-4 sm:inset-8 border-2 border-[#6ee7c2]/80 rounded-2xl pointer-events-none" />
                 </div>
                 <div className="flex gap-3">
                   <button
                     onClick={captureFromCamera}
-                    className="ct-btn-primary flex-1 py-3 rounded-xl text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+                    className="ct-btn-primary flex-1 py-4 rounded-xl text-base font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
                   >
-                    <Camera className="w-4 h-4" />
-                    <span>Capture ID Card</span>
+                    <Camera className="w-5 h-5" />
+                    <span>Capture & Scan</span>
                   </button>
                   <button
                     onClick={stopCamera}
-                    className="px-4 py-3 rounded-xl text-sm font-bold bg-white/5 border border-white/12 text-white hover:bg-white/10 cursor-pointer"
+                    className="px-4 py-4 rounded-xl text-sm font-bold bg-white/5 border border-white/12 text-white hover:bg-white/10 cursor-pointer"
                   >
                     Cancel
                   </button>
@@ -500,37 +351,43 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
             )}
 
             {cameraError && (
-              <div className="mt-4 flex items-start gap-2.5 p-3.5 rounded-xl bg-[#ffd27a]/10 border border-[#ffd27a]/30 text-xs text-[#f6e0ae]">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="mt-4 flex items-start gap-2.5 p-4 rounded-xl bg-[#ffd27a]/10 border border-[#ffd27a]/30 text-sm text-[#f6e0ae]">
+                <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
                 <span>{cameraError}</span>
               </div>
             )}
 
-            {/* Preview Captured/Uploaded Image */}
             {imageDataUrl && !cameraActive && (
-              <div className="mt-5 space-y-4">
-                <div className="rounded-2xl overflow-hidden border border-white/15 bg-[#060b18] p-3">
+              <div className="mt-4 space-y-4">
+                <div className="rounded-2xl overflow-hidden border border-white/15 bg-[#060b18] p-2.5 relative">
                   <img
                     src={imageDataUrl}
                     alt="Student ID preview"
-                    className="max-h-64 mx-auto rounded-xl object-contain"
+                    className="max-h-60 w-full mx-auto rounded-xl object-contain"
                   />
+                  {verifying && (
+                    <div className="absolute inset-0 bg-[#080e1e]/75 backdrop-blur-xs flex flex-col items-center justify-center gap-2.5 rounded-2xl">
+                      <Loader2 className="w-9 h-9 text-[#9278ff] animate-spin" />
+                      <span className="text-sm font-bold text-white">Checking Student ID…</span>
+                    </div>
+                  )}
                 </div>
-                <div className="flex flex-wrap gap-3">
+
+                <div className="flex flex-col sm:flex-row gap-3">
                   <button
-                    onClick={runVerification}
+                    onClick={() => runScanWithImage(imageDataUrl, imageMime)}
                     disabled={verifying}
-                    className="ct-btn-primary flex-1 inline-flex items-center justify-center gap-2 px-5 py-3.5 rounded-xl text-sm font-bold cursor-pointer"
+                    className="ct-btn-primary flex-1 inline-flex items-center justify-center gap-2 px-5 py-3.5 rounded-xl text-[15px] font-bold cursor-pointer"
                   >
                     {verifying ? (
                       <>
                         <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Checking Student ID…</span>
+                        <span>Checking…</span>
                       </>
                     ) : (
                       <>
                         <ShieldCheck className="w-4 h-4" />
-                        <span>Verify Student Status</span>
+                        <span>Scan Again</span>
                       </>
                     )}
                   </button>
@@ -541,255 +398,133 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
                       setResult(null);
                     }}
                     disabled={verifying}
-                    className="inline-flex items-center gap-2 px-4 py-3.5 rounded-xl text-sm font-semibold text-[#e6eaff] bg-white/5 border border-white/12 hover:bg-white/10 cursor-pointer"
+                    className="inline-flex items-center justify-center gap-2 px-4 py-3.5 rounded-xl text-sm font-semibold text-[#e6eaff] bg-white/6 border border-white/14 hover:bg-white/12 cursor-pointer"
                   >
                     <RefreshCw className="w-4 h-4" />
-                    <span>Retake / Replace</span>
+                    <span>Choose another photo</span>
                   </button>
                 </div>
               </div>
             )}
 
             {verifyError && (
-              <div className="mt-5 flex items-start gap-3 p-4 rounded-2xl bg-[#ff8eb2]/10 border border-[#ff8eb2]/30 text-sm text-[#ffc4d6]">
+              <div className="mt-4 flex items-start gap-3 p-4 rounded-2xl bg-[#ff8eb2]/10 border border-[#ff8eb2]/30 text-sm text-[#ffc4d6]">
                 <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
                 <div>
-                  <div className="font-bold text-white mb-0.5">Could not verify this Student ID</div>
-                  <div className="text-xs leading-relaxed">{verifyError}</div>
+                  <div className="font-bold text-white mb-0.5">Could not verify this ID</div>
+                  <div className="leading-relaxed">{verifyError}</div>
                 </div>
               </div>
             )}
 
-            {/* Quick feedback if card read partially */}
             {result && !result.verified && (
-              <div className="mt-4 p-4 rounded-2xl bg-white/[0.04] border border-white/10 text-xs text-[#c6d0e8] space-y-1">
-                <div>University detected: <b className="text-white">{result.detectedUniversityName || 'Not clearly legible'}</b></div>
-                <div>Graduation / validity year: <b className="text-white">{result.graduationYear || 'Not detected'}</b></div>
-                <div>Authenticity check: <b className="text-white capitalize">{result.authenticityLevel}</b></div>
+              <div className="mt-4 p-4 rounded-2xl bg-white/[0.04] border border-white/10 text-sm text-[#c6d0e8] space-y-1">
+                <div>Name: <b className="text-white">{result.studentName || 'Not detected'}</b></div>
+                <div>Student ID: <b className="text-white">{result.rawStudentId || 'Not detected'}</b></div>
+                <div>University: <b className="text-white">{result.detectedUniversityName || 'Not detected'}</b></div>
+                <div>Study period: <b className="text-white">{result.studyPeriod || result.graduationYear || 'Not detected'}</b></div>
               </div>
             )}
           </div>
         )}
 
-        {/* STEP 2: Review Extracted Verification Data */}
+        {/* STEP 2: Confirm University & Pick Nickname — Enter Straight In! */}
         {step === 2 && result && (
-          <div className="ct-card rounded-3xl p-6 sm:p-9 ct-enter">
-            <div className="flex items-center gap-3 mb-5">
+          <form onSubmit={handleEnter} className="ct-card rounded-3xl p-5 sm:p-8 ct-enter space-y-5">
+            <div className="flex items-center gap-3">
               <div className="w-12 h-12 rounded-2xl bg-[#6ee7c2]/20 text-[#6ee7c2] flex items-center justify-center shrink-0">
                 <CheckCircle2 className="w-6 h-6" />
               </div>
               <div>
                 <h2 className="font-display font-extrabold text-2xl sm:text-3xl text-white">
-                  Student status verified
+                  You’re Verified!
                 </h2>
-                <p className="text-xs text-[#9ef3d5] mt-0.5">{result.privacyNote}</p>
+                <p className="text-xs sm:text-sm text-[#9ef3d5] mt-0.5">
+                  No email or password needed. Your ID photo was not saved.
+                </p>
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 my-6">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/10">
-                <div className="text-[11px] text-[#a8b2ca]">Matched university</div>
-                <div className="text-sm font-bold text-white mt-1">
+                <div className="text-xs text-[#a8b2ca]">University</div>
+                <div className="text-sm sm:text-[15px] font-bold text-white mt-1">
                   {result.matchedUniversity?.name || result.detectedUniversityName}
                 </div>
-                <div className="text-[11px] text-[#9ef3d5] mt-1">
-                  {result.matchedUniversity?.type} · Bangladesh register match
-                </div>
               </div>
 
               <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/10">
-                <div className="text-[11px] text-[#a8b2ca]">Student ID (masked)</div>
-                <div className="text-sm font-bold text-white mt-1 tabular-nums">
-                  {result.studentIdMasked}
-                </div>
-                <div className="text-[11px] text-[#a8b2ca] mt-1">
-                  Never shown to other students
-                </div>
-              </div>
-
-              <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/10">
-                <div className="text-[11px] text-[#a8b2ca]">Graduation / valid timeline</div>
-                <div className="text-sm font-bold text-white mt-1 tabular-nums">
-                  {result.graduationYear} {result.validThroughLabel ? `(${result.validThroughLabel})` : ''}
-                </div>
-                <div className="text-[11px] text-[#9ef3d5] mt-1">Active running student</div>
-              </div>
-
-              <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/10">
-                <div className="text-[11px] text-[#a8b2ca]">Card authenticity check</div>
-                <div className="text-sm font-bold text-white mt-1 capitalize">
-                  {result.authenticityLevel} confidence
-                </div>
-                <div className="text-[11px] text-[#a8b2ca] mt-1 truncate">
-                  {result.authenticitySignals.join(' · ') || 'Official card layout & seal verified'}
+                <div className="text-xs text-[#a8b2ca]">Study Period</div>
+                <div className="text-sm sm:text-[15px] font-bold text-white mt-1 tabular-nums">
+                  {result.studyPeriod || `Expected ${result.graduationYear}`}
                 </div>
               </div>
             </div>
 
-            <div className="space-y-4 mb-7">
-              <div>
-                <label className="block text-xs font-bold text-[#dce3f5] mb-1.5">
-                  Department (you can edit this anytime in Profile)
-                </label>
-                <select
-                  value={DEPARTMENTS.includes(department) ? department : department ? 'Other' : ''}
-                  onChange={(e) => setDepartment(e.target.value)}
-                  className="w-full rounded-xl bg-[#070d1d] border border-white/15 px-4 py-3 text-sm text-white focus:outline-none focus:border-[#9278ff]"
-                >
-                  <option value="">Select your department</option>
-                  {DEPARTMENTS.map((dept) => (
-                    <option key={dept} value={dept}>
-                      {dept}
-                    </option>
-                  ))}
-                </select>
-              </div>
+            <div>
+              <label className="block text-sm font-bold text-[#dce3f5] mb-1.5">
+                Anonymous nickname (leave blank for a random one)
+              </label>
+              <input
+                type="text"
+                value={nickname}
+                onChange={(e) => setNickname(e.target.value)}
+                maxLength={24}
+                placeholder="e.g. Moonlight27"
+                className="w-full rounded-xl bg-[#070d1d] border border-white/15 px-4 py-3.5 text-base text-white placeholder-[#74809c] focus:outline-none focus:border-[#9278ff]"
+              />
+              {nickSlang.blocked && (
+                <p className="text-xs text-[#ff8eb2] mt-1">{nickSlang.reason}</p>
+              )}
             </div>
+
+            <div>
+              <label className="block text-sm font-bold text-[#dce3f5] mb-1.5">
+                Department (editable anytime in Profile)
+              </label>
+              <select
+                value={DEPARTMENTS.includes(department) ? department : department ? 'Other' : ''}
+                onChange={(e) => setDepartment(e.target.value)}
+                className="w-full rounded-xl bg-[#070d1d] border border-white/15 px-4 py-3.5 text-base text-white focus:outline-none focus:border-[#9278ff]"
+              >
+                <option value="">Select your department</option>
+                {DEPARTMENTS.map((dept) => (
+                  <option key={dept} value={dept}>
+                    {dept}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/10 text-xs sm:text-sm text-[#a8b2ca] leading-relaxed">
+              Your profile, friends, and friend chats stay saved in this browser until you clear your cookies or history. On another device, just scan your ID again.
+            </div>
+
+            {enterError && (
+              <div className="p-3.5 rounded-xl bg-[#ff8eb2]/10 border border-[#ff8eb2]/30 text-sm text-[#ffc4d6] flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{enterError}</span>
+              </div>
+            )}
 
             <button
-              onClick={() => setStep(3)}
-              className="ct-btn-primary w-full inline-flex items-center justify-center gap-2 py-3.5 rounded-xl text-sm font-bold cursor-pointer"
+              type="submit"
+              disabled={entering || nickSlang.blocked}
+              className="ct-btn-primary w-full inline-flex items-center justify-center gap-2 py-4 rounded-xl text-base font-bold cursor-pointer"
             >
-              <span>Continue to create account</span>
-              <ArrowRight className="w-4 h-4" />
-            </button>
-          </div>
-        )}
-
-        {/* STEP 3: Create Email/Password Account (or Google) + Anonymous Nickname */}
-        {step === 3 && (
-          <div className="ct-card rounded-3xl p-6 sm:p-9 ct-enter">
-            <div className="flex items-center gap-2 text-xs text-[#9ef3d5] mb-2">
-              <CheckCircle2 className="w-4 h-4" />
-              <span>{selectedUni} verified</span>
-            </div>
-            <h2 className="font-display font-extrabold text-2xl sm:text-3xl text-white">
-              Create your <span className="ct-grad-text">CampusTalk account</span>
-            </h2>
-            <p className="text-sm text-[#a8b2ca] mt-1.5 mb-6">
-              Your email and password stay private. Other students only see the anonymous nickname you pick here.
-            </p>
-
-            <form onSubmit={handleEmailSignup} className="space-y-4">
-              <div>
-                <label className="block text-xs font-bold text-[#dce3f5] mb-1.5">
-                  Anonymous nickname
-                </label>
-                <input
-                  type="text"
-                  value={nickname}
-                  onChange={(e) => setNickname(e.target.value)}
-                  maxLength={24}
-                  placeholder="e.g. Moonlight27"
-                  className="w-full rounded-xl bg-[#070d1d] border border-white/15 px-4 py-3 text-sm text-white placeholder-[#74809c] focus:outline-none focus:border-[#9278ff]"
-                  required
-                />
-                {nickSlang.blocked && (
-                  <p className="text-xs text-[#ff8eb2] mt-1">{nickSlang.reason}</p>
-                )}
-              </div>
-
-              {auth.currentUser ? (
-                <div className="p-4 rounded-xl bg-[#6ee7c2]/10 border border-[#6ee7c2]/25 text-xs text-[#d8f7ec]">
-                  Signed in as <strong className="text-white">{auth.currentUser.email || 'Verified account'}</strong>. Just pick your anonymous nickname above to finish setup.
-                </div>
+              {entering ? (
+                <>
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                  <span>Entering CampusTalk…</span>
+                </>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs font-bold text-[#dce3f5] mb-1.5">
-                      Your email
-                    </label>
-                    <input
-                      type="email"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      placeholder="you@example.com"
-                      autoComplete="email"
-                      className="w-full rounded-xl bg-[#070d1d] border border-white/15 px-4 py-3 text-sm text-white placeholder-[#74809c] focus:outline-none focus:border-[#9278ff]"
-                      required
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-bold text-[#dce3f5] mb-1.5">
-                      New password
-                    </label>
-                    <div className="relative">
-                      <input
-                        type={showPass ? 'text' : 'password'}
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder="At least 8 characters"
-                        autoComplete="new-password"
-                        minLength={8}
-                        className="w-full rounded-xl bg-[#070d1d] border border-white/15 pl-4 pr-11 py-3 text-sm text-white placeholder-[#74809c] focus:outline-none focus:border-[#9278ff]"
-                        required
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowPass((v) => !v)}
-                        aria-label="Toggle password visibility"
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-[#a8b2ca] hover:text-white cursor-pointer"
-                      >
-                        {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
-                    </div>
-                  </div>
-                </div>
+                <>
+                  <span>Enter CampusTalk</span>
+                  <ArrowRight className="w-5 h-5" />
+                </>
               )}
-
-              {authError && (
-                <div className="p-3.5 rounded-xl bg-[#ff8eb2]/10 border border-[#ff8eb2]/30 text-xs text-[#ffc4d6] space-y-1.5">
-                  <div className="flex items-start gap-2">
-                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                    <span>{authError}</span>
-                  </div>
-                  {needsConsoleGuide && (
-                    <div className="pl-6 text-[#ffd27a]">
-                      In Firebase Console → Authentication → Sign-in method, turn on <strong>Email/Password</strong> to activate email sign-up.
-                    </div>
-                  )}
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={creating || nickSlang.blocked}
-                className="ct-btn-primary w-full py-3.5 rounded-xl text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
-              >
-                {creating ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>{auth.currentUser ? 'Finishing setup…' : 'Creating account…'}</span>
-                  </>
-                ) : (
-                  <>
-                    <Lock className="w-4 h-4" />
-                    <span>{auth.currentUser ? 'Finish & Enter CampusTalk' : 'Create Account & Enter CampusTalk'}</span>
-                  </>
-                )}
-              </button>
-            </form>
-
-            {!auth.currentUser && (
-              <>
-                <div className="flex items-center gap-3 my-5 text-xs text-[#8e9bb7]">
-                  <div className="h-px flex-1 bg-white/10" />
-                  <span>or</span>
-                  <div className="h-px flex-1 bg-white/10" />
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleGoogleSignup}
-                  disabled={creating || nickSlang.blocked}
-                  className="w-full py-3 rounded-xl text-sm font-bold text-white bg-white/[0.06] border border-white/15 hover:bg-white/[0.12] transition-colors cursor-pointer disabled:opacity-50"
-                >
-                  Continue with Google
-                </button>
-              </>
-            )}
-          </div>
+            </button>
+          </form>
         )}
       </div>
     </div>

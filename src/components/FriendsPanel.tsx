@@ -2,32 +2,35 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Ban,
   Check,
+  ChevronLeft,
+  ImagePlus,
+  Infinity as InfinityIcon,
+  Loader2,
   MessageCircle,
   RotateCcw,
   Send,
   ShieldAlert,
+  Trash2,
   UserMinus,
   Users,
   X,
 } from 'lucide-react';
+import { api, prepareStickerMedia } from '../lib/api';
 import {
-  addDoc,
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  limit,
-  onSnapshot,
-  orderBy,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  writeBatch,
-} from 'firebase/firestore';
-import { db } from '../lib/firebase';
+  clearLocalDmMessages,
+  getLocalDmMessages,
+  saveLocalDmMessages,
+} from '../lib/browserStore';
 import { checkSlang } from '../shared/slangFilter';
 import type { BlockedEntry, DirectMessage, FriendEntry, FriendRequest, PublicProfile } from '../types';
+
+export interface DmLiveEvent {
+  type: 'dm:message' | 'dm:deleted' | 'dm:cleared';
+  roomId: string;
+  message?: DirectMessage;
+  messageId?: string;
+  seq: number;
+}
 
 interface FriendsPanelProps {
   profile: PublicProfile;
@@ -36,6 +39,10 @@ interface FriendsPanelProps {
   incomingRequests: FriendRequest[];
   outgoingRequests: FriendRequest[];
   blockedUsers: BlockedEntry[];
+  dmEvent: DmLiveEvent | null;
+  onAcceptRequest: (req: FriendRequest) => Promise<void>;
+  onDeclineRequest: (req: FriendRequest) => Promise<void>;
+  onCancelRequest: (req: FriendRequest) => Promise<void>;
   onUnfriend: (friend: FriendEntry) => Promise<void>;
   onBlock: (targetUid: string, targetNickname: string) => Promise<void>;
   onUnblock: (blockedUid: string) => Promise<void>;
@@ -52,18 +59,27 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
   incomingRequests,
   outgoingRequests,
   blockedUsers,
+  dmEvent,
+  onAcceptRequest,
+  onDeclineRequest,
+  onCancelRequest,
   onUnfriend,
   onBlock,
   onUnblock,
 }) => {
   const [selectedFriend, setSelectedFriend] = useState<FriendEntry | null>(null);
   const [messages, setMessages] = useState<DirectMessage[]>([]);
+  const [loadingMsgs, setLoadingMsgs] = useState(false);
   const [draft, setDraft] = useState('');
+  const [mediaPreview, setMediaPreview] = useState<string | null>(null);
+  const [mediaBusy, setMediaBusy] = useState(false);
   const [warning, setWarning] = useState('');
   const [sending, setSending] = useState(false);
   const [showBlocked, setShowBlocked] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
   const [actionError, setActionError] = useState('');
   const endRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (selectedFriend && !friends.some((f) => f.uid === selectedFriend.uid)) {
@@ -71,99 +87,82 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     }
   }, [friends, selectedFriend]);
 
+  const activeRoomId = selectedFriend
+    ? selectedFriend.roomId || buildDmRoomId(profile.uid, selectedFriend.uid)
+    : null;
+
   useEffect(() => {
-    if (!selectedFriend) {
+    if (!activeRoomId) {
       setMessages([]);
+      setConfirmClear(false);
+      setMediaPreview(null);
       return;
     }
-    const roomId = selectedFriend.roomId || buildDmRoomId(profile.uid, selectedFriend.uid);
-    const colPath = `dmRooms/${roomId}/messages`;
-    const q = query(collection(db, colPath), orderBy('createdAt', 'asc'), limit(80));
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        setMessages(
-          snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<DirectMessage, 'id'>),
-          }))
-        );
-      },
-      (err) => {
-        console.error('DM listener error:', err);
-        setActionError('Could not load messages right now. Please try again.');
-      }
-    );
-    return unsub;
-  }, [selectedFriend, profile.uid]);
+    let cancelled = false;
+    const cached = getLocalDmMessages(activeRoomId);
+    setMessages(cached);
+    setLoadingMsgs(cached.length === 0);
+    setActionError('');
+    setConfirmClear(false);
+    api
+      .getDmMessages(activeRoomId)
+      .then((data) => {
+        if (!cancelled) {
+          setMessages(data.messages);
+          saveLocalDmMessages(activeRoomId, data.messages);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled && cached.length === 0) {
+          setActionError((err as Error)?.message || 'Could not load messages right now.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingMsgs(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeRoomId]);
+
+  useEffect(() => {
+    if (!dmEvent || !activeRoomId || dmEvent.roomId !== activeRoomId) return;
+    if (dmEvent.type === 'dm:message' && dmEvent.message) {
+      const incoming = dmEvent.message;
+      setMessages((prev) => {
+        const next = prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming];
+        saveLocalDmMessages(activeRoomId, next);
+        return next;
+      });
+    } else if (dmEvent.type === 'dm:deleted' && dmEvent.messageId) {
+      setMessages((prev) => {
+        const next = prev.filter((m) => m.id !== dmEvent.messageId);
+        saveLocalDmMessages(activeRoomId, next);
+        return next;
+      });
+    } else if (dmEvent.type === 'dm:cleared') {
+      setMessages([]);
+      clearLocalDmMessages(activeRoomId);
+    }
+  }, [dmEvent, activeRoomId]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length]);
 
-  const acceptRequest = async (req: FriendRequest) => {
+  const handleStickerPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = '';
     setActionError('');
-    const roomId = buildDmRoomId(req.fromUid, req.toUid);
-    const participants = [req.fromUid, req.toUid].sort();
+    setMediaBusy(true);
     try {
-      const existingRoom = await getDoc(doc(db, 'dmRooms', roomId));
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'friendRequests', req.id), {
-        status: 'accepted',
-        updatedAt: serverTimestamp(),
-      });
-      if (!existingRoom.exists()) {
-        batch.set(doc(db, 'dmRooms', roomId), {
-          participants,
-          lastMessage: 'You are now friends. Say hello!',
-          lastSenderUid: profile.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-      batch.set(doc(db, 'users', profile.uid, 'friends', req.fromUid), {
-        uid: req.fromUid,
-        nickname: req.fromNickname,
-        university: req.fromUniversity,
-        department: '',
-        roomId,
-        createdAt: serverTimestamp(),
-      });
-      batch.set(doc(db, 'users', req.fromUid, 'friends', profile.uid), {
-        uid: profile.uid,
-        nickname: profile.nickname,
-        university: profile.university,
-        department: profile.department,
-        roomId,
-        createdAt: serverTimestamp(),
-      });
-      await batch.commit();
+      const dataUrl = await prepareStickerMedia(file);
+      setMediaPreview(dataUrl);
     } catch (err) {
-      console.error('Accept friend request error:', err);
-      setActionError('Could not accept this friend request right now. Please try again.');
-    }
-  };
-
-  const declineRequest = async (req: FriendRequest) => {
-    setActionError('');
-    try {
-      await updateDoc(doc(db, 'friendRequests', req.id), {
-        status: 'declined',
-        updatedAt: serverTimestamp(),
-      });
-    } catch (err) {
-      console.error('Decline friend request error:', err);
-      setActionError('Could not decline this request right now.');
-    }
-  };
-
-  const cancelRequest = async (req: FriendRequest) => {
-    setActionError('');
-    try {
-      await deleteDoc(doc(db, 'friendRequests', req.id));
-    } catch (err) {
-      console.error('Cancel friend request error:', err);
-      setActionError('Could not cancel this request right now.');
+      setActionError((err as Error)?.message || 'Could not load that GIF or sticker.');
+    } finally {
+      setMediaBusy(false);
     }
   };
 
@@ -171,70 +170,99 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
 
   const sendDm = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedFriend) return;
+    if (!activeRoomId || !selectedFriend) return;
     const text = draft.trim();
-    if (!text) return;
-    const check = checkSlang(text);
-    if (check.blocked) {
-      setWarning(check.reason || 'This message contains restricted language.');
-      return;
+    const media = mediaPreview || undefined;
+    if (!text && !media) return;
+    if (text) {
+      const check = checkSlang(text);
+      if (check.blocked) {
+        setWarning(check.reason || 'This message contains restricted language.');
+        return;
+      }
     }
     setWarning('');
     setActionError('');
     setSending(true);
-    const roomId = selectedFriend.roomId || buildDmRoomId(profile.uid, selectedFriend.uid);
     try {
-      await addDoc(collection(db, `dmRooms/${roomId}/messages`), {
-        senderUid: profile.uid,
-        senderNickname: profile.nickname,
+      const data = await api.sendDmMessage(activeRoomId, {
         text: text.slice(0, 800),
-        createdAt: serverTimestamp(),
+        mediaBase64: media,
+      });
+      setMessages((prev) => {
+        const next = prev.some((m) => m.id === data.message.id) ? prev : [...prev, data.message];
+        saveLocalDmMessages(activeRoomId, next);
+        return next;
       });
       setDraft('');
-      await updateDoc(doc(db, 'dmRooms', roomId), {
-        lastMessage: text.slice(0, 200),
-        lastSenderUid: profile.uid,
-        updatedAt: serverTimestamp(),
-      }).catch(() => {});
+      setMediaPreview(null);
     } catch (err) {
-      console.error('Send DM error:', err);
-      setActionError('Message could not be sent. Please check your connection and try again.');
+      setActionError((err as Error)?.message || 'Message could not be sent. Please try again.');
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleDeleteMsg = async (msgId: string) => {
+    if (!activeRoomId) return;
+    setActionError('');
+    try {
+      await api.deleteDmMessage(activeRoomId, msgId);
+      setMessages((prev) => {
+        const next = prev.filter((m) => m.id !== msgId);
+        saveLocalDmMessages(activeRoomId, next);
+        return next;
+      });
+    } catch (err) {
+      setActionError((err as Error)?.message || 'Could not delete this message.');
+    }
+  };
+
+  const handleClearChat = async () => {
+    if (!activeRoomId) return;
+    setActionError('');
+    try {
+      await api.clearDmMessages(activeRoomId);
+      setMessages([]);
+      clearLocalDmMessages(activeRoomId);
+      setConfirmClear(false);
+    } catch (err) {
+      setActionError((err as Error)?.message || 'Could not clear this chat.');
     }
   };
 
   const onlineFriendsCount = friends.filter((f) => onlineFriendUids.has(f.uid)).length;
 
   return (
-    <div className="space-y-6 ct-enter">
-      <div className="flex flex-wrap items-end justify-between gap-3">
+    <div className="space-y-5 ct-enter">
+      {/* Header (hidden on mobile when actively inside a friend's full-screen chat) */}
+      <div className={`${selectedFriend ? 'hidden lg:flex' : 'flex'} flex-wrap items-end justify-between gap-3`}>
         <div>
           <h1 className="font-display font-extrabold text-2xl sm:text-3xl text-white">Friends</h1>
-          <p className="text-sm text-[#a8b2ca] mt-1">
-            Private messaging with students you connected with — live online/offline status included.
+          <p className="text-sm sm:text-[15px] text-[#b3bfd8] mt-1">
+            Private chats stay saved in this browser until you delete them or clear your cookies.
           </p>
         </div>
 
         <button
           onClick={() => setShowBlocked((v) => !v)}
-          className="px-3.5 py-2 rounded-xl text-xs font-bold text-[#c6d0e8] bg-white/[0.05] border border-white/12 hover:bg-white/10 transition-colors cursor-pointer"
+          className="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold text-[#c6d0e8] bg-white/[0.05] border border-white/12 hover:bg-white/10 transition-colors cursor-pointer"
         >
-          {showBlocked ? 'Hide blocked list' : `Blocked (${blockedUsers.length})`}
+          {showBlocked ? 'Hide blocked' : `Blocked (${blockedUsers.length})`}
         </button>
       </div>
 
       {actionError && (
-        <div className="px-4 py-2.5 rounded-2xl bg-[#ff8eb2]/10 border border-[#ff8eb2]/30 text-xs text-[#ffc4d6] flex items-center gap-2">
+        <div className="px-4 py-3 rounded-2xl bg-[#ff8eb2]/10 border border-[#ff8eb2]/30 text-sm text-[#ffc4d6] flex items-center gap-2">
           <ShieldAlert className="w-4 h-4 shrink-0" />
           <span>{actionError}</span>
         </div>
       )}
 
       {/* Incoming Friend Requests */}
-      {incomingRequests.length > 0 && (
-        <div className="ct-card rounded-2xl p-5 space-y-3">
-          <div className="text-xs font-bold text-[#c8baff]">
+      {!selectedFriend && incomingRequests.length > 0 && (
+        <div className="ct-card rounded-2xl p-4 sm:p-5 space-y-3">
+          <div className="text-sm font-bold text-[#c8baff]">
             Friend requests ({incomingRequests.length})
           </div>
           {incomingRequests.map((req) => (
@@ -247,7 +275,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                   {req.fromNickname.slice(0, 1).toUpperCase()}
                 </div>
                 <div className="min-w-0">
-                  <div className="text-sm font-bold text-white truncate">{req.fromNickname}</div>
+                  <div className="text-[15px] font-bold text-white truncate">{req.fromNickname}</div>
                   <div className="text-xs text-[#a8b2ca] truncate">
                     {req.fromUniversity || 'Verified student'}
                     {req.sharedInterest ? ` · Shared: ${req.sharedInterest}` : ''}
@@ -256,15 +284,15 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
               </div>
               <div className="flex items-center gap-2">
                 <button
-                  onClick={() => acceptRequest(req)}
-                  className="ct-btn-primary inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold cursor-pointer"
+                  onClick={() => onAcceptRequest(req)}
+                  className="ct-btn-primary inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs sm:text-sm font-bold cursor-pointer"
                 >
                   <Check className="w-3.5 h-3.5" />
                   Accept
                 </button>
                 <button
-                  onClick={() => declineRequest(req)}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold text-[#c6d0e8] bg-white/[0.06] border border-white/12 hover:bg-white/12 cursor-pointer"
+                  onClick={() => onDeclineRequest(req)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs sm:text-sm font-semibold text-[#c6d0e8] bg-white/[0.06] border border-white/12 hover:bg-white/12 cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
                   Decline
@@ -274,7 +302,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                   title="Block user"
                   className="p-2 rounded-lg text-[#ff8eb2] bg-[#ff8eb2]/10 border border-[#ff8eb2]/25 hover:bg-[#ff8eb2]/20 cursor-pointer"
                 >
-                  <Ban className="w-3.5 h-3.5" />
+                  <Ban className="w-4 h-4" />
                 </button>
               </div>
             </div>
@@ -283,11 +311,11 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
       )}
 
       {/* Blocked Users Management */}
-      {showBlocked && (
-        <div className="ct-card rounded-2xl p-5 space-y-3">
-          <div className="text-xs font-bold text-[#ff8eb2]">Blocked users</div>
+      {showBlocked && !selectedFriend && (
+        <div className="ct-card rounded-2xl p-4 sm:p-5 space-y-3">
+          <div className="text-sm font-bold text-[#ff8eb2]">Blocked users</div>
           {blockedUsers.length === 0 ? (
-            <p className="text-xs text-[#a8b2ca]">You haven’t blocked anyone.</p>
+            <p className="text-sm text-[#a8b2ca]">You haven’t blocked anyone.</p>
           ) : (
             blockedUsers.map((b) => (
               <div
@@ -308,17 +336,17 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
         </div>
       )}
 
-      {/* Friends List + Private DM Split */}
+      {/* Split View (List / Full-screen DM on mobile) */}
       <div className="grid grid-cols-1 lg:grid-cols-[295px_1fr] gap-4">
-        <div className="ct-card rounded-2xl p-4 space-y-2 h-fit">
-          <div className="flex items-center justify-between text-xs font-bold text-[#a8b2ca] px-2 pb-1">
+        <div className={`${selectedFriend ? 'hidden lg:block' : 'block'} ct-card rounded-2xl p-4 space-y-2 h-fit`}>
+          <div className="flex items-center justify-between text-xs sm:text-sm font-bold text-[#a8b2ca] px-2 pb-1">
             <span>Your friends ({friends.length})</span>
             <span className="text-[#6ee7c2] tabular-nums">{onlineFriendsCount} online</span>
           </div>
 
           {friends.length === 0 ? (
-            <div className="p-5 text-center text-xs text-[#8e9bb7]">
-              <Users className="w-7 h-7 mx-auto mb-2 opacity-50" />
+            <div className="p-6 text-center text-sm text-[#8e9bb7]">
+              <Users className="w-8 h-8 mx-auto mb-2.5 opacity-50" />
               No friends yet. Add someone during Global Chat or Interest Chat!
             </div>
           ) : (
@@ -329,14 +357,14 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                 <button
                   key={f.uid}
                   onClick={() => setSelectedFriend(f)}
-                  className={`w-full text-left flex items-center gap-3 p-3 rounded-xl transition-colors cursor-pointer ${
+                  className={`w-full text-left flex items-center gap-3 p-3.5 rounded-xl transition-colors cursor-pointer ${
                     active
                       ? 'bg-[#9278ff]/22 border border-[#9278ff]/50'
                       : 'bg-white/[0.03] border border-transparent hover:bg-white/[0.07]'
                   }`}
                 >
                   <div className="relative shrink-0">
-                    <div className="w-9 h-9 rounded-full bg-gradient-to-br from-[#b39bff] to-[#58bde3] flex items-center justify-center text-[#090f1f] font-extrabold text-xs">
+                    <div className="w-10 h-10 rounded-full bg-gradient-to-br from-[#b39bff] to-[#58bde3] flex items-center justify-center text-[#090f1f] font-extrabold text-sm">
                       {f.nickname.slice(0, 1).toUpperCase()}
                     </div>
                     <span
@@ -347,8 +375,8 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                     />
                   </div>
                   <div className="min-w-0 flex-1">
-                    <div className="text-sm font-bold text-white truncate">{f.nickname}</div>
-                    <div className={`text-[11px] font-medium ${isOnline ? 'text-[#6ee7c2]' : 'text-[#8e9bb7]'}`}>
+                    <div className="text-[15px] font-bold text-white truncate">{f.nickname}</div>
+                    <div className={`text-xs font-medium ${isOnline ? 'text-[#6ee7c2]' : 'text-[#8e9bb7]'}`}>
                       {isOnline ? 'Online' : 'Offline'}
                     </div>
                   </div>
@@ -359,16 +387,16 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
 
           {outgoingRequests.length > 0 && (
             <div className="pt-3 mt-3 border-t border-white/10 space-y-2">
-              <div className="text-[11px] font-bold text-[#a8b2ca] px-2">Sent requests</div>
+              <div className="text-xs font-bold text-[#a8b2ca] px-2">Sent requests</div>
               {outgoingRequests.map((req) => (
                 <div
                   key={req.id}
-                  className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white/[0.03] text-xs"
+                  className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white/[0.03] text-sm"
                 >
                   <span className="text-[#dce3f5] truncate">{req.toNickname}</span>
                   <button
-                    onClick={() => cancelRequest(req)}
-                    className="text-[11px] text-[#a8b2ca] hover:text-[#ff8eb2] cursor-pointer"
+                    onClick={() => onCancelRequest(req)}
+                    className="text-xs text-[#a8b2ca] hover:text-[#ff8eb2] cursor-pointer"
                   >
                     Cancel
                   </button>
@@ -379,13 +407,17 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
         </div>
 
         {/* Private Direct Message Pane */}
-        <div className="ct-card rounded-3xl overflow-hidden flex flex-col min-h-[430px]">
+        <div
+          className={`${
+            selectedFriend ? 'flex' : 'hidden lg:flex'
+          } ct-card rounded-2xl sm:rounded-3xl overflow-hidden flex-col h-[calc(100dvh-10rem)] lg:h-[580px] min-h-[430px]`}
+        >
           {!selectedFriend ? (
             <div className="flex-1 flex flex-col items-center justify-center p-10 text-center text-[#a8b2ca]">
-              <MessageCircle className="w-9 h-9 mb-3 opacity-45" />
-              <div className="text-sm font-bold text-white">Select a friend to message</div>
-              <p className="text-xs mt-1 max-w-xs">
-                Messages are completely private between you and your friend. No email or student ID is ever visible.
+              <MessageCircle className="w-10 h-10 mb-3 opacity-45" />
+              <div className="text-base font-bold text-white">Select a friend to message</div>
+              <p className="text-sm mt-1 max-w-xs leading-relaxed">
+                Private messages stay forever until you delete them. Student ID and recovery email are never shown.
               </p>
             </div>
           ) : (
@@ -393,8 +425,16 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
               {(() => {
                 const isOnline = onlineFriendUids.has(selectedFriend.uid);
                 return (
-                  <div className="px-5 py-4 bg-white/[0.04] border-b border-white/10 flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-3 min-w-0">
+                  <div className="px-3.5 sm:px-5 py-3.5 bg-white/[0.04] border-b border-white/10 flex flex-wrap items-center justify-between gap-2 shrink-0">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedFriend(null)}
+                        aria-label="Back to friends list"
+                        className="lg:hidden w-9 h-9 rounded-xl bg-white/[0.06] border border-white/12 text-white flex items-center justify-center cursor-pointer shrink-0"
+                      >
+                        <ChevronLeft className="w-5 h-5" />
+                      </button>
                       <div className="relative shrink-0">
                         <div className="w-10 h-10 rounded-full bg-gradient-to-br from-[#b39bff] to-[#58bde3] flex items-center justify-center text-[#090f1f] font-extrabold text-sm">
                           {selectedFriend.nickname.slice(0, 1).toUpperCase()}
@@ -406,8 +446,8 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                         />
                       </div>
                       <div className="min-w-0">
-                        <div className="text-sm font-bold text-white truncate">{selectedFriend.nickname}</div>
-                        <div className="text-[11px] truncate">
+                        <div className="text-[15px] font-bold text-white truncate">{selectedFriend.nickname}</div>
+                        <div className="text-xs truncate">
                           <span className={isOnline ? 'text-[#6ee7c2] font-semibold' : 'text-[#8e9bb7]'}>
                             {isOnline ? 'Online' : 'Offline'}
                           </span>
@@ -417,59 +457,159 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                         </div>
                       </div>
                     </div>
-                    <div className="flex items-center gap-2">
+
+                    <div className="flex items-center gap-1.5">
+                      {!confirmClear ? (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmClear(true)}
+                          disabled={messages.length === 0}
+                          title="Clear chat history"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold text-[#c6d0e8] bg-white/[0.06] border border-white/12 hover:bg-white/12 disabled:opacity-40 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">Clear</span>
+                        </button>
+                      ) : (
+                        <div className="flex items-center gap-1.5 bg-[#ff8eb2]/15 border border-[#ff8eb2]/35 px-2.5 py-1 rounded-lg">
+                          <span className="text-xs text-[#ffc4d6] font-semibold">Clear all?</span>
+                          <button
+                            type="button"
+                            onClick={handleClearChat}
+                            className="text-xs font-extrabold text-white bg-[#ff6f9c] px-2 py-0.5 rounded cursor-pointer"
+                          >
+                            Yes
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmClear(false)}
+                            className="text-xs font-bold text-[#dce3f5] px-1.5 py-0.5 cursor-pointer"
+                          >
+                            No
+                          </button>
+                        </div>
+                      )}
                       <button
+                        type="button"
                         onClick={() => onUnfriend(selectedFriend)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-[#ffd27a] bg-[#ffd27a]/10 border border-[#ffd27a]/25 hover:bg-[#ffd27a]/20 transition-colors cursor-pointer"
+                        title="Unfriend"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold text-[#ffd27a] bg-[#ffd27a]/10 border border-[#ffd27a]/25 hover:bg-[#ffd27a]/20 cursor-pointer"
                       >
                         <UserMinus className="w-3.5 h-3.5" />
-                        <span>Unfriend</span>
+                        <span className="hidden sm:inline">Unfriend</span>
                       </button>
                       <button
+                        type="button"
                         onClick={() => onBlock(selectedFriend.uid, selectedFriend.nickname)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-[#ff8eb2] bg-[#ff8eb2]/10 border border-[#ff8eb2]/25 hover:bg-[#ff8eb2]/20 transition-colors cursor-pointer"
+                        title="Block"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold text-[#ff8eb2] bg-[#ff8eb2]/10 border border-[#ff8eb2]/25 hover:bg-[#ff8eb2]/20 cursor-pointer"
                       >
                         <Ban className="w-3.5 h-3.5" />
-                        <span>Block</span>
                       </button>
                     </div>
                   </div>
                 );
               })()}
 
-              <div className="flex-1 overflow-y-auto ct-scroll p-5 space-y-2.5 bg-[#020711]/30 max-h-[340px]">
-                {messages.length === 0 && (
-                  <div className="text-center text-xs text-[#8e9bb7] py-12">
+              {/* Browser-Saved Permanent Messages Note */}
+              <div className="px-4 py-1.5 bg-[#6ee7c2]/[0.07] border-b border-white/8 flex items-center gap-2 text-xs text-[#a8f0d8] shrink-0">
+                <InfinityIcon className="w-3.5 h-3.5 shrink-0" />
+                <span>Saved in this browser until you delete them or clear cookies.</span>
+              </div>
+
+              <div className="flex-1 overflow-y-auto ct-scroll p-3.5 sm:p-5 space-y-2.5 bg-[#020711]/30 min-h-0">
+                {loadingMsgs ? (
+                  <div className="flex items-center justify-center py-12 gap-2 text-[#a8b2ca]">
+                    <Loader2 className="w-5 h-5 text-[#9278ff] animate-spin" />
+                    <span className="text-sm">Loading conversation…</span>
+                  </div>
+                ) : messages.length === 0 ? (
+                  <div className="text-center text-sm text-[#8e9bb7] py-14">
                     Say hi to {selectedFriend.nickname}!
                   </div>
-                )}
-                {messages.map((m) => {
-                  const mine = m.senderUid === profile.uid;
-                  return (
-                    <div key={m.id} className={`flex ${mine ? 'justify-end' : 'justify-start'}`}>
-                      <div
-                        className={`max-w-[78%] px-4 py-2.5 rounded-2xl text-sm break-words ${
-                          mine
-                            ? 'bg-gradient-to-r from-[#7766d9] to-[#536fce] text-white rounded-br-sm'
-                            : 'bg-[#253254] text-[#f3f5ff] rounded-bl-sm'
-                        }`}
-                      >
-                        {m.text}
+                ) : (
+                  messages.map((m) => {
+                    const mine = m.senderUid === profile.uid;
+                    return (
+                      <div key={m.id} className={`flex items-end gap-1.5 ${mine ? 'justify-end' : 'justify-start'}`}>
+                        {mine && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteMsg(m.id)}
+                            aria-label="Delete message"
+                            title="Delete message"
+                            className="p-1.5 rounded-lg text-[#8c9ab8] hover:text-[#ff8eb2] hover:bg-[#ff8eb2]/12 transition-colors cursor-pointer shrink-0"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        <div
+                          className={`max-w-[82%] rounded-2xl break-words ${
+                            mine
+                              ? 'bg-gradient-to-r from-[#7766d9] to-[#536fce] text-white rounded-br-sm'
+                              : 'bg-[#253254] text-[#f3f5ff] rounded-bl-sm'
+                          } ${m.text ? 'px-4 py-2.5' : 'p-1.5'}`}
+                        >
+                          {m.mediaUrl && (
+                            <img
+                              src={m.mediaUrl}
+                              alt="Sent GIF or sticker"
+                              loading="lazy"
+                              className={`max-w-[210px] max-h-[210px] rounded-xl object-contain block ${
+                                m.text ? 'mb-2' : ''
+                              }`}
+                            />
+                          )}
+                          {m.text && <div className="text-[15px] leading-relaxed whitespace-pre-wrap">{m.text}</div>}
+                        </div>
                       </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })
+                )}
                 <div ref={endRef} />
               </div>
 
               {(draftCheck.blocked || warning) && (
-                <div className="px-4 py-2 bg-[#ff8eb2]/12 border-t border-[#ff8eb2]/30 flex items-center gap-2 text-xs text-[#ffc4d6]">
+                <div className="px-4 py-2 bg-[#ff8eb2]/12 border-t border-[#ff8eb2]/30 flex items-center gap-2 text-xs sm:text-sm text-[#ffc4d6] shrink-0">
                   <ShieldAlert className="w-4 h-4 shrink-0" />
                   <span>{draftCheck.reason || warning}</span>
                 </div>
               )}
 
-              <form onSubmit={sendDm} className="p-3.5 border-t border-white/10 flex items-center gap-2.5 bg-[#0d152a]">
+              {mediaPreview && (
+                <div className="px-4 py-2 bg-[#0b1326] border-t border-white/10 flex items-center justify-between gap-3 shrink-0">
+                  <img
+                    src={mediaPreview}
+                    alt="Sticker preview"
+                    className="h-12 w-auto rounded-lg border border-white/15 object-contain"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setMediaPreview(null)}
+                    className="p-1.5 rounded-lg bg-white/[0.06] text-white cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
+              <form onSubmit={sendDm} className="p-3 sm:p-3.5 border-t border-white/10 flex items-center gap-2 bg-[#0d152a] shrink-0">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/gif,image/webp,image/png,image/jpeg"
+                  onChange={handleStickerPick}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={mediaBusy || sending}
+                  title="Send GIF or sticker"
+                  className="h-11 px-3 rounded-xl bg-white/[0.06] border border-white/12 text-[#d7cbff] hover:bg-[#9278ff]/20 flex items-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  {mediaBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <ImagePlus className="w-4 h-4" />}
+                </button>
                 <input
                   type="text"
                   value={draft}
@@ -479,14 +619,14 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                   }}
                   maxLength={800}
                   placeholder={`Message ${selectedFriend.nickname}…`}
-                  className="flex-1 min-w-0 px-4 py-2.5 rounded-xl bg-white/[0.06] border border-white/12 text-sm text-white placeholder-[#7f8ba8] focus:outline-none focus:border-[#9278ff]"
+                  className="flex-1 min-w-0 h-11 px-3.5 sm:px-4 rounded-xl bg-white/[0.06] border border-white/12 text-base text-white placeholder-[#7f8ba8] focus:outline-none focus:border-[#9278ff]"
                 />
                 <button
                   type="submit"
-                  disabled={sending || !draft.trim() || draftCheck.blocked}
-                  className="ct-btn-primary px-4 py-2.5 rounded-xl text-sm font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                  disabled={sending || (!draft.trim() && !mediaPreview) || draftCheck.blocked}
+                  className="ct-btn-primary h-11 px-4 rounded-xl text-sm font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
                 >
-                  <Send className="w-4 h-4" />
+                  {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
                   <span className="hidden sm:inline">Send</span>
                 </button>
               </form>

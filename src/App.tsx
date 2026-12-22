@@ -1,64 +1,70 @@
 import { useEffect, useState } from 'react';
-import { onAuthStateChanged } from 'firebase/auth';
-import { doc, getDoc } from 'firebase/firestore';
 import { Loader2 } from 'lucide-react';
-import { auth, db } from './lib/firebase';
+import { api } from './lib/api';
+import {
+  clearAllBrowserData,
+  getLocalProfile,
+  getLocalSessionInfo,
+  saveLocalIdentity,
+  saveLocalProfile,
+} from './lib/browserStore';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LandingPage } from './components/LandingPage';
 import { VerifyJoinFlow } from './components/VerifyJoinFlow';
-import { LoginView } from './components/LoginView';
 import { AppShell } from './components/AppShell';
-import type { PublicProfile, ViewRoute } from './types';
+import type { PublicProfile, SessionInfo, ViewRoute } from './types';
 
 function CampusTalkApp() {
   const [route, setRoute] = useState<ViewRoute>('landing');
   const [authReady, setAuthReady] = useState(false);
   const [profile, setProfile] = useState<PublicProfile | null>(null);
-  const [profileError, setProfileError] = useState('');
-
-  const loadProfileForUid = async (uid: string): Promise<'found' | 'missing' | 'error'> => {
-    try {
-      const snap = await getDoc(doc(db, 'profiles', uid));
-      setProfileError('');
-      if (snap.exists()) {
-        setProfile(snap.data() as PublicProfile);
-        return 'found';
-      }
-      setProfile(null);
-      return 'missing';
-    } catch (err) {
-      console.error('Could not load user profile:', err);
-      setProfileError('Could not load your account right now. Please check your connection and try again.');
-      return 'error';
-    }
-  };
+  const [sessionInfo, setSessionInfo] = useState<SessionInfo | null>(null);
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (user) => {
-      if (user) {
-        await loadProfileForUid(user.uid);
-      } else {
+    let active = true;
+    // Optimistically show cached browser identity only while confirming cookie is still intact
+    const cachedProfile = getLocalProfile();
+    const cachedSession = getLocalSessionInfo();
+    if (cachedProfile && cachedSession) {
+      setProfile(cachedProfile);
+      setSessionInfo(cachedSession);
+    }
+
+    api
+      .getMe()
+      .then((data) => {
+        if (!active) return;
+        setProfile(data.profile);
+        setSessionInfo(data.sessionInfo);
+        saveLocalIdentity(data.profile, data.sessionInfo);
+      })
+      .catch(() => {
+        if (!active) return;
+        // Cookie was cleared or missing — wipe ALL local browser data so everything starts fresh!
+        clearAllBrowserData();
         setProfile(null);
-        setProfileError('');
-      }
-      setAuthReady(true);
-    });
-    return unsub;
+        setSessionInfo(null);
+        setRoute((curr) => (curr === 'app' ? 'verify' : curr));
+      })
+      .finally(() => {
+        if (active) setAuthReady(true);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
-  const handleSignedIn = async (uid: string) => {
-    const status = await loadProfileForUid(uid);
-    if (status === 'found') {
-      setRoute('app');
-    } else if (status === 'missing') {
-      // Signed in with Google but hasn't verified Student ID yet
-      setRoute('verify');
-    }
+  const handleResetSession = async () => {
+    await api.resetBrowserSession();
+    clearAllBrowserData();
+    setProfile(null);
+    setSessionInfo(null);
+    setRoute('landing');
   };
 
   if (!authReady) {
     return (
-      <div className="min-h-screen flex items-center justify-center">
+      <div className="min-h-[100dvh] flex items-center justify-center">
         <div className="ct-ambient" />
         <div className="flex flex-col items-center gap-3 text-[#c6d0e8]">
           <Loader2 className="w-7 h-7 text-[#9278ff] animate-spin" />
@@ -68,44 +74,14 @@ function CampusTalkApp() {
     );
   }
 
-  if (profileError && auth.currentUser && route !== 'landing') {
-    return (
-      <div className="min-h-screen flex items-center justify-center p-6">
-        <div className="ct-ambient" />
-        <div className="ct-card max-w-md w-full rounded-3xl p-7 text-center space-y-4">
-          <h2 className="font-display font-bold text-xl text-white">Connection hiccup</h2>
-          <p className="text-xs text-[#a8b2ca] leading-relaxed">{profileError}</p>
-          <div className="flex justify-center gap-3">
-            <button
-              onClick={() => auth.currentUser && handleSignedIn(auth.currentUser.uid)}
-              className="ct-btn-primary px-5 py-2.5 rounded-xl text-xs font-bold cursor-pointer"
-            >
-              Retry
-            </button>
-            <button
-              onClick={() => {
-                setProfileError('');
-                setRoute('landing');
-              }}
-              className="px-4 py-2.5 rounded-xl text-xs font-bold bg-white/5 border border-white/12 text-white cursor-pointer"
-            >
-              Home
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   return (
-    <div className="min-h-screen relative">
+    <div className="min-h-[100dvh] relative">
       <div className="ct-ambient" />
 
       {route === 'landing' && (
         <LandingPage
-          isAuthenticated={Boolean(profile)}
+          isAuthenticated={Boolean(profile && sessionInfo)}
           onStartJoin={() => setRoute('verify')}
-          onGoLogin={() => setRoute('login')}
           onEnterApp={() => setRoute('app')}
         />
       )}
@@ -113,40 +89,35 @@ function CampusTalkApp() {
       {route === 'verify' && (
         <VerifyJoinFlow
           onBackHome={() => setRoute('landing')}
-          onGoLogin={() => setRoute('login')}
-          onAccountReady={(newProfile) => {
+          onEntered={(newProfile, newSession) => {
+            saveLocalIdentity(newProfile, newSession);
             setProfile(newProfile);
+            setSessionInfo(newSession);
             setRoute('app');
           }}
         />
       )}
 
-      {route === 'login' && (
-        <LoginView
-          onBackHome={() => setRoute('landing')}
-          onStartJoin={() => setRoute('verify')}
-          onSignedIn={(uid) => handleSignedIn(uid)}
-        />
-      )}
-
-      {route === 'app' && profile && (
+      {route === 'app' && profile && sessionInfo && (
         <AppShell
           profile={profile}
-          onProfileUpdated={(next) => setProfile(next)}
-          onSignedOut={() => {
-            setProfile(null);
-            setRoute('landing');
+          sessionInfo={sessionInfo}
+          onProfileUpdated={(next) => {
+            saveLocalProfile(next);
+            setProfile(next);
           }}
+          onResetSession={handleResetSession}
           onBackLanding={() => setRoute('landing')}
         />
       )}
 
-      {route === 'app' && !profile && (
+      {route === 'app' && (!profile || !sessionInfo) && (
         <VerifyJoinFlow
           onBackHome={() => setRoute('landing')}
-          onGoLogin={() => setRoute('login')}
-          onAccountReady={(newProfile) => {
+          onEntered={(newProfile, newSession) => {
+            saveLocalIdentity(newProfile, newSession);
             setProfile(newProfile);
+            setSessionInfo(newSession);
             setRoute('app');
           }}
         />

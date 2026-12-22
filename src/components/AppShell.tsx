@@ -5,27 +5,15 @@ import {
   LogOut,
   Menu,
   MessageSquare,
+  MessageSquareText,
   Sparkles,
   User,
   Users,
   X,
 } from 'lucide-react';
-import { signOut } from 'firebase/auth';
-import {
-  addDoc,
-  collection,
-  deleteDoc,
-  doc,
-  limit,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  setDoc,
-  where,
-} from 'firebase/firestore';
-import { auth, db } from '../lib/firebase';
-import { getWebSocketUrl, hasCustomWsUrl } from '../lib/endpoints';
-import { FirestoreRealtimeClient } from '../lib/firestoreRealtime';
+import { api, getSessionToken } from '../lib/api';
+import { getLocalSocial, saveLocalSocial } from '../lib/browserStore';
+import { getWebSocketUrl } from '../lib/endpoints';
 import type {
   AppSection,
   BlockedEntry,
@@ -33,41 +21,50 @@ import type {
   FriendRequest,
   LivePresence,
   PublicProfile,
+  SessionInfo,
   StrangerMessage,
   StrangerPartner,
 } from '../types';
 import { StrangerChatPanel, type ReportReason } from './StrangerChatPanel';
 import { InterestChatPanel } from './InterestChatPanel';
-import { FriendsPanel } from './FriendsPanel';
+import { UniversityForumsPanel, type ForumLiveEvent } from './UniversityForumsPanel';
+import { FriendsPanel, type DmLiveEvent } from './FriendsPanel';
 import { ProfilePanel } from './ProfilePanel';
 
 interface AppShellProps {
   profile: PublicProfile;
+  sessionInfo: SessionInfo;
   onProfileUpdated: (next: PublicProfile) => void;
-  onSignedOut: () => void;
+  onResetSession: () => Promise<void>;
   onBackLanding: () => void;
 }
 
 export const AppShell: React.FC<AppShellProps> = ({
   profile,
+  sessionInfo,
   onProfileUpdated,
-  onSignedOut,
+  onResetSession,
   onBackLanding,
 }) => {
   const [section, setSection] = useState<AppSection>('global');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
-  // Firestore synced social state
+  // Server-synced social state
   const [friends, setFriends] = useState<FriendEntry[]>([]);
   const [blockedUsers, setBlockedUsers] = useState<BlockedEntry[]>([]);
   const [incomingRequests, setIncomingRequests] = useState<FriendRequest[]>([]);
   const [outgoingRequests, setOutgoingRequests] = useState<FriendRequest[]>([]);
 
-  // Live WebSocket presence & Two Strangers state (auto-falls back to Firestore on serverless hosts)
+  // Active University Forum selection & live WS event stream
+  const [activeForumSlug, setActiveForumSlug] = useState<string | null>(null);
+  const activeForumSlugRef = useRef<string | null>(null);
+  const [forumLiveEvent, setForumLiveEvent] = useState<ForumLiveEvent | null>(null);
+  const [dmLiveEvent, setDmLiveEvent] = useState<DmLiveEvent | null>(null);
+  const eventSeqRef = useRef(0);
+
+  // Live WebSocket presence & Two Strangers state
   const wsRef = useRef<WebSocket | null>(null);
   const wsAuthedRef = useRef(false);
-  const fbClientRef = useRef<FirestoreRealtimeClient | null>(null);
-  const transportRef = useRef<'ws' | 'firestore'>('ws');
   const [wsConnected, setWsConnected] = useState(false);
   const [actionError, setActionError] = useState('');
   const [presence, setPresence] = useState<LivePresence>({
@@ -103,89 +100,44 @@ export const AppShell: React.FC<AppShellProps> = ({
     partnerRef.current = partner;
   }, [partner]);
 
-  // Sync Friends subcollection
+  const refreshSocial = useCallback(async () => {
+    try {
+      const snap = await api.getSocial();
+      setFriends(snap.friends);
+      setBlockedUsers(snap.blocked);
+      setIncomingRequests(snap.incomingRequests);
+      setOutgoingRequests(snap.outgoingRequests);
+      saveLocalSocial(snap);
+    } catch (err) {
+      console.error('Could not load social data:', err);
+    }
+  }, []);
+
   useEffect(() => {
-    const path = `users/${profile.uid}/friends`;
-    const q = query(collection(db, path), limit(100));
-    return onSnapshot(
-      q,
-      (snap) => {
-        setFriends(snap.docs.map((d) => d.data() as FriendEntry));
-      },
-      (err) => console.error('Friends sync error:', err)
-    );
-  }, [profile.uid]);
+    const cached = getLocalSocial();
+    if (cached) {
+      setFriends(cached.friends);
+      setBlockedUsers(cached.blocked);
+      setIncomingRequests(cached.incomingRequests);
+      setOutgoingRequests(cached.outgoingRequests);
+    }
+    void refreshSocial();
+  }, [refreshSocial]);
 
-  // Sync Blocked subcollection
-  useEffect(() => {
-    const path = `users/${profile.uid}/blocked`;
-    const q = query(collection(db, path), limit(200));
-    return onSnapshot(
-      q,
-      (snap) => {
-        setBlockedUsers(snap.docs.map((d) => d.data() as BlockedEntry));
-      },
-      (err) => console.error('Blocked sync error:', err)
-    );
-  }, [profile.uid]);
+  const sendWs = useCallback((payload: Record<string, unknown>) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  }, []);
 
-  // Sync incoming & outgoing pending friend requests
-  useEffect(() => {
-    const qIn = query(
-      collection(db, 'friendRequests'),
-      where('toUid', '==', profile.uid),
-      limit(50)
-    );
-    const unsubIn = onSnapshot(
-      qIn,
-      (snap) => {
-        const list = snap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<FriendRequest, 'id'>) }))
-          .filter((r) => r.status === 'pending');
-        setIncomingRequests(list);
-      },
-      (err) => console.error('Incoming requests sync error:', err)
-    );
-
-    const qOut = query(
-      collection(db, 'friendRequests'),
-      where('fromUid', '==', profile.uid),
-      limit(50)
-    );
-    const unsubOut = onSnapshot(
-      qOut,
-      (snap) => {
-        const list = snap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<FriendRequest, 'id'>) }))
-          .filter((r) => r.status === 'pending');
-        setOutgoingRequests(list);
-      },
-      (err) => console.error('Outgoing requests sync error:', err)
-    );
-
-    return () => {
-      unsubIn();
-      unsubOut();
-    };
-  }, [profile.uid]);
-
-  const pushHello = useCallback(async (ws: WebSocket, forceTokenRefresh = false) => {
+  const pushHello = useCallback((ws: WebSocket) => {
     if (ws.readyState !== WebSocket.OPEN) return;
     const { profile: p, friendUids: f, blockedUids: b } = metaRef.current;
-    let idToken = '';
-    if (!wsAuthedRef.current && auth.currentUser) {
-      try {
-        idToken = await auth.currentUser.getIdToken(forceTokenRefresh);
-      } catch (err) {
-        console.error('Could not fetch auth token for live chat:', err);
-        return;
-      }
-    }
-    if (ws.readyState !== WebSocket.OPEN) return;
     ws.send(
       JSON.stringify({
         type: 'presence:hello',
-        idToken,
+        sessionToken: getSessionToken() || '',
         nickname: p.nickname,
         university: p.university,
         department: p.department,
@@ -198,107 +150,44 @@ export const AppShell: React.FC<AppShellProps> = ({
     );
   }, []);
 
-  // Keep latest profile/friends/blocked metadata synced to active real-time transport
   const metaRef = useRef({ profile, friendUids, blockedUids });
   useEffect(() => {
     metaRef.current = { profile, friendUids, blockedUids };
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN && wsAuthedRef.current) {
-      void pushHello(ws, false);
-    }
-    if (fbClientRef.current) {
-      fbClientRef.current.updateMeta(profile, friendUids, blockedUids);
+      pushHello(ws);
     }
   }, [profile, friendUids, blockedUids, pushHello]);
 
-  // Real-time WebSocket connection with jittered exponential backoff & automatic Firestore fallback
+  // Sync joined forum room over WebSocket
+  useEffect(() => {
+    const prev = activeForumSlugRef.current;
+    activeForumSlugRef.current = activeForumSlug;
+    if (!wsAuthedRef.current) return;
+    if (prev && prev !== activeForumSlug) {
+      sendWs({ type: 'forum:leave', slug: prev });
+    }
+    if (activeForumSlug) {
+      sendWs({ type: 'forum:join', slug: activeForumSlug });
+    }
+  }, [activeForumSlug, sendWs]);
+
+  // Connect real-time WebSocket
   useEffect(() => {
     let closed = false;
     let reconnectTimer: number | null = null;
     let attempt = 0;
-    let failedBeforeOpen = 0;
-    let everOpened = false;
-    let retriedFreshToken = false;
-
-    const startFirestoreFallback = () => {
-      if (closed || fbClientRef.current) return;
-      transportRef.current = 'firestore';
-      const { profile: p, friendUids: f, blockedUids: b } = metaRef.current;
-      const client = new FirestoreRealtimeClient(p, f, b, {
-        onPresence: (nextPresence) => setPresence(nextPresence),
-        onOnlineFriends: (uids) => setOnlineFriendUids(uids),
-        onQueueJoined: (joinedMode) => {
-          setMatchMode(joinedMode);
-          setIsSearching(true);
-          setEndedNotice('');
-          setEndedMode(null);
-        },
-        onQueueLeft: () => {
-          setIsSearching(false);
-          if (!partnerRef.current) setMatchMode(null);
-        },
-        onMatchFound: (_roomId, foundMode, foundPartner, shared) => {
-          setIsSearching(false);
-          setMatchMode(foundMode);
-          setPartner(foundPartner);
-          setSharedInterest(shared || '');
-          setStrangerMessages([]);
-          setPartnerTyping(false);
-          setEndedNotice('');
-          setEndedMode(null);
-          setSlangWarning('');
-          setActionError('');
-          setSection((curr) => (curr === 'global' || curr === 'interest' ? foundMode : curr));
-        },
-        onMatchEnded: (reason) => {
-          setPartner(null);
-          setIsSearching(false);
-          setPartnerTyping(false);
-          setMatchMode((currMode) => {
-            setEndedMode(currMode);
-            return null;
-          });
-          setEndedNotice(
-            reason === 'disconnected'
-              ? 'The other student disconnected.'
-              : 'Conversation ended. Click Find a stranger to meet someone new.'
-          );
-        },
-        onMessage: (msg) => {
-          setSlangWarning('');
-          setStrangerMessages((prev) => {
-            if (prev.some((m) => m.id === msg.id)) return prev;
-            const next = [...prev, msg];
-            return next.length > 300 ? next.slice(next.length - 300) : next;
-          });
-        },
-        onTyping: (isTyping) => setPartnerTyping(isTyping),
-        onSlangBlocked: (reason) =>
-          setSlangWarning(reason || 'This message contains restricted language.'),
-      });
-      fbClientRef.current = client;
-      client.start();
-      setWsConnected(true);
-      setActionError('');
-      if (isSearchingRef.current && lastQueueRef.current) {
-        void client.joinQueue(lastQueueRef.current.mode, lastQueueRef.current.interest);
-      }
-    };
 
     const connect = () => {
-      if (closed || transportRef.current === 'firestore') return;
+      if (closed) return;
       const ws = new WebSocket(getWebSocketUrl());
       wsRef.current = ws;
       wsAuthedRef.current = false;
 
-      ws.onopen = async () => {
-        everOpened = true;
-        failedBeforeOpen = 0;
+      ws.onopen = () => {
         attempt = 0;
-        retriedFreshToken = false;
-        transportRef.current = 'ws';
         setWsConnected(true);
-        await pushHello(ws, false);
+        pushHello(ws);
       };
 
       ws.onmessage = (event) => {
@@ -307,27 +196,21 @@ export const AppShell: React.FC<AppShellProps> = ({
           if (data.type === 'auth:ready') {
             wsAuthedRef.current = true;
             setActionError('');
-            // Sync latest metadata if it changed during token verification
-            if (ws.readyState === WebSocket.OPEN) {
-              // Resume queue cleanly once server confirms verified session
-              if (isSearchingRef.current && lastQueueRef.current) {
-                ws.send(
-                  JSON.stringify({
-                    type: 'queue:join',
-                    mode: lastQueueRef.current.mode,
-                    interest: lastQueueRef.current.interest,
-                  })
-                );
-              }
+            if (activeForumSlugRef.current) {
+              ws.send(JSON.stringify({ type: 'forum:join', slug: activeForumSlugRef.current }));
+            }
+            if (isSearchingRef.current && lastQueueRef.current) {
+              ws.send(
+                JSON.stringify({
+                  type: 'queue:join',
+                  mode: lastQueueRef.current.mode,
+                  interest: lastQueueRef.current.interest,
+                })
+              );
             }
           } else if (data.type === 'auth:error') {
             wsAuthedRef.current = false;
-            if (!retriedFreshToken && auth.currentUser && ws.readyState === WebSocket.OPEN) {
-              retriedFreshToken = true;
-              void pushHello(ws, true);
-            } else {
-              setActionError(data.reason || 'Live session expired. Please refresh or sign in again.');
-            }
+            setActionError(data.reason || 'Live session expired. Please sign in again.');
           } else if (data.type === 'presence:update') {
             setPresence({
               onlineCount: Number(data.onlineCount) || 0,
@@ -337,6 +220,35 @@ export const AppShell: React.FC<AppShellProps> = ({
             });
           } else if (data.type === 'friends:status') {
             setOnlineFriendUids(new Set(Array.isArray(data.onlineFriendUids) ? data.onlineFriendUids : []));
+          } else if (data.type === 'social:updated') {
+            void refreshSocial();
+          } else if (
+            data.type === 'forum:message' ||
+            data.type === 'forum:deleted' ||
+            data.type === 'forum:presence'
+          ) {
+            eventSeqRef.current += 1;
+            setForumLiveEvent({
+              type: data.type,
+              slug: String(data.slug || ''),
+              message: data.message,
+              messageId: data.messageId,
+              activeCount: typeof data.activeCount === 'number' ? data.activeCount : undefined,
+              seq: eventSeqRef.current,
+            });
+          } else if (
+            data.type === 'dm:message' ||
+            data.type === 'dm:deleted' ||
+            data.type === 'dm:cleared'
+          ) {
+            eventSeqRef.current += 1;
+            setDmLiveEvent({
+              type: data.type,
+              roomId: String(data.roomId || ''),
+              message: data.message,
+              messageId: data.messageId,
+              seq: eventSeqRef.current,
+            });
           } else if (data.type === 'queue:joined') {
             const joinedMode: 'global' | 'interest' = data.mode === 'interest' ? 'interest' : 'global';
             setMatchMode(joinedMode);
@@ -358,7 +270,6 @@ export const AppShell: React.FC<AppShellProps> = ({
             setEndedMode(null);
             setSlangWarning('');
             setActionError('');
-            // Auto-focus the tab where the match arrived so user never misses a match
             setSection((curr) => (curr === 'global' || curr === 'interest' ? foundMode : curr));
           } else if (data.type === 'match:ended') {
             setPartner(null);
@@ -400,20 +311,10 @@ export const AppShell: React.FC<AppShellProps> = ({
         }
       };
 
-      ws.onerror = () => {
-        // onclose handles reconnect cleanly
-      };
+      ws.onerror = () => {};
 
       ws.onclose = () => {
         wsAuthedRef.current = false;
-        if (!closed && !everOpened && !hasCustomWsUrl()) {
-          failedBeforeOpen += 1;
-          if (failedBeforeOpen >= 2) {
-            startFirestoreFallback();
-            return;
-          }
-        }
-        if (transportRef.current === 'firestore') return;
         setWsConnected(false);
         if (partnerRef.current) {
           setPartner(null);
@@ -439,18 +340,8 @@ export const AppShell: React.FC<AppShellProps> = ({
       closed = true;
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       wsRef.current?.close();
-      fbClientRef.current?.stop();
-      fbClientRef.current = null;
-      transportRef.current = 'ws';
     };
-  }, [pushHello]);
-
-  const sendWs = useCallback((payload: Record<string, unknown>) => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload));
-    }
-  }, []);
+  }, [pushHello, refreshSocial]);
 
   const startQueue = useCallback(
     (mode: 'global' | 'interest', interest?: string) => {
@@ -464,9 +355,7 @@ export const AppShell: React.FC<AppShellProps> = ({
       setIsSearching(true);
       const cleanInterest = interest || '';
       lastQueueRef.current = { mode, interest: cleanInterest };
-      if (transportRef.current === 'firestore' && fbClientRef.current) {
-        void fbClientRef.current.joinQueue(mode, cleanInterest);
-      } else if (wsAuthedRef.current) {
+      if (wsAuthedRef.current) {
         sendWs({
           type: 'queue:join',
           mode,
@@ -481,42 +370,22 @@ export const AppShell: React.FC<AppShellProps> = ({
     setIsSearching(false);
     lastQueueRef.current = null;
     if (!partnerRef.current) setMatchMode(null);
-    if (transportRef.current === 'firestore' && fbClientRef.current) {
-      void fbClientRef.current.cancelQueue();
-    } else {
-      sendWs({ type: 'queue:leave' });
-    }
+    sendWs({ type: 'queue:leave' });
   }, [sendWs]);
 
   const sendStrangerMessage = useCallback(
-    (text: string) => {
-      if (transportRef.current === 'firestore' && fbClientRef.current) {
-        void fbClientRef.current.sendMessage(text);
-      } else {
-        sendWs({ type: 'chat:message', text });
-      }
-    },
+    (text: string) => sendWs({ type: 'chat:message', text }),
     [sendWs]
   );
 
   const sendTyping = useCallback(
-    (isTyping: boolean) => {
-      if (transportRef.current === 'firestore' && fbClientRef.current) {
-        void fbClientRef.current.sendTyping(isTyping);
-      } else {
-        sendWs({ type: 'chat:typing', isTyping });
-      }
-    },
+    (isTyping: boolean) => sendWs({ type: 'chat:typing', isTyping }),
     [sendWs]
   );
 
   const leaveStrangerChat = useCallback(() => {
     const prevMode = matchMode;
-    if (transportRef.current === 'firestore' && fbClientRef.current) {
-      void fbClientRef.current.leaveRoom('left', false);
-    } else {
-      sendWs({ type: 'match:leave', reason: 'left' });
-    }
+    sendWs({ type: 'match:leave', reason: 'left' });
     setPartner(null);
     setIsSearching(false);
     setPartnerTyping(false);
@@ -531,131 +400,131 @@ export const AppShell: React.FC<AppShellProps> = ({
     if (friendUids.has(partner.uid)) return;
     sendingFriendReqRef.current = true;
     setActionError('');
-    const reqId = `${profile.uid}_${partner.uid}`;
     try {
-      await setDoc(doc(db, 'friendRequests', reqId), {
-        fromUid: profile.uid,
-        toUid: partner.uid,
-        fromNickname: profile.nickname,
-        fromUniversity: profile.university,
-        toNickname: partner.nickname,
-        toUniversity: partner.university || '',
-        sharedInterest: sharedInterest.slice(0, 60),
-        status: 'pending',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      await api.sendFriendRequest(partner.uid, sharedInterest.slice(0, 60));
       setSentFriendUids((prev) => new Set(prev).add(partner.uid));
-      sendWs({ type: 'friend:notify', toUid: partner.uid });
+      await refreshSocial();
     } catch (err) {
-      console.error('Friend request failed:', err);
-      setActionError('Could not send friend request right now. Please try again.');
+      setActionError((err as Error)?.message || 'Could not send friend request right now.');
     } finally {
       sendingFriendReqRef.current = false;
     }
-  }, [partner, profile, sharedInterest, sendWs, friendUids]);
+  }, [partner, sharedInterest, friendUids, refreshSocial]);
+
+  const acceptRequest = useCallback(async (req: FriendRequest) => {
+    setActionError('');
+    const data = await api.acceptFriendRequest(req.id);
+    setFriends(data.social.friends);
+    setBlockedUsers(data.social.blocked);
+    setIncomingRequests(data.social.incomingRequests);
+    setOutgoingRequests(data.social.outgoingRequests);
+    saveLocalSocial(data.social);
+  }, []);
+
+  const declineRequest = useCallback(
+    async (req: FriendRequest) => {
+      await api.declineFriendRequest(req.id);
+      await refreshSocial();
+    },
+    [refreshSocial]
+  );
+
+  const cancelRequest = useCallback(
+    async (req: FriendRequest) => {
+      await api.cancelFriendRequest(req.id);
+      await refreshSocial();
+    },
+    [refreshSocial]
+  );
 
   const blockUser = useCallback(
     async (targetUid: string, targetNickname: string) => {
       setActionError('');
       try {
-        await setDoc(doc(db, 'users', profile.uid, 'blocked', targetUid), {
-          uid: targetUid,
-          nickname: targetNickname.slice(0, 24),
-          createdAt: serverTimestamp(),
-        });
-        await deleteDoc(doc(db, 'users', profile.uid, 'friends', targetUid)).catch(() => {});
-        await deleteDoc(doc(db, 'users', targetUid, 'friends', profile.uid)).catch(() => {});
+        await api.blockUser(targetUid, targetNickname);
+        await refreshSocial();
         if (partner?.uid === targetUid) {
           const prevMode = matchMode;
-          if (transportRef.current === 'firestore' && fbClientRef.current) {
-            void fbClientRef.current.leaveRoom('blocked', false);
-          } else {
-            sendWs({ type: 'match:leave', reason: 'blocked' });
-          }
+          sendWs({ type: 'match:leave', reason: 'blocked' });
           setPartner(null);
           setMatchMode(null);
           setEndedMode(prevMode);
           setEndedNotice(`${targetNickname} has been blocked.`);
         }
       } catch (err) {
-        console.error('Block user failed:', err);
-        setActionError('Could not block this user right now. Please try again.');
+        setActionError((err as Error)?.message || 'Could not block this user right now.');
       }
     },
-    [profile.uid, partner, sendWs, matchMode]
+    [partner, sendWs, matchMode, refreshSocial]
   );
 
   const reportPartner = useCallback(
     async (reason: ReportReason, details: string, alsoBlock: boolean) => {
       if (!partner) return;
       const context: 'global' | 'interest' = matchMode === 'interest' ? 'interest' : 'global';
-      try {
-        await addDoc(collection(db, 'reports'), {
-          reporterUid: profile.uid,
-          reportedUid: partner.uid,
-          reportedNickname: partner.nickname.slice(0, 24),
-          reason,
-          details: details.slice(0, 400),
-          context,
-          createdAt: serverTimestamp(),
-        });
-        if (alsoBlock) {
-          await blockUser(partner.uid, partner.nickname);
-        }
-      } catch (err) {
-        console.error('Report failed:', err);
-        throw err;
+      await api.reportUser({
+        reportedUid: partner.uid,
+        reportedNickname: partner.nickname,
+        reason,
+        details: details.slice(0, 400),
+        context,
+      });
+      if (alsoBlock) {
+        await blockUser(partner.uid, partner.nickname);
       }
     },
-    [partner, profile.uid, matchMode, blockUser]
+    [partner, matchMode, blockUser]
   );
 
   const unblockUser = useCallback(
     async (blockedUid: string) => {
       try {
-        await deleteDoc(doc(db, 'users', profile.uid, 'blocked', blockedUid));
+        await api.unblockUser(blockedUid);
+        await refreshSocial();
       } catch (err) {
-        console.error('Unblock failed:', err);
-        setActionError('Could not unblock this user right now.');
+        setActionError((err as Error)?.message || 'Could not unblock this user right now.');
       }
     },
-    [profile.uid]
+    [refreshSocial]
   );
 
   const unfriendUser = useCallback(
     async (friend: FriendEntry) => {
       try {
-        await deleteDoc(doc(db, 'users', profile.uid, 'friends', friend.uid));
-        await deleteDoc(doc(db, 'users', friend.uid, 'friends', profile.uid));
+        await api.unfriend(friend.uid);
+        await refreshSocial();
       } catch (err) {
-        console.error('Unfriend failed:', err);
-        setActionError('Could not remove friend right now.');
+        setActionError((err as Error)?.message || 'Could not remove friend right now.');
       }
     },
-    [profile.uid]
+    [refreshSocial]
   );
 
-  const handleLogout = async () => {
-    fbClientRef.current?.stop();
-    fbClientRef.current = null;
+  const handleReset = async () => {
     wsRef.current?.close();
-    await signOut(auth);
-    onSignedOut();
+    await onResetSession();
   };
 
-  // Exact 4 sessions: 3 at the top + Profile anchored at the bottom!
+  // Exact 5 sections: 4 at the top + Profile anchored at the bottom
   const topNavItems: Array<{
     id: AppSection;
     label: string;
+    shortLabel: string;
     icon: React.ReactNode;
     badge?: number;
   }> = [
-    { id: 'global', label: 'Global Chat', icon: <Globe className="w-4 h-4" /> },
-    { id: 'interest', label: 'Interest Chat', icon: <Sparkles className="w-4 h-4" /> },
+    { id: 'global', label: 'Global Chat', shortLabel: 'Global', icon: <Globe className="w-4 h-4" /> },
+    { id: 'interest', label: 'Interest Chat', shortLabel: 'Interest', icon: <Sparkles className="w-4 h-4" /> },
+    {
+      id: 'forums',
+      label: 'University Forums',
+      shortLabel: 'Forums',
+      icon: <MessageSquareText className="w-4 h-4" />,
+    },
     {
       id: 'friends',
       label: 'Friends',
+      shortLabel: 'Friends',
       icon: <Users className="w-4 h-4" />,
       badge: incomingRequests.length,
     },
@@ -683,8 +552,8 @@ export const AppShell: React.FC<AppShellProps> = ({
       {/* Live Online & Waiting Counters */}
       <div className="grid grid-cols-2 gap-2 mb-6">
         <div className="p-3 rounded-xl bg-white/[0.04] border border-white/10">
-          <div className="flex items-center gap-1.5 text-[11px] text-[#a8b2ca]">
-            <Users className="w-3 h-3 text-[#6ee7c2]" />
+          <div className="flex items-center gap-1.5 text-xs text-[#a8b2ca]">
+            <Users className="w-3.5 h-3.5 text-[#6ee7c2]" />
             <span>Online</span>
           </div>
           <div className="font-display font-extrabold text-lg text-white mt-0.5 tabular-nums">
@@ -692,8 +561,8 @@ export const AppShell: React.FC<AppShellProps> = ({
           </div>
         </div>
         <div className="p-3 rounded-xl bg-white/[0.04] border border-white/10">
-          <div className="flex items-center gap-1.5 text-[11px] text-[#a8b2ca]">
-            <Clock className="w-3 h-3 text-[#b7a7ff]" />
+          <div className="flex items-center gap-1.5 text-xs text-[#a8b2ca]">
+            <Clock className="w-3.5 h-3.5 text-[#b7a7ff]" />
             <span>Waiting</span>
           </div>
           <div className="font-display font-extrabold text-lg text-white mt-0.5 tabular-nums">
@@ -702,7 +571,7 @@ export const AppShell: React.FC<AppShellProps> = ({
         </div>
       </div>
 
-      {/* Top 3 Sessions */}
+      {/* Top 4 Sections */}
       <nav className="space-y-1.5 flex-1">
         {topNavItems.map((item) => {
           const active = section === item.id;
@@ -724,7 +593,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                 <span>{item.label}</span>
               </span>
               {Boolean(item.badge) && (
-                <span className="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-[#ff8eb2] text-[#090f1f] tabular-nums">
+                <span className="px-2 py-0.5 rounded-full text-xs font-extrabold bg-[#ff8eb2] text-[#090f1f] tabular-nums">
                   {item.badge}
                 </span>
               )}
@@ -733,7 +602,7 @@ export const AppShell: React.FC<AppShellProps> = ({
         })}
       </nav>
 
-      {/* Bottom 4th Session: Profile + Current Anonymous Identity & Sign out */}
+      {/* Bottom Anchored Section: Profile + Identity & Sign out */}
       <div className="pt-4 mt-4 border-t border-white/10 space-y-2.5">
         <button
           onClick={() => {
@@ -751,35 +620,35 @@ export const AppShell: React.FC<AppShellProps> = ({
         </button>
 
         <div className="flex items-center gap-3 px-2 py-1">
-          <div className="w-8 h-8 rounded-full bg-gradient-to-br from-[#ae96ff] to-[#56c5e8] flex items-center justify-center text-[#090f1f] font-extrabold text-xs shrink-0">
+          <div className="w-9 h-9 rounded-full bg-gradient-to-br from-[#ae96ff] to-[#56c5e8] flex items-center justify-center text-[#090f1f] font-extrabold text-xs shrink-0">
             {profile.nickname.slice(0, 1).toUpperCase()}
           </div>
           <div className="min-w-0">
-            <div className="text-xs font-bold text-white truncate">{profile.nickname}</div>
-            <div className="text-[10px] text-[#a8b2ca] truncate">{profile.university}</div>
+            <div className="text-sm font-bold text-white truncate">{profile.nickname}</div>
+            <div className="text-xs text-[#a8b2ca] truncate">{profile.university}</div>
           </div>
         </div>
 
         <button
-          onClick={handleLogout}
-          className="w-full flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl text-xs font-bold text-[#c6d0e8] bg-white/[0.05] border border-white/10 hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
+          onClick={() => void handleReset()}
+          className="w-full flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl text-xs font-bold text-[#c6d0e8] bg-white/[0.05] border border-white/10 hover:bg-[#ff8eb2]/15 hover:text-[#ffc4d6] hover:border-[#ff8eb2]/30 transition-colors cursor-pointer"
         >
           <LogOut className="w-3.5 h-3.5" />
-          <span>Sign out</span>
+          <span>Reset browser & exit</span>
         </button>
       </div>
     </div>
   );
 
   return (
-    <div className="min-h-screen flex flex-col lg:flex-row">
+    <div className="min-h-[100dvh] flex flex-col lg:flex-row">
       {/* Desktop Left Sidebar */}
-      <aside className="hidden lg:block w-[272px] shrink-0 border-r border-white/10 bg-[#0b1224]/90 backdrop-blur-md sticky top-0 h-screen">
+      <aside className="hidden lg:block w-[276px] shrink-0 border-r border-white/10 bg-[#0b1224]/90 backdrop-blur-md sticky top-0 h-[100dvh]">
         {sidebarContent}
       </aside>
 
-      {/* Mobile Top Strip */}
-      <div className="lg:hidden sticky top-0 z-30 flex items-center justify-between px-4 h-14 bg-[#0b1224]/95 backdrop-blur-md border-b border-white/10">
+      {/* Mobile Full-Width Compact Top Bar */}
+      <div className="lg:hidden sticky top-0 z-30 flex items-center justify-between px-4 h-14 ct-safe-top bg-[#0b1224]/95 backdrop-blur-md border-b border-white/10">
         <div className="flex items-center gap-2 font-display font-extrabold text-lg text-white">
           <span className="w-7 h-7 rounded-lg bg-gradient-to-br from-[#9278ff] to-[#54b8ff] flex items-center justify-center">
             <MessageSquare className="w-3.5 h-3.5 text-white" />
@@ -790,9 +659,8 @@ export const AppShell: React.FC<AppShellProps> = ({
         </div>
 
         <div className="flex items-center gap-3">
-          <div className="text-[11px] text-[#c6d0e8] tabular-nums">
-            <span className="font-bold text-[#6ee7c2]">{presence.onlineCount}</span> online ·{' '}
-            <span className="font-bold text-[#b7a7ff]">{presence.waitingCount}</span> waiting
+          <div className="text-xs text-[#c6d0e8] tabular-nums">
+            <span className="font-bold text-[#6ee7c2]">{presence.onlineCount}</span> online
           </div>
           <button
             onClick={() => setMobileNavOpen(true)}
@@ -807,7 +675,7 @@ export const AppShell: React.FC<AppShellProps> = ({
       {/* Mobile Drawer */}
       {mobileNavOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div className="w-[272px] h-full bg-[#0b1224] border-r border-white/12 shadow-2xl relative">
+          <div className="w-[276px] h-full bg-[#0b1224] border-r border-white/12 shadow-2xl relative ct-safe-top ct-safe-bottom">
             <button
               onClick={() => setMobileNavOpen(false)}
               aria-label="Close menu"
@@ -822,7 +690,7 @@ export const AppShell: React.FC<AppShellProps> = ({
       )}
 
       {/* Main Content Area */}
-      <main className="flex-1 min-w-0 p-5 sm:p-8 lg:p-10 max-w-5xl w-full mx-auto">
+      <main className="flex-1 min-w-0 px-3.5 sm:px-7 lg:px-10 py-4 sm:py-7 lg:py-9 pb-24 lg:pb-10 max-w-5xl w-full mx-auto">
         {section === 'global' && (
           <StrangerChatPanel
             title="Global Chat"
@@ -894,6 +762,15 @@ export const AppShell: React.FC<AppShellProps> = ({
           />
         )}
 
+        {section === 'forums' && (
+          <UniversityForumsPanel
+            profile={profile}
+            activeSlug={activeForumSlug}
+            onSelectSlug={setActiveForumSlug}
+            liveEvent={forumLiveEvent}
+          />
+        )}
+
         {section === 'friends' && (
           <FriendsPanel
             profile={profile}
@@ -902,6 +779,10 @@ export const AppShell: React.FC<AppShellProps> = ({
             incomingRequests={incomingRequests}
             outgoingRequests={outgoingRequests}
             blockedUsers={blockedUsers}
+            dmEvent={dmLiveEvent}
+            onAcceptRequest={acceptRequest}
+            onDeclineRequest={declineRequest}
+            onCancelRequest={cancelRequest}
             onUnfriend={unfriendUser}
             onBlock={blockUser}
             onUnblock={unblockUser}
@@ -911,10 +792,63 @@ export const AppShell: React.FC<AppShellProps> = ({
         {section === 'profile' && (
           <ProfilePanel
             profile={profile}
+            sessionInfo={sessionInfo}
             onProfileUpdated={onProfileUpdated}
+            onResetSession={handleReset}
           />
         )}
       </main>
+
+      {/* Mobile Bottom Navigation Bar (All 5 Sections) */}
+      <nav
+        aria-label="Mobile navigation"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-[#0b1224]/95 backdrop-blur-md border-t border-white/12 ct-safe-bottom"
+      >
+        <div className="grid grid-cols-5 h-16">
+          {(
+            [
+              ...topNavItems,
+              {
+                id: 'profile' as AppSection,
+                label: 'Profile',
+                shortLabel: 'Profile',
+                icon: <User className="w-4 h-4" />,
+              },
+            ] as Array<{
+              id: AppSection;
+              label: string;
+              shortLabel: string;
+              icon: React.ReactNode;
+              badge?: number;
+            }>
+          ).map((item) => {
+              const active = section === item.id;
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => setSection(item.id)}
+                  className={`relative flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
+                    active ? 'text-[#c8baff]' : 'text-[#8d9bb9]'
+                  }`}
+                >
+                  {active && (
+                    <span className="absolute top-0 left-1/2 -translate-x-1/2 w-8 h-0.5 rounded-full bg-gradient-to-r from-[#9278ff] to-[#54b8ff]" />
+                  )}
+                  <span className="relative">
+                    {item.icon}
+                    {Boolean(item.badge) && (
+                      <span className="absolute -top-1.5 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-[#ff8eb2] text-[#090f1f] text-[10px] font-extrabold flex items-center justify-center tabular-nums">
+                        {item.badge}
+                      </span>
+                    )}
+                  </span>
+                  <span className="text-[11px] font-bold leading-none">{item.shortLabel}</span>
+                </button>
+              );
+            }
+          )}
+        </div>
+      </nav>
     </div>
   );
 };

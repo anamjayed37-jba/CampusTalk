@@ -1,8 +1,26 @@
+import crypto from 'crypto';
 import { GoogleGenAI } from '@google/genai';
 import { matchBangladeshUniversity } from '../shared/universities.ts';
 
-export const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+export const ALLOWED_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/bmp',
+  'image/heic',
+  'image/heif',
+  'image/avif',
+]);
 export const MAX_IMAGE_BASE64_LENGTH = 11_000_000; // ~8 MB binary
+
+// Secret for signing short-lived ID verification proofs
+const SESSION_SIGNING_SECRET =
+  process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+
+export function getSigningSecret(): string {
+  return SESSION_SIGNING_SECRET;
+}
 
 interface BucketEntry {
   count: number;
@@ -34,7 +52,16 @@ export class SlidingRateLimiter {
 
 export const sharedVerifyLimiter = new SlidingRateLimiter();
 let activeVerifyCount = 0;
-const MAX_VERIFY_CONCURRENCY = 8;
+const MAX_VERIFY_CONCURRENCY = 12;
+
+export function normalizeStudentId(rawId: string): string {
+  return rawId
+    .toUpperCase()
+    .replace(/[^A-Z0-9-]/g, '')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 32);
+}
 
 export function maskStudentId(rawId: string): string {
   const cleaned = rawId.replace(/\s+/g, '').trim();
@@ -43,36 +70,87 @@ export function maskStudentId(rawId: string): string {
   return `•••• ${cleaned.slice(-4)}`;
 }
 
-export function hasValidImageMagicBytes(base64: string, mimeType: string): boolean {
+export function detectImageMimeFromMagicBytes(base64: string): string | null {
   try {
-    const head = Buffer.from(base64.slice(0, 32), 'base64');
-    if (head.length < 12) return false;
-    if (mimeType === 'image/jpeg') {
-      return head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff;
+    const head = Buffer.from(base64.slice(0, 48), 'base64');
+    if (head.length < 12) return null;
+    if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) {
+      return 'image/jpeg';
     }
-    if (mimeType === 'image/png') {
-      return (
-        head[0] === 0x89 &&
-        head[1] === 0x50 &&
-        head[2] === 0x4e &&
-        head[3] === 0x47
-      );
+    if (head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47) {
+      return 'image/png';
     }
-    if (mimeType === 'image/webp') {
-      return (
-        head.subarray(0, 4).toString('ascii') === 'RIFF' &&
-        head.subarray(8, 12).toString('ascii') === 'WEBP'
-      );
+    if (
+      head.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      head.subarray(8, 12).toString('ascii') === 'WEBP'
+    ) {
+      return 'image/webp';
     }
-    return false;
+    const gifSig = head.subarray(0, 6).toString('ascii');
+    if (gifSig === 'GIF87a' || gifSig === 'GIF89a') {
+      return 'image/gif';
+    }
+    if (head[0] === 0x42 && head[1] === 0x4d) {
+      return 'image/bmp';
+    }
+    // ISO-BMFF container (HEIC, HEIF, AVIF)
+    if (head.subarray(4, 8).toString('ascii') === 'ftyp') {
+      const brand = head.subarray(8, 12).toString('ascii').toLowerCase();
+      if (brand.startsWith('avi')) return 'image/avif';
+      return 'image/heic';
+    }
+    return null;
   } catch {
-    return false;
+    return null;
   }
 }
 
-function getAllowedHostnames(): Set<string> {
+export interface VerificationTokenPayload {
+  normalizedStudentId: string;
+  rawStudentId: string;
+  university: string;
+  department: string;
+  studyPeriod: string;
+  graduationYear: number;
+  verified: boolean;
+  exp: number;
+}
+
+export function signVerificationToken(payload: VerificationTokenPayload): string {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(`vid:${encoded}`)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifyVerificationToken(token: string): VerificationTokenPayload | null {
+  if (typeof token !== 'string' || !token.includes('.')) return null;
+  const [encoded, sig] = token.split('.');
+  if (!encoded || !sig) return null;
+  const expectedSig = crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(`vid:${encoded}`)
+    .digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as VerificationTokenPayload;
+    if (!parsed.verified || !parsed.normalizedStudentId || Date.now() > parsed.exp) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function getAllowedHostnames(extra?: { appUrl?: string; allowedOrigins?: string }): Set<string> {
   const hosts = new Set<string>(['localhost', '127.0.0.1']);
   const envUrls = [
+    extra?.appUrl,
     process.env.APP_URL,
     process.env.URL,
     process.env.DEPLOY_PRIME_URL,
@@ -90,8 +168,8 @@ function getAllowedHostnames(): Set<string> {
       // ignore invalid env url
     }
   }
-  const extra = process.env.ALLOWED_ORIGINS || '';
-  for (const part of extra.split(',')) {
+  const extraOrigins = [process.env.ALLOWED_ORIGINS || '', extra?.allowedOrigins || ''].join(',');
+  for (const part of extraOrigins.split(',')) {
     const trimmed = part.trim();
     if (!trimmed) continue;
     try {
@@ -108,7 +186,8 @@ function getAllowedHostnames(): Set<string> {
 export function isOriginAllowed(
   originHeader: string | undefined,
   hostHeader: string | undefined,
-  forwardedHostHeader?: string | undefined
+  forwardedHostHeader?: string | undefined,
+  extra?: { appUrl?: string; allowedOrigins?: string }
 ): boolean {
   if (!originHeader) return true; // non-browser calls / health checks
   try {
@@ -122,7 +201,7 @@ export function isOriginAllowed(
     if (fwdHost && originHost === fwdHost) return true;
     if (directHost && originHost === directHost) return true;
 
-    const allowlist = getAllowedHostnames();
+    const allowlist = getAllowedHostnames(extra);
     return allowlist.has(originHost) || allowlist.has(originHostname);
   } catch {
     return false;
@@ -138,10 +217,12 @@ export async function verifyStudentIdRequest(params: {
   imageBase64: unknown;
   mimeType: unknown;
   clientIp: string;
+  apiKey?: string;
 }): Promise<VerifyIdOutcome> {
-  const { imageBase64, mimeType, clientIp } = params;
+  const { imageBase64, mimeType, clientIp, apiKey } = params;
+  const resolvedApiKey = apiKey || process.env.GEMINI_API_KEY;
 
-  if (!sharedVerifyLimiter.allow(`verify:${clientIp}`, 15, 10 * 60_000)) {
+  if (!sharedVerifyLimiter.allow(`verify:${clientIp}`, 25, 10 * 60_000)) {
     return {
       status: 429,
       body: {
@@ -159,26 +240,19 @@ export async function verifyStudentIdRequest(params: {
     };
   }
 
-  if (!process.env.GEMINI_API_KEY) {
+  if (!resolvedApiKey) {
     return {
       status: 503,
       body: {
-        error: 'Student ID verification service is not configured yet. Please add GEMINI_API_KEY in your host environment variables.',
+        error: 'Student ID verification service is not configured yet. Please add GEMINI_API_KEY in Settings > Secrets.',
       },
     };
   }
 
-  if (typeof imageBase64 !== 'string' || typeof mimeType !== 'string') {
+  if (typeof imageBase64 !== 'string') {
     return {
       status: 400,
-      body: { error: 'Please provide a valid Student ID image.' },
-    };
-  }
-
-  if (!ALLOWED_MIME_TYPES.has(mimeType)) {
-    return {
-      status: 400,
-      body: { error: 'Only JPG, PNG, and WEBP images are supported.' },
+      body: { error: 'Please provide a valid Student ID photo.' },
     };
   }
 
@@ -190,42 +264,49 @@ export async function verifyStudentIdRequest(params: {
   }
 
   const cleanBase64 = imageBase64.includes(',') ? imageBase64.split(',')[1] : imageBase64;
-  if (!hasValidImageMagicBytes(cleanBase64, mimeType)) {
+  const detectedMime = detectImageMimeFromMagicBytes(cleanBase64);
+  const declaredMime = typeof mimeType === 'string' ? mimeType.toLowerCase() : '';
+  const finalMime = detectedMime || (ALLOWED_MIME_TYPES.has(declaredMime) ? declaredMime : null);
+
+  if (!finalMime) {
     return {
       status: 400,
-      body: { error: 'The uploaded file does not appear to be a valid JPG, PNG, or WEBP image.' },
+      body: { error: 'Could not read this image file. Please try another photo of your Student ID.' },
     };
   }
 
   activeVerifyCount += 1;
   try {
     const ai = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
+      apiKey: resolvedApiKey,
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     });
 
     const currentYear = new Date().getFullYear();
 
-    const prompt = `Inspect this image strictly to verify if it is a genuine physical or digital university Student ID card from Bangladesh.
-PRIVACY RULES:
-- Do NOT examine, describe, analyze, or mention any human face, portrait photo, gender, skin tone, or physical appearance.
-- Ignore the photo area completely.
-
-EXTRACTION & CHECK RULES:
-1. Determine whether this actually looks like a university Student ID card (not a random photo, meme, blank image, or unrelated document).
-2. Read the university / institution name printed on the card.
-3. Read the student ID / roll / registration number printed on the card (if visible).
-4. Read the department / faculty / program (if visible, e.g., CSE, EEE, BBA).
-5. Determine the expected graduation year, expiry year, or valid-through year. If only an admission year/session is visible (e.g., 2022-23 or Batch 23), estimate expected graduation as admission year + 4 years for undergraduate programs.
-6. Look for physical/visual authenticity signals of a genuine student card: official university logo/crest/seal, structured card layout, printed typography, barcode/QR/magnetic stripe, signature/authority stamp, or holographic laminate cues. Do NOT reject slightly imperfect camera lighting, only obviously fake/hand-drawn/non-ID images.
-7. Be honest and accurate. Current year is ${currentYear}.`;
+    // Concise, ultra-fast prompt focusing strictly on name, ID, university, and study period
+    const prompt = `Quickly read this Bangladesh university Student ID photo. Ignore any face/portrait photo completely.
+Extract:
+- isStudentIdCard (true if it shows a student ID card, digital student portal ID, or library/campus card)
+- studentName (name printed on card, or "")
+- studentId (ID / roll / registration number, or "")
+- universityName (university or college name)
+- department (department/program if shown, or "")
+- studyPeriod (exact session / batch / valid-thru / expiry text printed, e.g. "2023-2027", "Batch 24", "Valid thru 2028")
+- graduationYear (4-digit expected graduation or expiry year; if only admission year/session like 2023-24 is shown, add 4 years; 0 if unknown)
+Current year is ${currentYear}. Be fast, accurate, and forgiving of camera angles/lighting.`;
 
     const interaction = await ai.interactions.create({
       model: 'gemini-helium',
       input: [
         {
           type: 'image',
-          mime_type: mimeType as 'image/jpeg' | 'image/png' | 'image/webp',
+          mime_type: (finalMime === 'image/bmp' || finalMime === 'image/gif' ? 'image/jpeg' : finalMime) as
+            | 'image/jpeg'
+            | 'image/png'
+            | 'image/webp'
+            | 'image/heic'
+            | 'image/heif',
           data: cleanBase64,
         },
         {
@@ -234,60 +315,33 @@ EXTRACTION & CHECK RULES:
         },
       ],
       store: false,
+      // Minimal thinking for dramatically faster ID scan response
+      generation_config: {
+        thinking_level: 'minimal',
+      },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
         schema: {
           type: 'object',
           properties: {
-            isStudentIdCard: {
-              type: 'boolean',
-              description: 'True if the image clearly depicts a university or college student ID card.',
-            },
-            universityName: {
-              type: 'string',
-              description: 'Exact university or institution name printed on the ID card.',
-            },
-            studentId: {
-              type: 'string',
-              description: 'Student ID, roll, or registration number if legible.',
-            },
-            department: {
-              type: 'string',
-              description: 'Department, faculty, or program name if visible on the card.',
-            },
-            graduationYear: {
-              type: 'integer',
-              description: 'Expected graduation, expiry, or valid-through year (4-digit integer, 0 if not determinable).',
-            },
-            validThroughLabel: {
-              type: 'string',
-              description: 'Raw validity/session text printed on the card (e.g. Valid thru 2028, Session 2022-23).',
-            },
-            authenticityLevel: {
-              type: 'string',
-              enum: ['high', 'medium', 'low'],
-              description: 'Assessment of card layout, official seal/crest, typography, and laminate/hologram cues.',
-            },
-            authenticitySignals: {
-              type: 'array',
-              items: { type: 'string' },
-              description: 'Up to 4 short factual authenticity cues observed (no mention of face/photo).',
-            },
-            rejectionReason: {
-              type: 'string',
-              description: 'Short clear explanation if the card could not be verified.',
-            },
+            isStudentIdCard: { type: 'boolean' },
+            studentName: { type: 'string' },
+            studentId: { type: 'string' },
+            universityName: { type: 'string' },
+            department: { type: 'string' },
+            studyPeriod: { type: 'string' },
+            graduationYear: { type: 'integer' },
+            rejectionReason: { type: 'string' },
           },
           required: [
             'isStudentIdCard',
-            'universityName',
+            'studentName',
             'studentId',
+            'universityName',
             'department',
+            'studyPeriod',
             'graduationYear',
-            'validThroughLabel',
-            'authenticityLevel',
-            'authenticitySignals',
             'rejectionReason',
           ],
         },
@@ -298,71 +352,92 @@ EXTRACTION & CHECK RULES:
     if (!rawText) {
       return {
         status: 502,
-        body: { error: 'Could not read the ID card image. Please try again with clearer lighting.' },
+        body: { error: 'Could not read the ID card photo. Please try a clearer angle.' },
       };
     }
 
     const parsed = JSON.parse(rawText) as {
       isStudentIdCard: boolean;
-      universityName: string;
+      studentName: string;
       studentId: string;
+      universityName: string;
       department: string;
+      studyPeriod: string;
       graduationYear: number;
-      validThroughLabel: string;
-      authenticityLevel: 'high' | 'medium' | 'low';
-      authenticitySignals: string[];
       rejectionReason: string;
     };
 
     const matchedUni = matchBangladeshUniversity(parsed.universityName || '');
+    const rawStudentId = (parsed.studentId || '').trim().slice(0, 40);
+    const normalizedStudentId = normalizeStudentId(rawStudentId);
     const gradYear = Number(parsed.graduationYear) || 0;
     const isCurrentStudent = gradYear === 0 ? false : gradYear >= currentYear;
-    const hasAuthenticity = parsed.authenticityLevel !== 'low';
+    const hasStudentId = normalizedStudentId.length >= 3;
 
     const verified = Boolean(
       parsed.isStudentIdCard &&
         matchedUni &&
-        hasAuthenticity &&
-        (gradYear === 0 ? false : isCurrentStudent)
+        hasStudentId &&
+        isCurrentStudent
     );
 
     let failureReason = '';
     if (!parsed.isStudentIdCard) {
       failureReason =
-        parsed.rejectionReason || 'This image does not appear to be a valid university student ID card.';
+        parsed.rejectionReason || 'This photo does not appear to be a student ID card.';
     } else if (!matchedUni) {
       failureReason = parsed.universityName
         ? `"${parsed.universityName}" was not found in our Bangladesh university directory.`
-        : 'Could not detect a recognized Bangladesh university name on this ID card.';
+        : 'Could not clearly read the university name on this ID.';
+    } else if (!hasStudentId) {
+      failureReason = 'Could not clearly read your Student ID / Roll number. Please hold the camera slightly closer.';
     } else if (gradYear > 0 && gradYear < currentYear) {
-      failureReason = `The detected graduation or validity year (${gradYear}) appears to be expired for ${currentYear}.`;
+      failureReason = `The detected study period/graduation year (${gradYear}) appears expired for ${currentYear}.`;
     } else if (gradYear === 0) {
-      failureReason = 'Could not read a valid graduation year, session, or expiry date on this ID card.';
-    } else if (!hasAuthenticity) {
-      failureReason =
-        parsed.rejectionReason ||
-        'Card authenticity cues (official crest, structured layout, printed details) could not be confirmed.';
+      failureReason = 'Could not detect your study period, batch, session, or validity date on this ID.';
     }
+
+    const studyPeriod = (parsed.studyPeriod || '').trim().slice(0, 60) || (gradYear ? `Expected ${gradYear}` : '');
+
+    const verificationToken = verified && matchedUni
+      ? signVerificationToken({
+          normalizedStudentId,
+          rawStudentId: rawStudentId || normalizedStudentId,
+          university: matchedUni.name,
+          department: (parsed.department || '').trim().slice(0, 100),
+          studyPeriod,
+          graduationYear: gradYear,
+          verified: true,
+          exp: Date.now() + 20 * 60_000, // 20 min to finish setting password & nickname
+        })
+      : undefined;
 
     return {
       status: 200,
       body: {
         verified,
         isStudentIdCard: parsed.isStudentIdCard,
+        studentName: (parsed.studentName || '').trim().slice(0, 80),
+        rawStudentId: rawStudentId || normalizedStudentId,
+        normalizedStudentId,
         detectedUniversityName: parsed.universityName || '',
         matchedUniversity: matchedUni,
-        studentIdMasked: maskStudentId(parsed.studentId || ''),
-        hasStudentId: Boolean(parsed.studentId && parsed.studentId.trim().length > 0),
+        studentIdMasked: maskStudentId(normalizedStudentId || rawStudentId),
+        hasStudentId,
         department: (parsed.department || '').trim().slice(0, 100),
+        studyPeriod,
         graduationYear: gradYear,
-        validThroughLabel: (parsed.validThroughLabel || '').trim().slice(0, 60),
+        validThroughLabel: studyPeriod,
         isCurrentStudent,
-        authenticityLevel: parsed.authenticityLevel,
-        authenticitySignals: Array.isArray(parsed.authenticitySignals)
-          ? parsed.authenticitySignals.slice(0, 4)
-          : [],
+        authenticityLevel: verified ? 'high' : parsed.isStudentIdCard ? 'medium' : 'low',
+        authenticitySignals: [
+          matchedUni ? 'University matched' : '',
+          hasStudentId ? 'Student ID read' : '',
+          isCurrentStudent ? 'Active study period' : '',
+        ].filter(Boolean),
         failureReason,
-        privacyNote: 'Your face and ID image were never stored or analyzed.',
+        privacyNote: 'Your face and raw ID photo were never stored.',
+        verificationToken,
       },
     };
   } catch (err) {
@@ -371,7 +446,7 @@ EXTRACTION & CHECK RULES:
     if (message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED')) {
       return {
         status: 502,
-        body: { error: 'Verification service API key needs attention in your host environment variables.' },
+        body: { error: 'Verification service API key needs attention in Settings > Secrets.' },
       };
     }
     if (message.includes('RESOURCE_EXHAUSTED') || message.includes('429')) {
@@ -382,7 +457,7 @@ EXTRACTION & CHECK RULES:
     }
     return {
       status: 500,
-      body: { error: 'Verification failed. Please upload a clearer photo of the front of your student ID.' },
+      body: { error: 'Scan failed. Please try a clearer photo of your Student ID.' },
     };
   } finally {
     activeVerifyCount = Math.max(0, activeVerifyCount - 1);

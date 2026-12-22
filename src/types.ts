@@ -3,11 +3,15 @@ import type { UniversityEntry } from './shared/universities';
 export interface VerificationResult {
   verified: boolean;
   isStudentIdCard: boolean;
+  studentName: string;
+  rawStudentId: string;
+  normalizedStudentId: string;
   detectedUniversityName: string;
   matchedUniversity: UniversityEntry | null;
   studentIdMasked: string;
   hasStudentId: boolean;
   department: string;
+  studyPeriod: string;
   graduationYear: number;
   validThroughLabel: string;
   isCurrentStudent: boolean;
@@ -15,6 +19,7 @@ export interface VerificationResult {
   authenticitySignals: string[];
   failureReason: string;
   privacyNote: string;
+  verificationToken?: string;
 }
 
 export interface PublicProfile {
@@ -28,8 +33,14 @@ export interface PublicProfile {
   showUniversityInGlobal?: boolean;
   showInterestsInGlobal?: boolean;
   verified: boolean;
-  createdAt?: unknown;
-  updatedAt?: unknown;
+  createdAt?: number | string;
+  updatedAt?: number | string;
+}
+
+export interface SessionInfo {
+  studyPeriod: string;
+  graduationYear: number;
+  verifiedAt: number;
 }
 
 export interface FriendRequest {
@@ -42,8 +53,8 @@ export interface FriendRequest {
   toUniversity: string;
   sharedInterest: string;
   status: 'pending' | 'accepted' | 'declined';
-  createdAt?: unknown;
-  updatedAt?: unknown;
+  createdAt?: number;
+  updatedAt?: number;
 }
 
 export interface FriendEntry {
@@ -52,13 +63,13 @@ export interface FriendEntry {
   university: string;
   department: string;
   roomId: string;
-  createdAt?: unknown;
+  createdAt?: number;
 }
 
 export interface BlockedEntry {
   uid: string;
   nickname: string;
-  createdAt?: unknown;
+  createdAt?: number;
 }
 
 export interface DirectMessage {
@@ -66,18 +77,29 @@ export interface DirectMessage {
   senderUid: string;
   senderNickname: string;
   text: string;
-  createdAt?: unknown;
+  mediaUrl?: string;
+  mediaMime?: string;
+  createdAt: number;
 }
 
-export interface CampusMessage {
+export interface ForumMessage {
   id: string;
-  roomId: string;
+  universitySlug: string;
   senderUid: string;
-  senderNickname: string;
-  university: string;
-  topic: string;
+  senderLabel: string;
+  isAnonymousAlias: boolean;
   text: string;
-  createdAt?: unknown;
+  mediaUrl?: string;
+  mediaMime?: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface ForumSummary {
+  slug: string;
+  messageCount: number;
+  activeCount: number;
+  lastActivityAt: number;
 }
 
 export interface LivePresence {
@@ -106,5 +128,5 @@ export interface StrangerMessage {
   timestamp: number;
 }
 
-export type AppSection = 'global' | 'interest' | 'friends' | 'profile';
-export type ViewRoute = 'landing' | 'verify' | 'login' | 'app';
+export type AppSection = 'global' | 'interest' | 'forums' | 'friends' | 'profile';
+export type ViewRoute = 'landing' | 'verify' | 'app';
