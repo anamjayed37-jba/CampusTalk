@@ -325,12 +325,15 @@ export const UNIVERSITY_ALIASES: Record<string, string> = {
 
 export function matchBangladeshUniversity(rawName: string): UniversityEntry | null {
   if (!rawName || typeof rawName !== 'string') return null;
-  const normalized = rawName
-    .toLowerCase()
-    .replace(/[^a-z0-9\s-]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const cleanText = (value: string) =>
+    value
+      .toLowerCase()
+      .replace(/&/g, ' and ')
+      .replace(/[^a-z0-9\s-]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
 
+  const normalized = cleanText(rawName);
   if (!normalized) return null;
 
   // Direct alias match
@@ -340,7 +343,7 @@ export function matchBangladeshUniversity(rawName: string): UniversityEntry | nu
   }
 
   // Exact match
-  const exact = UNIVERSITY_DIRECTORY.find((u) => u.name.toLowerCase() === normalized);
+  const exact = UNIVERSITY_DIRECTORY.find((u) => cleanText(u.name) === normalized);
   if (exact) return exact;
 
   // Alias token match
@@ -354,7 +357,7 @@ export function matchBangladeshUniversity(rawName: string): UniversityEntry | nu
 
   // Substring containment match
   const partial = UNIVERSITY_DIRECTORY.find((u) => {
-    const uNorm = u.name.toLowerCase().replace(/[^a-z0-9\s-]/g, ' ').replace(/\s+/g, ' ').trim();
+    const uNorm = cleanText(u.name);
     return uNorm.includes(normalized) || normalized.includes(uNorm);
   });
   if (partial) return partial;

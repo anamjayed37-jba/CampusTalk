@@ -14,6 +14,7 @@ import {
   Lock,
   ArrowRight,
   RefreshCw,
+  ZoomIn,
 } from 'lucide-react';
 import {
   createUserWithEmailAndPassword,
@@ -47,6 +48,9 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
   const [imageDataUrl, setImageDataUrl] = useState<string | null>(null);
   const [imageMime, setImageMime] = useState<'image/jpeg' | 'image/png' | 'image/webp'>('image/jpeg');
   const [cameraActive, setCameraActive] = useState(false);
+  const [cameraLoading, setCameraLoading] = useState(false);
+  const [cameraReady, setCameraReady] = useState(false);
+  const [cameraZoom, setCameraZoom] = useState<1 | 1.5>(1);
   const [cameraError, setCameraError] = useState('');
   const [verifying, setVerifying] = useState(false);
   const [verifyError, setVerifyError] = useState('');
@@ -68,6 +72,20 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
   const [authError, setAuthError] = useState('');
   const [needsConsoleGuide, setNeedsConsoleGuide] = useState(false);
 
+  const stopCamera = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setCameraActive(false);
+    setCameraLoading(false);
+    setCameraReady(false);
+    setCameraZoom(1);
+  };
+
   useEffect(() => {
     const mobileQuery =
       /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
@@ -78,48 +96,115 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
     };
   }, []);
 
-  const stopCamera = () => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
-    }
-    setCameraActive(false);
-  };
+  // Attach MediaStream reliably once <video> mounts — eliminates first-click black flash & glitch
+  useEffect(() => {
+    const video = videoRef.current;
+    const stream = streamRef.current;
+    if (!cameraActive || !video || !stream) return;
+
+    video.srcObject = stream;
+    const handleReady = () => {
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        setCameraReady(true);
+        setCameraLoading(false);
+      }
+    };
+    video.addEventListener('loadedmetadata', handleReady);
+    video.addEventListener('canplay', handleReady);
+    video.play().then(handleReady).catch(() => {});
+
+    return () => {
+      video.removeEventListener('loadedmetadata', handleReady);
+      video.removeEventListener('canplay', handleReady);
+    };
+  }, [cameraActive]);
 
   const startCamera = async () => {
+    if (cameraLoading) return;
     setCameraError('');
     setVerifyError('');
+    setCameraReady(false);
+    setCameraLoading(true);
+    setCameraActive(true);
+    setCameraZoom(1);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 1920, min: 1280 },
+          height: { ideal: 1080, min: 720 },
+          aspectRatio: { ideal: 16 / 10 },
+        },
         audio: false,
       });
-      streamRef.current = stream;
-      setCameraActive(true);
-      requestAnimationFrame(() => {
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          videoRef.current.play().catch(() => {});
+
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack && typeof videoTrack.getCapabilities === 'function') {
+        try {
+          const caps = videoTrack.getCapabilities() as MediaTrackCapabilities & {
+            focusMode?: string[];
+          };
+          if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
+            await videoTrack.applyConstraints({
+              advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
+            });
+          }
+        } catch {
+          // Device does not support continuous focus constraint; keep default autofocus
         }
-      });
+      }
+
+      streamRef.current = stream;
+      // If <video> is already mounted, attach immediately; effect also handles mount timing
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        videoRef.current.play().catch(() => {});
+      }
     } catch {
+      stopCamera();
       setCameraError('Camera access was denied or unavailable. Please allow camera permission or upload a clear photo of your ID.');
     }
   };
 
+  // Optimize captured/uploaded image to keep small text razor-sharp while staying well under serverless body limits
+  const optimizeImageForScan = (
+    source: HTMLVideoElement | HTMLImageElement,
+    srcW: number,
+    srcH: number,
+    zoomFactor = 1
+  ): string => {
+    const cropW = zoomFactor > 1 ? srcW / zoomFactor : srcW;
+    const cropH = zoomFactor > 1 ? srcH / zoomFactor : srcH;
+    const cropX = (srcW - cropW) / 2;
+    const cropY = (srcH - cropH) / 2;
+
+    const maxEdge = 1920;
+    const scale = Math.min(1, maxEdge / Math.max(cropW, cropH));
+    const outW = Math.max(1, Math.round(cropW * scale));
+    const outH = Math.max(1, Math.round(cropH * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return '';
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(source, cropX, cropY, cropW, cropH, 0, 0, outW, outH);
+    return canvas.toDataURL('image/jpeg', 0.92);
+  };
+
   const captureFromCamera = () => {
     const video = videoRef.current;
-    if (!video || !video.videoWidth) {
-      setCameraError('Camera is still warming up. Wait a moment and try again.');
+    if (!video || !video.videoWidth || !cameraReady) {
+      setCameraError('Camera is still focusing. Wait a moment and try again.');
       return;
     }
-    const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.drawImage(video, 0, 0);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+    const dataUrl = optimizeImageForScan(video, video.videoWidth, video.videoHeight, cameraZoom);
+    if (!dataUrl) {
+      setCameraError('Could not capture a frame from the camera. Please try again.');
+      return;
+    }
     setImageDataUrl(dataUrl);
     setImageMime('image/jpeg');
     setResult(null);
@@ -134,18 +219,29 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
       setVerifyError('Please upload a JPG, PNG, or WEBP image.');
       return;
     }
-    if (file.size > 8 * 1024 * 1024) {
-      setVerifyError('Please upload an image smaller than 8 MB.');
+    if (file.size > 10 * 1024 * 1024) {
+      setVerifyError('Please upload an image smaller than 10 MB.');
       return;
     }
     const reader = new FileReader();
     reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setImageDataUrl(reader.result);
+      if (typeof reader.result !== 'string') return;
+      const rawUrl = reader.result;
+      const img = new Image();
+      img.onload = () => {
+        const optimized = optimizeImageForScan(img, img.naturalWidth, img.naturalHeight, 1);
+        setImageDataUrl(optimized || rawUrl);
+        setImageMime(optimized ? 'image/jpeg' : (file.type as 'image/jpeg' | 'image/png' | 'image/webp'));
+        setResult(null);
+        setVerifyError('');
+      };
+      img.onerror = () => {
+        setImageDataUrl(rawUrl);
         setImageMime(file.type as 'image/jpeg' | 'image/png' | 'image/webp');
         setResult(null);
         setVerifyError('');
-      }
+      };
+      img.src = rawUrl;
     };
     reader.readAsDataURL(file);
   };
@@ -474,22 +570,62 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
               className="hidden"
             />
 
-            {/* Live Camera Feed */}
+            {/* Live Camera Feed — wide landscape CR80 ID card viewfinder with smooth loading & zoom */}
             {cameraActive && (
               <div className="mt-5 space-y-3">
-                <div className="relative rounded-2xl overflow-hidden bg-black border border-white/15">
-                  <video ref={videoRef} autoPlay playsInline muted className="w-full max-h-[340px] object-cover" />
-                  <div className="absolute inset-6 sm:inset-10 border-2 border-[#6ee7c2]/75 rounded-2xl pointer-events-none" />
+                <div className="relative w-full aspect-[16/10] rounded-2xl overflow-hidden bg-[#050914] border border-white/15">
+                  <video
+                    ref={videoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className={`w-full h-full object-contain origin-center transition-all duration-200 ${
+                      cameraZoom > 1 ? 'scale-150' : 'scale-100'
+                    } ${cameraReady ? 'opacity-100' : 'opacity-0'}`}
+                  />
+
+                  {/* Loading state until first video frame renders (eliminates black flash/glitch) */}
+                  {cameraLoading && !cameraReady && (
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-xs text-[#c6d0e8]">
+                      <Loader2 className="w-6 h-6 animate-spin text-[#9278ff]" />
+                      <span>Starting wide camera…</span>
+                    </div>
+                  )}
+
+                  {/* Wide Student ID card guide box (standard landscape CR80 aspect ratio) */}
+                  {cameraReady && (
+                    <>
+                      <div className="absolute inset-0 flex items-center justify-center p-3 sm:p-5 pointer-events-none">
+                        <div className="w-full max-w-[94%] aspect-[1.586/1] border-2 border-[#6ee7c2]/85 rounded-2xl shadow-[0_0_0_9999px_rgba(5,9,20,0.28)]" />
+                      </div>
+                      <div className="absolute bottom-2.5 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full bg-black/65 backdrop-blur-sm text-[11px] font-semibold text-[#e6eaff] whitespace-nowrap pointer-events-none">
+                        Keep full Student ID inside the wide frame
+                      </div>
+                    </>
+                  )}
                 </div>
-                <div className="flex gap-3">
+                <div className="flex flex-wrap gap-2.5">
                   <button
+                    type="button"
                     onClick={captureFromCamera}
-                    className="ct-btn-primary flex-1 py-3 rounded-xl text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+                    disabled={!cameraReady}
+                    className="ct-btn-primary flex-1 min-w-[160px] py-3 rounded-xl text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                   >
                     <Camera className="w-4 h-4" />
-                    <span>Capture ID Card</span>
+                    <span>{cameraReady ? 'Capture ID Card' : 'Focusing…'}</span>
                   </button>
                   <button
+                    type="button"
+                    onClick={() => setCameraZoom((z) => (z === 1 ? 1.5 : 1))}
+                    disabled={!cameraReady}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-3 rounded-xl text-xs font-bold bg-white/[0.06] border border-white/15 text-[#dce3f5] hover:bg-white/12 cursor-pointer disabled:opacity-50"
+                    title="Toggle camera zoom for distant text"
+                  >
+                    <ZoomIn className="w-3.5 h-3.5" />
+                    <span>{cameraZoom === 1 ? '1× Wide' : '1.5× Zoom'}</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={stopCamera}
                     className="px-4 py-3 rounded-xl text-sm font-bold bg-white/5 border border-white/12 text-white hover:bg-white/10 cursor-pointer"
                   >

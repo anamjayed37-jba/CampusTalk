@@ -211,7 +211,8 @@ export async function verifyStudentIdRequest(params: {
     };
   }
 
-  const cleanBase64 = imageBase64.includes(',') ? imageBase64.split(',')[1] : imageBase64;
+  const commaIdx = imageBase64.indexOf(',');
+  const cleanBase64 = (commaIdx >= 0 ? imageBase64.slice(commaIdx + 1) : imageBase64).trim();
   if (!hasValidImageMagicBytes(cleanBase64, mimeType)) {
     return {
       status: 400,
@@ -228,19 +229,25 @@ export async function verifyStudentIdRequest(params: {
 
     const currentYear = new Date().getFullYear();
 
-    const prompt = `Inspect this image strictly to verify if it is a genuine physical or digital university Student ID card from Bangladesh.
-PRIVACY RULES:
-- Do NOT examine, describe, analyze, or mention any human face, portrait photo, gender, skin tone, or physical appearance.
-- Ignore the photo area completely.
+    const prompt = `Inspect this photo carefully to determine whether it shows a genuine physical or digital university Student ID card from Bangladesh—even if the card is held slightly far away, tilted, in soft room lighting, or takes up only part of a wide frame.
 
-EXTRACTION & CHECK RULES:
-1. Determine whether this actually looks like a university Student ID card (not a random photo, meme, blank image, or unrelated document).
-2. Read the university / institution name printed on the card.
-3. Read the student ID / roll / registration number printed on the card (if visible).
-4. Read the department / faculty / program (if visible, e.g., CSE, EEE, BBA).
-5. Determine the expected graduation year, expiry year, or valid-through year. If only an admission year/session is visible (e.g., 2022-23 or Batch 23), estimate expected graduation as admission year + 4 years for undergraduate programs.
-6. Look for physical/visual authenticity signals of a genuine student card: official university logo/crest/seal, structured card layout, printed typography, barcode/QR/magnetic stripe, signature/authority stamp, or holographic laminate cues. Do NOT reject slightly imperfect camera lighting, only obviously fake/hand-drawn/non-ID images.
-7. Be honest and accurate. Current year is ${currentYear}.`;
+PRIVACY RULES (STRICT):
+- Do NOT examine, describe, analyze, or mention any human face, portrait photo, gender, skin tone, or physical appearance.
+- Completely ignore the portrait photo box on the card.
+
+READING & VERIFICATION RULES:
+1. Zoom in mentally on the ID card text (even small or distant text) and ignore background surfaces like tables, keyboards, hands, or walls.
+2. Determine if this image actually shows a university/college Student ID card (physical card, printed card, or digital student ID screen). Reject unrelated objects, random photos, memes, blank frames, or non-ID documents.
+3. Read the FULL university/institution name printed on the card. If written in Bengali, translate it to its official English name (e.g., "ঢাকা বিশ্ববিদ্যালয়" -> "University of Dhaka"). If only an acronym/logo is legible (e.g., DU, BUET, NSU, BRACU, AIUB, IUB, AUST, UIU, EWU, DIU, JU, SUST, CUET, RUET, KUET), return that acronym or full name.
+4. Read the Student ID / Roll / Registration number if visible.
+5. Read the Department / Faculty / Program if visible (e.g., CSE, EEE, BBA, Economics, English, Law, Pharmacy).
+6. Determine the expected graduation, expiry, or valid-through 4-digit year:
+   - Use explicit "Valid thru", "Expiry", "Valid until", or "Expected graduation" year if printed.
+   - If only a Session (e.g., "2022-23", "2023-2024"), Batch (e.g., "Batch 24", "22nd Batch"), Admission Semester (e.g., "Spring 2024", "Fall 2023", "Summer 2022"), or Issue Date (e.g., "Issue: 2024") is printed, estimate graduation year as admission/issue year + 4 for undergraduate (or + 2 if Master's/MBA/MSc/MA).
+   - If a Bangladesh student ID number clearly begins with a 2-digit or 4-digit admission year (e.g., "23-51234-1" -> 2023, "2022-1-60-..." -> 2022, "24101..." -> 2024) and no explicit expiry date contradicts it, estimate admission year + 4.
+   - Only return 0 if NO date, session, batch, semester, or year-coded ID is readable at all.
+7. Authenticity signals: Look for official university logo/crest/seal, structured card layout, printed typography, barcode/QR/magnetic stripe, signature/registrar stamp, or laminated ID card edges. Set authenticityLevel to "high" or "medium" for real-looking cards even with imperfect camera distance or lighting; use "low" only for obviously fake, hand-drawn, or non-ID images.
+8. Current year is ${currentYear}. Be accurate and fair.`;
 
     const interaction = await ai.interactions.create({
       model: 'gemini-helium',
@@ -255,6 +262,9 @@ EXTRACTION & CHECK RULES:
           text: prompt,
         },
       ],
+      generation_config: {
+        thinking_level: 'low',
+      },
       store: false,
       response_format: {
         type: 'text',
@@ -264,11 +274,11 @@ EXTRACTION & CHECK RULES:
           properties: {
             isStudentIdCard: {
               type: 'boolean',
-              description: 'True if the image clearly depicts a university or college student ID card.',
+              description: 'True if the image depicts a university or college student ID card.',
             },
             universityName: {
               type: 'string',
-              description: 'Exact university or institution name printed on the ID card.',
+              description: 'Official English name or acronym of the university printed on the ID card.',
             },
             studentId: {
               type: 'string',
@@ -280,16 +290,16 @@ EXTRACTION & CHECK RULES:
             },
             graduationYear: {
               type: 'integer',
-              description: 'Expected graduation, expiry, or valid-through year (4-digit integer, 0 if not determinable).',
+              description: 'Expected graduation, expiry, or valid-through 4-digit year (0 only if truly undeterminable).',
             },
             validThroughLabel: {
               type: 'string',
-              description: 'Raw validity/session text printed on the card (e.g. Valid thru 2028, Session 2022-23).',
+              description: 'Raw validity/session/semester text printed on the card (e.g. Valid thru 2028, Fall 2023, Session 2022-23).',
             },
             authenticityLevel: {
               type: 'string',
               enum: ['high', 'medium', 'low'],
-              description: 'Assessment of card layout, official seal/crest, typography, and laminate/hologram cues.',
+              description: 'Card layout, official seal/crest, typography, and laminate cues.',
             },
             authenticitySignals: {
               type: 'array',
@@ -316,15 +326,40 @@ EXTRACTION & CHECK RULES:
       },
     });
 
-    const rawText = interaction.output_text?.trim();
+    let rawText = (interaction.output_text || '').trim();
+    if (!rawText && Array.isArray(interaction.steps)) {
+      const textParts: string[] = [];
+      for (const step of interaction.steps) {
+        const s = step as { type?: string; text?: string; content?: Array<{ type?: string; text?: string }> };
+        if (s.type === 'model_output') {
+          if (typeof s.text === 'string' && s.text.trim()) textParts.push(s.text.trim());
+          if (Array.isArray(s.content)) {
+            for (const c of s.content) {
+              if (c.type === 'text' && typeof c.text === 'string') textParts.push(c.text);
+            }
+          }
+        }
+      }
+      rawText = textParts.join('\n').trim();
+    }
+
     if (!rawText) {
       return {
         status: 502,
-        body: { error: 'Could not read the ID card image. Please try again with clearer lighting.' },
+        body: { error: 'Could not read a response from the verification service. Please try scanning once more.' },
       };
     }
 
-    const parsed = JSON.parse(rawText) as {
+    // Safely strip markdown fences if wrapped
+    const unwrapped = rawText
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+    const jsonStart = unwrapped.indexOf('{');
+    const jsonEnd = unwrapped.lastIndexOf('}');
+    const jsonSlice = jsonStart >= 0 && jsonEnd > jsonStart ? unwrapped.slice(jsonStart, jsonEnd + 1) : unwrapped;
+
+    let parsed: {
       isStudentIdCard: boolean;
       universityName: string;
       studentId: string;
@@ -335,17 +370,25 @@ EXTRACTION & CHECK RULES:
       authenticitySignals: string[];
       rejectionReason: string;
     };
+    try {
+      parsed = JSON.parse(jsonSlice);
+    } catch {
+      return {
+        status: 502,
+        body: { error: 'Could not parse verification details from this photo. Please retry with the card flat inside the frame.' },
+      };
+    }
 
     const matchedUni = matchBangladeshUniversity(parsed.universityName || '');
     const gradYear = Number(parsed.graduationYear) || 0;
-    const isCurrentStudent = gradYear === 0 ? false : gradYear >= currentYear;
+    const isCurrentStudent = gradYear > 0 && gradYear >= currentYear;
     const hasAuthenticity = parsed.authenticityLevel !== 'low';
 
     const verified = Boolean(
       parsed.isStudentIdCard &&
         matchedUni &&
         hasAuthenticity &&
-        (gradYear === 0 ? false : isCurrentStudent)
+        isCurrentStudent
     );
 
     let failureReason = '';
@@ -355,11 +398,11 @@ EXTRACTION & CHECK RULES:
     } else if (!matchedUni) {
       failureReason = parsed.universityName
         ? `"${parsed.universityName}" was not found in our Bangladesh university directory.`
-        : 'Could not detect a recognized Bangladesh university name on this ID card.';
+        : 'Could not detect a recognized Bangladesh university name on this ID card. Try centering the card inside the wide frame.';
     } else if (gradYear > 0 && gradYear < currentYear) {
       failureReason = `The detected graduation or validity year (${gradYear}) appears to be expired for ${currentYear}.`;
     } else if (gradYear === 0) {
-      failureReason = 'Could not read a valid graduation year, session, or expiry date on this ID card.';
+      failureReason = 'We recognized your university, but could not read a validity date, session, or year-coded Student ID. Try bringing the card slightly closer or checking lighting.';
     } else if (!hasAuthenticity) {
       failureReason =
         parsed.rejectionReason ||
@@ -388,23 +431,41 @@ EXTRACTION & CHECK RULES:
       },
     };
   } catch (err) {
-    console.error('Student ID verification error:', err instanceof Error ? err.message : err);
     const message = err instanceof Error ? err.message : String(err);
-    if (message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED')) {
+    console.error('Student ID verification error:', message);
+    if (
+      message.includes('API_KEY_INVALID') ||
+      message.includes('PERMISSION_DENIED') ||
+      message.includes('API key not valid') ||
+      message.includes('401') ||
+      message.includes('403')
+    ) {
       return {
         status: 502,
-        body: { error: 'Verification service API key needs attention in your host environment variables.' },
+        body: { error: 'Verification API key is invalid or lacks permission. Please verify GEMINI_API_KEY in your host settings.' },
       };
     }
-    if (message.includes('RESOURCE_EXHAUSTED') || message.includes('429')) {
+    if (message.includes('RESOURCE_EXHAUSTED') || message.includes('429') || message.includes('quota')) {
       return {
         status: 429,
-        body: { error: 'Verification limit reached temporarily. Please wait a moment and try again.' },
+        body: { error: 'Verification limit reached temporarily. Please wait a minute and try again.' },
+      };
+    }
+    if (message.includes('INVALID_ARGUMENT') || message.includes('400')) {
+      return {
+        status: 400,
+        body: { error: 'The verification service rejected this image format. Please retake or upload a JPG/PNG photo.' },
+      };
+    }
+    if (message.includes('fetch failed') || message.includes('timeout') || message.includes('AbortError')) {
+      return {
+        status: 504,
+        body: { error: 'Verification timed out while reading the image. Please check your connection and try again.' },
       };
     }
     return {
       status: 500,
-      body: { error: 'Verification failed. Please upload a clearer photo of the front of your student ID.' },
+      body: { error: `Verification service error (${message.slice(0, 110)}). Please try again.` },
     };
   } finally {
     activeVerifyCount = Math.max(0, activeVerifyCount - 1);
