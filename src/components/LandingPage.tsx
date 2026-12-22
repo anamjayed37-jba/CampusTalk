@@ -9,7 +9,6 @@ import {
   HeartHandshake,
   MessageSquare,
   ShieldCheck,
-  Sparkles,
   Users,
   X,
 } from 'lucide-react';
@@ -40,9 +39,46 @@ export const LandingPage: React.FC<LandingPageProps> = ({
   const [uniFilter, setUniFilter] = useState<UniFilter>('all');
   const [railPaused, setRailPaused] = useState(false);
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
-  const [heroBroken, setHeroBroken] = useState(false);
+  const [portraitImages, setPortraitImages] = useState<Record<string, boolean>>({ iub: true });
+  const [heroIndex, setHeroIndex] = useState(0);
+  const [heroPaused, setHeroPaused] = useState(false);
+
+  const heroSlides = useMemo(() => {
+    const order = [
+      'university_of_dhaka',
+      'buet',
+      'kuet',
+      'ruet',
+      'cuet',
+      'sust',
+      'brac_university',
+      'north_south_university',
+      'aiub',
+      'iub',
+      'diu',
+      'jahangirnagar_university',
+      'university_of_rajshahi',
+      'university_of_chittagong',
+      'aust',
+      'ewu',
+      'uiu',
+    ];
+    return [...FEATURED_UNIVERSITIES].sort((a, b) => {
+      const ia = order.indexOf(a.slug);
+      const ib = order.indexOf(b.slug);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
+  }, []);
 
   const primaryAction = isAuthenticated ? onEnterApp : onStartJoin;
+
+  useEffect(() => {
+    if (heroPaused || heroSlides.length <= 1) return;
+    const timer = window.setInterval(() => {
+      setHeroIndex((prev) => (prev + 1) % heroSlides.length);
+    }, 3600);
+    return () => window.clearInterval(timer);
+  }, [heroPaused, heroSlides.length]);
 
   const filteredUniversities = useMemo(() => {
     if (uniFilter === 'all') return FEATURED_UNIVERSITIES;
@@ -177,36 +213,169 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               </div>
             </div>
 
-            {/* Wide Landscape DU Curzon Hall Hero Frame — never squeezed on mobile */}
+            {/* Wide Landscape Multi-University Campus Slideshow — enhanced blur & depth, real campus photos */}
             <div className="w-full space-y-3.5">
-              <div className="relative w-full aspect-[16/9] sm:aspect-[16/9.5] rounded-[24px] sm:rounded-[28px] overflow-hidden border border-white/20 shadow-[0_24px_60px_rgba(0,0,0,0.42)] bg-gradient-to-br from-[#1d2a52] to-[#0f1730]">
-                {!heroBroken ? (
-                  <img
-                    src="/assets/campuses/du_curzon.jpg"
-                    alt="Curzon Hall at University of Dhaka, Bangladesh"
-                    referrerPolicy="no-referrer"
-                    onError={() => setHeroBroken(true)}
-                    className="w-full h-full object-cover object-center"
-                  />
-                ) : (
-                  <div className="w-full h-full bg-gradient-to-br from-[#1f2f5f] via-[#271f52] to-[#0d152b] flex items-center justify-center font-display font-extrabold text-6xl text-white/15">
-                    DU
+              <div className="relative">
+                {/* Ambient atmospheric color glow matching active campus photo */}
+                {heroSlides[heroIndex]?.image && !brokenImages[heroSlides[heroIndex].slug] && (
+                  <div
+                    aria-hidden="true"
+                    className="absolute -inset-4 sm:-inset-6 rounded-[36px] overflow-hidden pointer-events-none opacity-45 blur-3xl transition-opacity duration-700"
+                  >
+                    <img
+                      src={heroSlides[heroIndex].image}
+                      alt=""
+                      className="w-full h-full object-cover scale-125 transition-all duration-1000"
+                    />
                   </div>
                 )}
-                <div className="absolute inset-0 bg-gradient-to-t from-[#080e1e]/85 via-[#080e1e]/10 to-transparent" />
-                <div className="absolute left-4 right-4 bottom-3.5 sm:bottom-4 flex items-end justify-between gap-3">
-                  <div>
-                    <div className="text-xs sm:text-sm font-bold text-white drop-shadow">
-                      Curzon Hall · University of Dhaka
-                    </div>
-                    <div className="text-xs text-[#dce4f7]/90">
-                      Historic campus life across Bangladesh
+                <div
+                  aria-hidden="true"
+                  className="absolute -inset-px rounded-[25px] sm:rounded-[29px] bg-gradient-to-br from-white/25 via-[#9278ff]/20 to-[#54b8ff]/20 pointer-events-none"
+                />
+
+                <div
+                  className="group relative w-full aspect-[16/9] sm:aspect-[16/9.5] rounded-[24px] sm:rounded-[28px] overflow-hidden border border-white/20 shadow-[0_32px_80px_rgba(0,0,0,0.58),0_0_0_1px_rgba(255,255,255,0.06)] bg-[#0b1224]"
+                  onMouseEnter={() => setHeroPaused(true)}
+                  onMouseLeave={() => setHeroPaused(false)}
+                  onTouchStart={() => setHeroPaused(true)}
+                  onTouchEnd={() => setHeroPaused(false)}
+                >
+                  {/* Sliding horizontal track with depth blur between slides */}
+                  <div
+                    className="flex h-full w-full transition-transform duration-700 ease-[cubic-bezier(0.22,1,0.36,1)]"
+                    style={{ transform: `translateX(-${heroIndex * 100}%)` }}
+                  >
+                    {heroSlides.map((uni, idx) => {
+                      const showPhoto = uni.image && !brokenImages[uni.slug];
+                      const isActive = idx === heroIndex;
+                      const isPortrait = Boolean(portraitImages[uni.slug]);
+                      return (
+                        <button
+                          key={uni.slug}
+                          type="button"
+                          onClick={() => setActiveUni(uni)}
+                          aria-label={`View ${uni.name}`}
+                          className="relative w-full h-full shrink-0 text-left cursor-pointer overflow-hidden"
+                        >
+                          {showPhoto ? (
+                            <div
+                              className={`relative w-full h-full transition-all duration-700 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                                isActive
+                                  ? 'scale-100 blur-0 brightness-100 opacity-100'
+                                  : 'scale-[0.93] blur-[5px] brightness-75 opacity-65'
+                              }`}
+                            >
+                              {/* Full-bleed blurred backdrop layer for atmospheric depth (especially crisp for portrait photos like IUB) */}
+                              <img
+                                src={uni.image}
+                                alt=""
+                                aria-hidden="true"
+                                referrerPolicy="no-referrer"
+                                loading={idx < 2 ? 'eager' : 'lazy'}
+                                className="absolute inset-0 w-full h-full object-cover scale-125 blur-2xl brightness-75 saturate-125"
+                              />
+                              <img
+                                src={uni.image}
+                                alt={`${uni.name} campus`}
+                                referrerPolicy="no-referrer"
+                                loading={idx < 2 ? 'eager' : 'lazy'}
+                                onLoad={(e) => {
+                                  const img = e.currentTarget;
+                                  if (img.naturalHeight > img.naturalWidth * 1.05 && !portraitImages[uni.slug]) {
+                                    setPortraitImages((prev) => ({ ...prev, [uni.slug]: true }));
+                                  }
+                                }}
+                                onError={() =>
+                                  setBrokenImages((prev) => ({ ...prev, [uni.slug]: true }))
+                                }
+                                className={`relative w-full h-full transition-transform duration-[4500ms] ease-out ${
+                                  isPortrait
+                                    ? 'object-contain object-center drop-shadow-[0_14px_34px_rgba(0,0,0,0.65)]'
+                                    : isActive
+                                      ? 'object-cover object-center scale-[1.04]'
+                                      : 'object-cover object-center scale-100'
+                                }`}
+                              />
+                            </div>
+                          ) : (
+                            <div
+                              className={`w-full h-full bg-gradient-to-br ${uni.gradient} flex items-center justify-center font-display font-extrabold text-6xl text-white/20`}
+                            >
+                              {uni.shortName}
+                            </div>
+                          )}
+
+                          {/* Deep vignette & perimeter focus blur for layered depth */}
+                          <div className="absolute inset-0 bg-gradient-to-t from-[#050a18]/92 via-[#060c1d]/20 to-[#060c1d]/25 pointer-events-none" />
+                          <div
+                            className="absolute inset-0 pointer-events-none shadow-[inset_0_0_52px_rgba(4,9,22,0.58)]"
+                          />
+                          {/* Soft bottom frosted-glass caption shelf */}
+                          <div className="absolute inset-x-0 bottom-0 h-28 sm:h-32 backdrop-blur-[6px] bg-gradient-to-t from-[#050a18]/78 via-[#070f24]/38 to-transparent [mask-image:linear-gradient(to_top,black_55%,transparent)] pointer-events-none" />
+
+                          <div className="absolute left-4 right-4 bottom-8 sm:bottom-9">
+                            <div className="min-w-0">
+                              <div className="inline-flex items-center gap-2 text-[11px] font-bold text-[#6ee7c2] mb-1">
+                                <span>{uni.shortName}</span>
+                                <span>·</span>
+                                <span className="text-[#dce4f7]">{uni.type}</span>
+                              </div>
+                              <div className="text-sm sm:text-base font-extrabold text-white drop-shadow-[0_2px_10px_rgba(0,0,0,0.6)] truncate">
+                                {uni.name}
+                              </div>
+                              <div className="text-xs text-[#dce4f7]/90 truncate mt-0.5 drop-shadow-[0_1px_6px_rgba(0,0,0,0.55)]">
+                                {uni.location} · {uni.tagline}
+                              </div>
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Slide controls (Prev / Next) */}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setHeroIndex((prev) => (prev - 1 + heroSlides.length) % heroSlides.length);
+                    }}
+                    aria-label="Previous university slide"
+                    className="absolute left-2.5 top-1/2 -translate-y-1/2 w-8 h-8 sm:w-9 sm:h-9 rounded-full bg-[#070d1d]/60 backdrop-blur-md border border-white/20 text-white flex items-center justify-center opacity-80 sm:opacity-0 sm:group-hover:opacity-100 hover:bg-[#070d1d]/90 transition-all shadow-lg cursor-pointer"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setHeroIndex((prev) => (prev + 1) % heroSlides.length);
+                    }}
+                    aria-label="Next university slide"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 w-8 h-8 sm:w-9 sm:h-9 rounded-full bg-[#070d1d]/60 backdrop-blur-md border border-white/20 text-white flex items-center justify-center opacity-80 sm:opacity-0 sm:group-hover:opacity-100 hover:bg-[#070d1d]/90 transition-all shadow-lg cursor-pointer"
+                  >
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+
+                  {/* Centered progress dots (no slide count number) */}
+                  <div className="absolute left-4 right-4 bottom-3 flex items-center justify-center pointer-events-none">
+                    <div className="flex items-center gap-1.5 pointer-events-auto overflow-x-auto max-w-full px-2.5 py-1 rounded-full bg-[#060b18]/45 backdrop-blur-md border border-white/10">
+                      {heroSlides.map((uni, idx) => (
+                        <button
+                          key={uni.slug}
+                          type="button"
+                          onClick={() => setHeroIndex(idx)}
+                          aria-label={`Show ${uni.shortName}`}
+                          className={`h-1.5 rounded-full transition-all duration-300 cursor-pointer shrink-0 ${
+                            idx === heroIndex
+                              ? 'w-5 bg-[#6ee7c2] shadow-[0_0_8px_rgba(110,231,194,0.75)]'
+                              : 'w-1.5 bg-white/40 hover:bg-white/80'
+                          }`}
+                        />
+                      ))}
                     </div>
                   </div>
-                  <span className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#080e1e]/75 backdrop-blur-sm border border-white/15 text-xs font-semibold text-[#6ee7c2]">
-                    <Sparkles className="w-3.5 h-3.5" />
-                    Verified Student Space
-                  </span>
                 </div>
               </div>
 

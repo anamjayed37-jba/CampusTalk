@@ -159,6 +159,78 @@ export const FEATURED_UNIVERSITIES: FeaturedUniversity[] = [
     gradient: 'from-[#1b344f] via-[#1c264a] to-[#0d1326]',
     slug: 'diu',
   },
+  {
+    name: 'Khulna University of Engineering and Technology',
+    shortName: 'KUET',
+    type: 'Public',
+    location: 'Khulna',
+    tagline: 'Green fields, engineering labs & innovation',
+    description:
+      'Connect with fellow engineers, architects, and builders from KUET’s scenic green campus in Khulna.',
+    image: '/assets/campuses/kuet.jpg',
+    gradient: 'from-[#153545] via-[#1c2b4a] to-[#0d1426]',
+    slug: 'kuet',
+  },
+  {
+    name: 'Rajshahi University of Engineering and Technology',
+    shortName: 'RUET',
+    type: 'Public',
+    location: 'Rajshahi',
+    tagline: 'Auditorium gardens, cyclists & engineering spirit',
+    description:
+      'Meet verified engineering and architecture students across RUET’s classic Rajshahi campus.',
+    image: '/assets/campuses/ruet.jpg',
+    gradient: 'from-[#352048] via-[#1d274c] to-[#0e1426]',
+    slug: 'ruet',
+  },
+  {
+    name: 'Chittagong University of Engineering and Technology',
+    shortName: 'CUET',
+    type: 'Public',
+    location: 'Chattogram',
+    tagline: 'Misty green hills, iconic gate & engineering spirit',
+    description:
+      'Join Chattogram’s hillside engineering community for campus discussions, clubs, and late-night talks.',
+    image: '/assets/campuses/cuet.jpg',
+    gradient: 'from-[#163638] via-[#182c48] to-[#0c1426]',
+    slug: 'cuet',
+  },
+  {
+    name: 'Independent University, Bangladesh',
+    shortName: 'IUB',
+    type: 'Private',
+    location: 'Bashundhara, Dhaka',
+    tagline: 'Open courtyard, media labs & vibrant clubs',
+    description:
+      'Connect with IUB students across business, engineering, media, environmental science, and arts.',
+    image: '/assets/campuses/iub.jpg',
+    gradient: 'from-[#28224f] via-[#1b294f] to-[#0d1426]',
+    slug: 'iub',
+  },
+  {
+    name: 'University of Rajshahi',
+    shortName: 'RU',
+    type: 'Public',
+    location: 'Rajshahi',
+    tagline: 'Paris Road canopy, rickshaw rides & vibrant campus life',
+    description:
+      'Connect with students across one of Bangladesh’s largest green residential campuses on the banks of the Padma.',
+    image: '/assets/campuses/ru.jpg',
+    gradient: 'from-[#16362d] via-[#1b2c48] to-[#0c1426]',
+    slug: 'university_of_rajshahi',
+  },
+  {
+    name: 'University of Chittagong',
+    shortName: 'CU',
+    type: 'Public',
+    location: 'Chattogram',
+    tagline: 'Shuttle train, hillside library & red-brick steps',
+    description:
+      'Meet students from Bangladesh’s iconic hilltop campus across arts, sciences, law, business, and engineering.',
+    image: '/assets/campuses/cu.jpg',
+    gradient: 'from-[#35233a] via-[#1b294a] to-[#0d1426]',
+    slug: 'university_of_chittagong',
+  },
 ];
 
 const RAW_DIRECTORY: Array<[string, UniversityType]> = [
