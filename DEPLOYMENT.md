@@ -37,7 +37,30 @@ CampusTalk is ready to deploy directly from this folder to **Vercel**, **Netlify
 
 ---
 
-## Option 3: Render / Railway / Fly.io / VPS / Docker (Native WebSockets + API)
+## Option 3: Cloudflare Pages (GitHub or Wrangler CLI)
+
+Cloudflare's **direct drag-and-drop folder uploader** rejects raw project folders containing `.ts`/`.tsx` files (`TypeScript files were found`). Use **GitHub integration** on **Pages** instead so both the Vite app (`dist/`) **and** `functions/api/verify-id.ts` deploy together:
+
+- **Via GitHub (Recommended — Cloudflare Pages):**
+  1. Push this folder to your GitHub repository.
+  2. In Cloudflare Dashboard → **Workers & Pages → Create**.
+  3. At the bottom of the Create screen, click **Looking to deploy Pages? Get started** (do not use the default Worker card).
+  4. Click **Import an existing Git repository** → select your repo → **Begin setup**.
+  5. Build settings:
+     - **Framework preset:** `Vite`
+     - **Build command:** `npm run build`
+     - **Build output directory:** `dist`
+  6. Add environment variable (or add later under **Settings → Variables and Secrets**):
+     - `GEMINI_API_KEY` (mark as **Secret / Encrypt**)
+  7. Click **Save and Deploy**! (Real-time chat automatically uses **Firestore Real-Time Mode**.)
+- **Via Wrangler CLI (from your computer):**
+  1. `npm install && npm run build`
+  2. `npx wrangler pages deploy dist`
+  3. `npx wrangler pages secret put GEMINI_API_KEY`
+
+---
+
+## Option 4: Render / Railway / Fly.io / VPS / Docker (Native WebSockets + API)
 
 Use this option if you want the dedicated Node.js WebSocket server for ultra-low-latency matching at high concurrency:
 
