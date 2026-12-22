@@ -1,12 +1,12 @@
 {
-  "projectId": "campustalk-4ce34",
-  "appId": "1:372663560293:web:7b70759b3459dff6b8fe8c",
-  "apiKey": "AIzaSyA5_kaSvB_K5Wal3Vnjd50Qt5_I1S_bXfU",
-  "authDomain": "campustalk-4ce34.firebaseapp.com",
-  "firestoreDatabaseId": "(default)",
-  "storageBucket": "campustalk-4ce34.firebasestorage.app",
-  "messagingSenderId": "372663560293",
-  "measurementId": "G-69910E2CYR",
-  "oAuthClientId": "",
+  "projectId": "gen-lang-client-0862887744",
+  "appId": "1:1059888275194:web:2c1e9ec0530204f9523343",
+  "apiKey": "AIzaSyCuSkspIZR4CfcyjFL_6pAUxYhfH3s7hug",
+  "authDomain": "gen-lang-client-0862887744.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-0dbfa515-493a-4cec-b386-41c4a1dfad93",
+  "storageBucket": "gen-lang-client-0862887744.firebasestorage.app",
+  "messagingSenderId": "1059888275194",
+  "measurementId": "",
+  "oAuthClientId": "1059888275194-mci9k9ejg9po5elgbb7pcljkk8u3v1se.apps.googleusercontent.com",
   "recaptchaSiteKey": ""
 }
