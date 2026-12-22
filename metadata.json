@@ -1,0 +1,6 @@
+{
+  "name": "CampusTalk",
+  "description": "Student-verified anonymous campus connection platform for universities across Bangladesh with Two Strangers matching, Campus Commons, friends messaging, and Student ID verification.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
