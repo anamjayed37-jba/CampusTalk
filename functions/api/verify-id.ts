@@ -2,6 +2,7 @@ import { isOriginAllowed, verifyStudentIdRequest } from '../../src/server/verify
 
 interface CloudflareEnv {
   GEMINI_API_KEY?: string;
+  SESSION_SECRET?: string;
   APP_URL?: string;
   ALLOWED_ORIGINS?: string;
   CF_PAGES_URL?: string;
@@ -59,6 +60,7 @@ export async function onRequestPost(context: CloudflarePagesContext): Promise<Re
     mimeType: parsedBody.mimeType,
     clientIp,
     apiKey: env.GEMINI_API_KEY,
+    sessionSecret: env.SESSION_SECRET,
   });
 
   return new Response(JSON.stringify(outcome.body), {

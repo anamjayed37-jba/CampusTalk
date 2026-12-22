@@ -230,7 +230,7 @@ app.post('/api/verify-id', async (req, res) => {
 // ---------------------------------------------------------------------------
 // Passwordless Student ID Entry (Browser-Scoped Session — No Email, No Password)
 // ---------------------------------------------------------------------------
-app.post('/api/auth/enter', (req, res) => {
+app.post('/api/auth/enter', async (req, res) => {
   if (!isSameOrigin(req)) {
     return res.status(403).json({ error: 'Cross-origin request rejected.' });
   }
@@ -240,7 +240,7 @@ app.post('/api/auth/enter', (req, res) => {
   }
 
   const verificationToken = String(req.body?.verificationToken || '');
-  const verifiedPayload = verifyVerificationToken(verificationToken);
+  const verifiedPayload = await verifyVerificationToken(verificationToken);
   if (!verifiedPayload) {
     return res.status(400).json({
       error: 'Student ID check expired or missing. Please scan your Student ID card again.',

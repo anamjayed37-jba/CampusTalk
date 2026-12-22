@@ -1,4 +1,3 @@
-import crypto from 'crypto';
 import { GoogleGenAI } from '@google/genai';
 import { matchBangladeshUniversity } from '../shared/universities.ts';
 
@@ -14,12 +13,92 @@ export const ALLOWED_MIME_TYPES = new Set([
 ]);
 export const MAX_IMAGE_BASE64_LENGTH = 11_000_000; // ~8 MB binary
 
-// Secret for signing short-lived ID verification proofs
-const SESSION_SIGNING_SECRET =
-  process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+// Lazily resolved secret — never generated at module scope (Cloudflare Workers safe)
+let cachedSigningSecret: string | null = null;
 
-export function getSigningSecret(): string {
-  return SESSION_SIGNING_SECRET;
+function getEnvVar(key: string): string | undefined {
+  try {
+    if (typeof process !== 'undefined' && process.env) {
+      return process.env[key];
+    }
+  } catch {
+    // ignore runtimes without process.env
+  }
+  return undefined;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+function bytesToAscii(bytes: Uint8Array, start: number, end: number): string {
+  let out = '';
+  for (let i = start; i < end && i < bytes.length; i++) {
+    out += String.fromCharCode(bytes[i]);
+  }
+  return out;
+}
+
+function base64ToBytes(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlToBytes(input: string): Uint8Array {
+  const base64 = input.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+  return base64ToBytes(padded);
+}
+
+function timingSafeEqualStrings(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+async function hmacSha256Base64Url(message: string, secret: string): Promise<string> {
+  const encoder = new TextEncoder();
+  const key = await globalThis.crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const signature = await globalThis.crypto.subtle.sign('HMAC', key, encoder.encode(message));
+  return bytesToBase64Url(new Uint8Array(signature));
+}
+
+export function getSigningSecret(explicitSecret?: string): string {
+  const fromArg = explicitSecret?.trim();
+  if (fromArg) return fromArg;
+  const fromEnv = getEnvVar('SESSION_SECRET')?.trim();
+  if (fromEnv) return fromEnv;
+  if (!cachedSigningSecret) {
+    const bytes = new Uint8Array(32);
+    globalThis.crypto.getRandomValues(bytes);
+    cachedSigningSecret = bytesToHex(bytes);
+  }
+  return cachedSigningSecret;
 }
 
 interface BucketEntry {
@@ -72,7 +151,7 @@ export function maskStudentId(rawId: string): string {
 
 export function detectImageMimeFromMagicBytes(base64: string): string | null {
   try {
-    const head = Buffer.from(base64.slice(0, 48), 'base64');
+    const head = base64ToBytes(base64.slice(0, 48));
     if (head.length < 12) return null;
     if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) {
       return 'image/jpeg';
@@ -81,12 +160,12 @@ export function detectImageMimeFromMagicBytes(base64: string): string | null {
       return 'image/png';
     }
     if (
-      head.subarray(0, 4).toString('ascii') === 'RIFF' &&
-      head.subarray(8, 12).toString('ascii') === 'WEBP'
+      bytesToAscii(head, 0, 4) === 'RIFF' &&
+      bytesToAscii(head, 8, 12) === 'WEBP'
     ) {
       return 'image/webp';
     }
-    const gifSig = head.subarray(0, 6).toString('ascii');
+    const gifSig = bytesToAscii(head, 0, 6);
     if (gifSig === 'GIF87a' || gifSig === 'GIF89a') {
       return 'image/gif';
     }
@@ -94,8 +173,8 @@ export function detectImageMimeFromMagicBytes(base64: string): string | null {
       return 'image/bmp';
     }
     // ISO-BMFF container (HEIC, HEIF, AVIF)
-    if (head.subarray(4, 8).toString('ascii') === 'ftyp') {
-      const brand = head.subarray(8, 12).toString('ascii').toLowerCase();
+    if (bytesToAscii(head, 4, 8) === 'ftyp') {
+      const brand = bytesToAscii(head, 8, 12).toLowerCase();
       if (brand.startsWith('avi')) return 'image/avif';
       return 'image/heic';
     }
@@ -116,28 +195,30 @@ export interface VerificationTokenPayload {
   exp: number;
 }
 
-export function signVerificationToken(payload: VerificationTokenPayload): string {
-  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  const sig = crypto
-    .createHmac('sha256', getSigningSecret())
-    .update(`vid:${encoded}`)
-    .digest('base64url');
+export async function signVerificationToken(
+  payload: VerificationTokenPayload,
+  explicitSecret?: string
+): Promise<string> {
+  const encoded = bytesToBase64Url(new TextEncoder().encode(JSON.stringify(payload)));
+  const sig = await hmacSha256Base64Url(`vid:${encoded}`, getSigningSecret(explicitSecret));
   return `${encoded}.${sig}`;
 }
 
-export function verifyVerificationToken(token: string): VerificationTokenPayload | null {
+export async function verifyVerificationToken(
+  token: string,
+  explicitSecret?: string
+): Promise<VerificationTokenPayload | null> {
   if (typeof token !== 'string' || !token.includes('.')) return null;
   const [encoded, sig] = token.split('.');
   if (!encoded || !sig) return null;
-  const expectedSig = crypto
-    .createHmac('sha256', getSigningSecret())
-    .update(`vid:${encoded}`)
-    .digest('base64url');
-  const a = Buffer.from(sig);
-  const b = Buffer.from(expectedSig);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  const expectedSig = await hmacSha256Base64Url(
+    `vid:${encoded}`,
+    getSigningSecret(explicitSecret)
+  );
+  if (!timingSafeEqualStrings(sig, expectedSig)) return null;
   try {
-    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as VerificationTokenPayload;
+    const decodedJson = new TextDecoder().decode(base64UrlToBytes(encoded));
+    const parsed = JSON.parse(decodedJson) as VerificationTokenPayload;
     if (!parsed.verified || !parsed.normalizedStudentId || Date.now() > parsed.exp) {
       return null;
     }
@@ -149,14 +230,16 @@ export function verifyVerificationToken(token: string): VerificationTokenPayload
 
 function getAllowedHostnames(extra?: { appUrl?: string; allowedOrigins?: string }): Set<string> {
   const hosts = new Set<string>(['localhost', '127.0.0.1']);
+  const vercelUrl = getEnvVar('VERCEL_URL');
+  const vercelBranchUrl = getEnvVar('VERCEL_BRANCH_URL');
   const envUrls = [
     extra?.appUrl,
-    process.env.APP_URL,
-    process.env.URL,
-    process.env.DEPLOY_PRIME_URL,
-    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : '',
-    process.env.VERCEL_BRANCH_URL ? `https://${process.env.VERCEL_BRANCH_URL}` : '',
-    process.env.RENDER_EXTERNAL_URL,
+    getEnvVar('APP_URL'),
+    getEnvVar('URL'),
+    getEnvVar('DEPLOY_PRIME_URL'),
+    vercelUrl ? `https://${vercelUrl}` : '',
+    vercelBranchUrl ? `https://${vercelBranchUrl}` : '',
+    getEnvVar('RENDER_EXTERNAL_URL'),
   ];
   for (const raw of envUrls) {
     if (!raw) continue;
@@ -168,7 +251,7 @@ function getAllowedHostnames(extra?: { appUrl?: string; allowedOrigins?: string 
       // ignore invalid env url
     }
   }
-  const extraOrigins = [process.env.ALLOWED_ORIGINS || '', extra?.allowedOrigins || ''].join(',');
+  const extraOrigins = [getEnvVar('ALLOWED_ORIGINS') || '', extra?.allowedOrigins || ''].join(',');
   for (const part of extraOrigins.split(',')) {
     const trimmed = part.trim();
     if (!trimmed) continue;
@@ -218,9 +301,10 @@ export async function verifyStudentIdRequest(params: {
   mimeType: unknown;
   clientIp: string;
   apiKey?: string;
+  sessionSecret?: string;
 }): Promise<VerifyIdOutcome> {
-  const { imageBase64, mimeType, clientIp, apiKey } = params;
-  const resolvedApiKey = apiKey || process.env.GEMINI_API_KEY;
+  const { imageBase64, mimeType, clientIp, apiKey, sessionSecret } = params;
+  const resolvedApiKey = apiKey || getEnvVar('GEMINI_API_KEY');
 
   if (!sharedVerifyLimiter.allow(`verify:${clientIp}`, 25, 10 * 60_000)) {
     return {
@@ -399,18 +483,22 @@ Current year is ${currentYear}. Be fast, accurate, and forgiving of camera angle
 
     const studyPeriod = (parsed.studyPeriod || '').trim().slice(0, 60) || (gradYear ? `Expected ${gradYear}` : '');
 
-    const verificationToken = verified && matchedUni
-      ? signVerificationToken({
-          normalizedStudentId,
-          rawStudentId: rawStudentId || normalizedStudentId,
-          university: matchedUni.name,
-          department: (parsed.department || '').trim().slice(0, 100),
-          studyPeriod,
-          graduationYear: gradYear,
-          verified: true,
-          exp: Date.now() + 20 * 60_000, // 20 min to finish setting password & nickname
-        })
-      : undefined;
+    const verificationToken =
+      verified && matchedUni
+        ? await signVerificationToken(
+            {
+              normalizedStudentId,
+              rawStudentId: rawStudentId || normalizedStudentId,
+              university: matchedUni.name,
+              department: (parsed.department || '').trim().slice(0, 100),
+              studyPeriod,
+              graduationYear: gradYear,
+              verified: true,
+              exp: Date.now() + 20 * 60_000, // 20 min to finish setting nickname
+            },
+            sessionSecret
+          )
+        : undefined;
 
     return {
       status: 200,
