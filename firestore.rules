@@ -1,0 +1,416 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidStringList(val, maxLen) {
+      return val is list && val.size() <= maxLen && (val.size() == 0 || val[0] is string);
+    }
+
+    // Validation Blueprints
+    function isValidUserAccount(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'university', 'department', 'graduationYear', 'verified', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'studentIdMasked', 'university', 'department', 'graduationYear', 'verified', 'createdAt', 'updatedAt'])
+        && data.uid == userId
+        && isBoundedString(data.email, 3, 120)
+        && (!('studentIdMasked' in data) || isBoundedString(data.studentIdMasked, 0, 40))
+        && isBoundedString(data.university, 2, 120)
+        && isBoundedString(data.department, 0, 100)
+        && data.graduationYear is int
+        && data.graduationYear >= 2024 && data.graduationYear <= 2045
+        && data.verified is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPublicProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'nickname', 'university', 'department', 'bio', 'interests', 'customInterests', 'verified', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'nickname', 'university', 'department', 'bio', 'interests', 'customInterests', 'showUniversityInGlobal', 'showInterestsInGlobal', 'verified', 'createdAt', 'updatedAt'])
+        && data.uid == userId
+        && isBoundedString(data.nickname, 2, 24)
+        && isBoundedString(data.university, 2, 120)
+        && isBoundedString(data.department, 0, 100)
+        && isBoundedString(data.bio, 0, 280)
+        && isValidStringList(data.interests, 40)
+        && isValidStringList(data.customInterests, 10)
+        && (!('showUniversityInGlobal' in data) || data.showUniversityInGlobal is bool)
+        && (!('showInterestsInGlobal' in data) || data.showInterestsInGlobal is bool)
+        && data.verified is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReport(data) {
+      return data.keys().hasAll(['reporterUid', 'reportedUid', 'reportedNickname', 'reason', 'details', 'context', 'createdAt'])
+        && data.keys().hasOnly(['reporterUid', 'reportedUid', 'reportedNickname', 'reason', 'details', 'context', 'createdAt'])
+        && isValidId(data.reporterUid)
+        && isValidId(data.reportedUid)
+        && data.reporterUid != data.reportedUid
+        && isBoundedString(data.reportedNickname, 0, 24)
+        && data.reason in ['Harassment', 'Inappropriate behavior', 'Spam', 'Fake student', 'Other']
+        && isBoundedString(data.details, 0, 400)
+        && data.context in ['global', 'interest', 'friends']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidFriendRequest(data) {
+      return data.keys().hasAll(['fromUid', 'toUid', 'fromNickname', 'fromUniversity', 'toNickname', 'toUniversity', 'sharedInterest', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['fromUid', 'toUid', 'fromNickname', 'fromUniversity', 'toNickname', 'toUniversity', 'sharedInterest', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.fromUid)
+        && isValidId(data.toUid)
+        && data.fromUid != data.toUid
+        && isBoundedString(data.fromNickname, 1, 24)
+        && isBoundedString(data.fromUniversity, 0, 120)
+        && isBoundedString(data.toNickname, 1, 24)
+        && isBoundedString(data.toUniversity, 0, 120)
+        && isBoundedString(data.sharedInterest, 0, 60)
+        && data.status in ['pending', 'accepted', 'declined']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFriendEntry(data, friendUid) {
+      return data.keys().hasAll(['uid', 'nickname', 'university', 'department', 'roomId', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'nickname', 'university', 'department', 'roomId', 'createdAt'])
+        && data.uid == friendUid
+        && isValidId(data.uid)
+        && isBoundedString(data.nickname, 1, 24)
+        && isBoundedString(data.university, 0, 120)
+        && isBoundedString(data.department, 0, 100)
+        && isBoundedString(data.roomId, 3, 260)
+        && data.roomId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBlockedEntry(data, blockedUid) {
+      return data.keys().hasAll(['uid', 'nickname', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'nickname', 'createdAt'])
+        && data.uid == blockedUid
+        && isValidId(data.uid)
+        && isBoundedString(data.nickname, 1, 24)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidDmRoom(data) {
+      return data.keys().hasAll(['participants', 'lastMessage', 'lastSenderUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['participants', 'lastMessage', 'lastSenderUid', 'createdAt', 'updatedAt'])
+        && data.participants is list
+        && data.participants.size() == 2
+        && data.participants[0] is string
+        && data.participants[1] is string
+        && isBoundedString(data.lastMessage, 0, 500)
+        && isBoundedString(data.lastSenderUid, 0, 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDmMessage(data) {
+      return data.keys().hasAll(['senderUid', 'senderNickname', 'text', 'createdAt'])
+        && data.keys().hasOnly(['senderUid', 'senderNickname', 'text', 'createdAt'])
+        && isValidId(data.senderUid)
+        && isBoundedString(data.senderNickname, 1, 24)
+        && isBoundedString(data.text, 1, 800)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCampusMessage(data, roomId) {
+      return data.keys().hasAll(['roomId', 'senderUid', 'senderNickname', 'university', 'topic', 'text', 'createdAt'])
+        && data.keys().hasOnly(['roomId', 'senderUid', 'senderNickname', 'university', 'topic', 'text', 'createdAt'])
+        && data.roomId == roomId
+        && isValidId(data.roomId)
+        && isValidId(data.senderUid)
+        && isBoundedString(data.senderNickname, 1, 24)
+        && isBoundedString(data.university, 0, 120)
+        && isBoundedString(data.topic, 0, 60)
+        && isBoundedString(data.text, 1, 800)
+        && data.createdAt is timestamp;
+    }
+
+    // 1. Private User Account PII (strictly owner-only)
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserAccount(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserAccount(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['university', 'department', 'updatedAt']);
+
+      // Subcollection: Friends
+      match /friends/{friendUid} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(friendUid);
+        allow list: if isOwner(userId) && isValidId(userId);
+        allow create: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(friendUid)
+          && (request.auth.uid == userId || request.auth.uid == friendUid)
+          && isValidFriendEntry(incoming(), friendUid)
+          && incoming().createdAt == request.time;
+        allow delete: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(friendUid)
+          && (request.auth.uid == userId || request.auth.uid == friendUid);
+      }
+
+      // Subcollection: Blocked Users
+      match /blocked/{blockedUid} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(blockedUid);
+        allow list: if isOwner(userId) && isValidId(userId);
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(blockedUid)
+          && isValidBlockedEntry(incoming(), blockedUid)
+          && incoming().createdAt == request.time;
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(blockedUid);
+      }
+    }
+
+    // 2. Public Anonymous Profiles (no PII stored here)
+    match /profiles/{userId} {
+      allow get: if isSignedIn() && isValidId(userId);
+      allow list: if isSignedIn() && resource.data.verified == true;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidPublicProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidPublicProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().verified == existing().verified
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'university', 'department', 'bio', 'interests', 'customInterests', 'showUniversityInGlobal', 'showInterestsInGlobal', 'updatedAt']);
+    }
+
+    // 3. Safety Reports (create-only by reporter, owner can read own filed reports)
+    match /reports/{reportId} {
+      allow get: if isSignedIn() && isValidId(reportId) && resource.data.reporterUid == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.reporterUid == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidId(reportId)
+        && isValidReport(incoming())
+        && incoming().reporterUid == request.auth.uid
+        && incoming().createdAt == request.time;
+    }
+
+    // 4. Friend Requests
+    match /friendRequests/{requestId} {
+      allow get: if isSignedIn()
+        && isValidId(requestId)
+        && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
+      allow list: if isSignedIn()
+        && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
+      allow create: if isSignedIn()
+        && isValidId(requestId)
+        && isValidFriendRequest(incoming())
+        && incoming().fromUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(requestId)
+        && isValidFriendRequest(incoming())
+        && existing().status == 'pending'
+        && resource.data.toUid == request.auth.uid
+        && incoming().fromUid == existing().fromUid
+        && incoming().toUid == existing().toUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().status in ['accepted', 'declined']
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isSignedIn()
+        && isValidId(requestId)
+        && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
+    }
+
+    // 5. Direct Message Rooms & Messages
+    match /dmRooms/{roomId} {
+      allow get: if isSignedIn()
+        && isValidId(roomId)
+        && request.auth.uid in resource.data.participants;
+      allow list: if isSignedIn()
+        && request.auth.uid in resource.data.participants;
+      allow create: if isSignedIn()
+        && isValidId(roomId)
+        && isValidDmRoom(incoming())
+        && request.auth.uid in incoming().participants
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(roomId)
+        && isValidDmRoom(incoming())
+        && request.auth.uid in existing().participants
+        && incoming().participants == existing().participants
+        && incoming().createdAt == existing().createdAt
+        && incoming().lastSenderUid == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['lastMessage', 'lastSenderUid', 'updatedAt']);
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn()
+          && isValidId(roomId)
+          && isValidId(messageId)
+          && request.auth.uid in get(/databases/$(database)/documents/dmRooms/$(roomId)).data.participants;
+        allow list: if isSignedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/dmRooms/$(roomId)).data.participants;
+        allow create: if isSignedIn()
+          && isValidId(roomId)
+          && isValidId(messageId)
+          && isValidDmMessage(incoming())
+          && incoming().senderUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && request.auth.uid in get(/databases/$(database)/documents/dmRooms/$(roomId)).data.participants;
+      }
+    }
+
+    // 6. Campus Commons Group Chat Messages
+    match /campusRooms/{roomId}/messages/{messageId} {
+      allow get: if isSignedIn() && isValidId(roomId) && isValidId(messageId);
+      allow list: if isSignedIn() && resource.data.roomId == roomId;
+      allow create: if isSignedIn()
+        && isValidId(roomId)
+        && isValidId(messageId)
+        && isValidCampusMessage(incoming(), roomId)
+        && incoming().senderUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow delete: if isSignedIn()
+        && isValidId(roomId)
+        && isValidId(messageId)
+        && resource.data.senderUid == request.auth.uid;
+    }
+
+    // 7. Serverless Real-Time Presence (anonymous heartbeat only — no PII)
+    match /livePresence/{userId} {
+      allow get: if isSignedIn() && isValidId(userId);
+      allow list: if isSignedIn();
+      allow create, update: if isOwner(userId)
+        && isValidId(userId)
+        && incoming().keys().hasAll(['uid', 'nickname', 'status', 'queueMode', 'lastSeenAt'])
+        && incoming().keys().hasOnly(['uid', 'nickname', 'status', 'queueMode', 'lastSeenAt'])
+        && incoming().uid == userId
+        && isBoundedString(incoming().nickname, 1, 24)
+        && incoming().status in ['online', 'waiting', 'chatting']
+        && incoming().queueMode in ['global', 'interest', 'none']
+        && incoming().lastSeenAt == request.time;
+      allow delete: if isOwner(userId) && isValidId(userId);
+    }
+
+    // 8. Serverless Matching Queues (auto-privacy-masked in Global mode)
+    match /liveQueues/{userId} {
+      allow get, list: if isSignedIn();
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && incoming().keys().hasAll(['uid', 'nickname', 'university', 'universityKey', 'department', 'interests', 'showUniversityInGlobal', 'showInterestsInGlobal', 'mode', 'queueInterest', 'blockedUids', 'lastPartnerUid', 'status', 'matchedRoomId', 'partnerUid', 'sharedInterest', 'updatedAt'])
+        && incoming().keys().hasOnly(['uid', 'nickname', 'university', 'universityKey', 'department', 'interests', 'showUniversityInGlobal', 'showInterestsInGlobal', 'mode', 'queueInterest', 'blockedUids', 'lastPartnerUid', 'status', 'matchedRoomId', 'partnerUid', 'sharedInterest', 'updatedAt'])
+        && incoming().uid == userId
+        && incoming().status == 'waiting'
+        && incoming().mode in ['global', 'interest']
+        && isBoundedString(incoming().nickname, 1, 24)
+        && isBoundedString(incoming().university, 0, 120)
+        && isBoundedString(incoming().universityKey, 0, 120)
+        && isBoundedString(incoming().department, 0, 100)
+        && isValidStringList(incoming().interests, 40)
+        && isValidStringList(incoming().blockedUids, 200)
+        && incoming().showUniversityInGlobal is bool
+        && incoming().showInterestsInGlobal is bool
+        && isBoundedString(incoming().queueInterest, 0, 60)
+        && isBoundedString(incoming().lastPartnerUid, 0, 128)
+        && isBoundedString(incoming().matchedRoomId, 0, 260)
+        && isBoundedString(incoming().partnerUid, 0, 128)
+        && isBoundedString(incoming().sharedInterest, 0, 60)
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && (
+          (isOwner(userId)
+            && incoming().status == 'waiting'
+            && incoming().mode in ['global', 'interest'])
+          || (existing().status == 'waiting'
+            && incoming().status == 'matched'
+            && incoming().partnerUid == request.auth.uid
+            && isBoundedString(incoming().matchedRoomId, 3, 260)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'matchedRoomId', 'partnerUid', 'sharedInterest', 'updatedAt']))
+        );
+      allow delete: if isOwner(userId) && isValidId(userId);
+    }
+
+    // 9. Serverless 1-on-1 Stranger Chat Rooms (participant-only access)
+    match /liveRooms/{roomId} {
+      allow get: if isSignedIn()
+        && isValidId(roomId)
+        && request.auth.uid in resource.data.participants;
+      allow create: if isSignedIn()
+        && isValidId(roomId)
+        && incoming().participants is list
+        && incoming().participants.size() == 2
+        && request.auth.uid in incoming().participants
+        && incoming().mode in ['global', 'interest']
+        && incoming().status == 'active'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(roomId)
+        && request.auth.uid in existing().participants
+        && incoming().participants == existing().participants
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'endedBy', 'endedReason', 'typingUid', 'typingUntil', 'updatedAt']);
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn()
+          && isValidId(roomId)
+          && isValidId(messageId)
+          && request.auth.uid in get(/databases/$(database)/documents/liveRooms/$(roomId)).data.participants;
+        allow list: if isSignedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/liveRooms/$(roomId)).data.participants;
+        allow create: if isSignedIn()
+          && isValidId(roomId)
+          && isValidId(messageId)
+          && incoming().keys().hasAll(['senderUid', 'senderNickname', 'text', 'createdAt'])
+          && incoming().keys().hasOnly(['senderUid', 'senderNickname', 'text', 'createdAt'])
+          && incoming().senderUid == request.auth.uid
+          && isBoundedString(incoming().senderNickname, 1, 24)
+          && isBoundedString(incoming().text, 1, 800)
+          && incoming().createdAt == request.time
+          && request.auth.uid in get(/databases/$(database)/documents/liveRooms/$(roomId)).data.participants;
+      }
+    }
+  }
+}
