@@ -144,6 +144,7 @@
         "nickname": { "type": "string", "minLength": 1, "maxLength": 24 },
         "status": { "type": "string", "enum": ["online", "waiting", "chatting"] },
         "queueMode": { "type": "string", "enum": ["global", "interest", "none"] },
+        "isBackground": { "type": "boolean" },
         "lastSeenAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "nickname", "status", "queueMode", "lastSeenAt"]
@@ -234,6 +235,67 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["universitySlug", "senderUid", "senderLabel", "isAnonymousAlias", "text", "createdAtMs", "expiresAtMs", "createdAt"]
+    },
+    "LiveFriendRequest": {
+      "title": "Global Zero-Login Friend Request",
+      "description": "Pending friend request between two browser-scoped anonymous student IDs.",
+      "type": "object",
+      "properties": {
+        "fromUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "toUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "fromNickname": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "fromUniversity": { "type": "string", "maxLength": 120 },
+        "toNickname": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "toUniversity": { "type": "string", "maxLength": 120 },
+        "sharedInterest": { "type": "string", "maxLength": 60 },
+        "status": { "type": "string", "enum": ["pending"] },
+        "createdAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fromUid", "toUid", "fromNickname", "fromUniversity", "toNickname", "toUniversity", "sharedInterest", "status", "createdAtMs", "createdAt"]
+    },
+    "LiveFriendEntry": {
+      "title": "Global Zero-Login Friend Entry",
+      "description": "Permanent accepted friend entry tied to a browser-scoped student ID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "nickname": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "university": { "type": "string", "maxLength": 120 },
+        "department": { "type": "string", "maxLength": 100 },
+        "roomId": { "type": "string", "minLength": 3, "maxLength": 260 },
+        "createdAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "nickname", "university", "department", "roomId", "createdAtMs", "createdAt"]
+    },
+    "LiveBlockedEntry": {
+      "title": "Global Zero-Login Blocked Entry",
+      "description": "Blocked user entry kept permanently until manually unblocked or browser cleared.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "nickname": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "createdAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "nickname", "createdAtMs", "createdAt"]
+    },
+    "LiveDmMessage": {
+      "title": "Global Zero-Login Permanent Friend Message",
+      "description": "Private 1-on-1 message between accepted friends (no 24-hour expiry; permanently deleted on block/clear).",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string", "minLength": 3, "maxLength": 260 },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "senderNickname": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "text": { "type": "string", "maxLength": 800 },
+        "mediaUrl": { "type": "string", "maxLength": 920000 },
+        "mediaMime": { "type": "string", "enum": ["image/gif", "image/webp", "image/png", "image/jpeg"] },
+        "createdAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["roomId", "senderUid", "senderNickname", "text", "createdAtMs", "createdAt"]
     }
   },
   "firestore": {
@@ -292,6 +354,22 @@
     "/liveForums/{slug}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/LiveForumMessage" },
       "description": "24-hour anonymous university forum messages (text, emojis, GIF-only)."
+    },
+    "/liveFriendRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/LiveFriendRequest" },
+      "description": "Instant global friend requests between browser-scoped student IDs."
+    },
+    "/liveSocial/{userId}/friends/{friendUid}": {
+      "schema": { "$ref": "#/entities/LiveFriendEntry" },
+      "description": "Permanent accepted friends list for a browser-scoped student ID."
+    },
+    "/liveSocial/{userId}/blocked/{blockedUid}": {
+      "schema": { "$ref": "#/entities/LiveBlockedEntry" },
+      "description": "Blocked users list for a browser-scoped student ID."
+    },
+    "/liveDmRooms/{roomId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/LiveDmMessage" },
+      "description": "Permanent private friend messages (permanently deleted if cleared or blocked)."
     }
   }
 }

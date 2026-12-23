@@ -3,7 +3,6 @@ import {
   Ban,
   Check,
   Clock,
-  Flag,
   Loader2,
   Send,
   ShieldAlert,
@@ -16,16 +15,6 @@ import {
 } from 'lucide-react';
 import { checkSlang } from '../shared/slangFilter';
 import type { LivePresence, StrangerMessage, StrangerPartner } from '../types';
-
-const REPORT_REASONS = [
-  'Harassment',
-  'Inappropriate behavior',
-  'Spam',
-  'Fake student',
-  'Other',
-] as const;
-
-export type ReportReason = (typeof REPORT_REASONS)[number];
 
 interface StrangerChatProps {
   title: string;
@@ -54,7 +43,6 @@ interface StrangerChatProps {
   onLeaveChat: () => void;
   onAddFriend: () => void;
   onBlockPartner: () => void;
-  onReportPartner: (reason: ReportReason, details: string, alsoBlock: boolean) => Promise<void>;
 }
 
 export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
@@ -84,36 +72,20 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
   onLeaveChat,
   onAddFriend,
   onBlockPartner,
-  onReportPartner,
 }) => {
   const [draft, setDraft] = useState('');
   const [localBlockMsg, setLocalBlockMsg] = useState('');
-  const [reportOpen, setReportOpen] = useState(false);
-  const [reportReason, setReportReason] = useState<ReportReason>('Harassment');
-  const [reportDetails, setReportDetails] = useState('');
-  const [alsoBlock, setAlsoBlock] = useState(true);
-  const [reporting, setReporting] = useState(false);
-  const [reportSuccess, setReportSuccess] = useState(false);
-  const [reportError, setReportError] = useState('');
 
   const endRef = useRef<HTMLDivElement>(null);
   const typingTimerRef = useRef<number | null>(null);
-  const reportCloseTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, partnerTyping]);
 
   useEffect(() => {
-    setReportOpen(false);
-    setReportSuccess(false);
-    setReportError('');
-  }, [partner?.uid]);
-
-  useEffect(() => {
     return () => {
       if (typingTimerRef.current) window.clearTimeout(typingTimerRef.current);
-      if (reportCloseTimerRef.current) window.clearTimeout(reportCloseTimerRef.current);
     };
   }, []);
 
@@ -146,31 +118,6 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
     onTyping(val.trim().length > 0);
     if (typingTimerRef.current) window.clearTimeout(typingTimerRef.current);
     typingTimerRef.current = window.setTimeout(() => onTyping(false), 1600);
-  };
-
-  const submitReport = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setReportError('');
-    setReporting(true);
-    const shouldBlock = alsoBlock;
-    try {
-      // Save report first without immediately unmounting the partner/modal
-      await onReportPartner(reportReason, reportDetails.trim().slice(0, 400), false);
-      setReportSuccess(true);
-      setReportDetails('');
-      if (reportCloseTimerRef.current) window.clearTimeout(reportCloseTimerRef.current);
-      reportCloseTimerRef.current = window.setTimeout(() => {
-        setReportOpen(false);
-        setReportSuccess(false);
-        if (shouldBlock) {
-          onBlockPartner();
-        }
-      }, 950);
-    } catch {
-      setReportError('Could not submit report right now. Please try again.');
-    } finally {
-      setReporting(false);
-    }
   };
 
   const partnerSubline = (() => {
@@ -334,7 +281,7 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
                 </div>
               </div>
 
-              {/* Action buttons: Add Friend, Report, Block, Skip */}
+              {/* Action buttons: Add Friend, Block, Skip */}
               <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                 {alreadyFriend ? (
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-[#9ef3d5] bg-[#6ee7c2]/15 border border-[#6ee7c2]/30">
@@ -354,15 +301,6 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
                     <span>Friend</span>
                   </button>
                 )}
-
-                <button
-                  onClick={() => setReportOpen(true)}
-                  title="Report this user"
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold text-[#ffd27a] bg-[#ffd27a]/10 border border-[#ffd27a]/25 hover:bg-[#ffd27a]/20 transition-colors cursor-pointer"
-                >
-                  <Flag className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Report</span>
-                </button>
 
                 <button
                   onClick={onBlockPartner}
@@ -464,106 +402,6 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
           </>
         )}
       </div>
-
-      {/* Report Modal */}
-      {reportOpen && partner && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#050914]/80 backdrop-blur-md ct-enter"
-          onClick={() => !reporting && setReportOpen(false)}
-        >
-          <form
-            onSubmit={submitReport}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-3xl p-6 border border-white/15 bg-[#101930] shadow-2xl space-y-4"
-          >
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 text-white font-display font-bold text-lg">
-                <Flag className="w-5 h-5 text-[#ffd27a]" />
-                <span>Report {partner.nickname}</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setReportOpen(false)}
-                className="w-8 h-8 rounded-full bg-white/5 text-white flex items-center justify-center hover:bg-white/10 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {reportSuccess ? (
-              <div className="py-6 text-center space-y-2 text-[#9ef3d5]">
-                <Check className="w-8 h-8 mx-auto" />
-                <div className="font-bold text-sm">Report submitted. Thank you for keeping CampusTalk safe.</div>
-              </div>
-            ) : (
-              <>
-                <div className="space-y-2">
-                  <label className="block text-xs font-bold text-[#c6d0e8]">Reason</label>
-                  <select
-                    value={reportReason}
-                    onChange={(e) => setReportReason(e.target.value as ReportReason)}
-                    className="w-full rounded-xl bg-[#070d1d] border border-white/15 px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-[#9278ff]"
-                  >
-                    {REPORT_REASONS.map((r) => (
-                      <option key={r} value={r}>
-                        {r}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-bold text-[#c6d0e8]">
-                    Additional details (optional)
-                  </label>
-                  <textarea
-                    value={reportDetails}
-                    onChange={(e) => setReportDetails(e.target.value)}
-                    maxLength={400}
-                    rows={3}
-                    placeholder="Briefly describe what happened…"
-                    className="w-full rounded-xl bg-[#070d1d] border border-white/15 px-3.5 py-2.5 text-sm text-white placeholder-[#74809c] focus:outline-none focus:border-[#9278ff] resize-none"
-                  />
-                </div>
-
-                <label className="flex items-center gap-2.5 text-xs text-[#dce3f5] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={alsoBlock}
-                    onChange={(e) => setAlsoBlock(e.target.checked)}
-                    className="accent-[#9278ff] w-4 h-4 rounded"
-                  />
-                  <span>Also block this user so we never match again</span>
-                </label>
-
-                {reportError && (
-                  <div className="text-xs text-[#ffc4d6] bg-[#ff8eb2]/10 border border-[#ff8eb2]/30 rounded-xl px-3 py-2">
-                    {reportError}
-                  </div>
-                )}
-
-                <div className="flex gap-2.5 pt-1">
-                  <button
-                    type="submit"
-                    disabled={reporting}
-                    className="flex-1 py-2.5 rounded-xl text-xs font-bold bg-[#ffd27a] text-[#090f1f] hover:brightness-105 cursor-pointer inline-flex items-center justify-center gap-1.5"
-                  >
-                    {reporting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                    Submit Report
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setReportOpen(false)}
-                    className="px-4 py-2.5 rounded-xl text-xs font-bold bg-white/5 border border-white/12 text-white hover:bg-white/10 cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </>
-            )}
-          </form>
-        </div>
-      )}
     </div>
   );
 };

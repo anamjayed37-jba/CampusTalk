@@ -71,6 +71,7 @@ export interface LiveRoomDoc {
 }
 
 const PRESENCE_STALE_MS = 14_000;
+const BACKGROUND_STALE_MS = 30 * 60 * 1000;
 const HEARTBEAT_MS = 5_000;
 const SWEEP_INTERVAL_MS = 2_000;
 const REST_POLL_MS = 4_000;
@@ -171,6 +172,8 @@ export class FirestoreRealtimeClient {
 
   private active = false;
   private isOffline = false;
+  private isBackground = false;
+  private closeBeaconSent = false;
   private consecutiveWriteFailures = 0;
   private heartbeatTimer: number | null = null;
   private sweepTimer: number | null = null;
@@ -180,7 +183,13 @@ export class FirestoreRealtimeClient {
   private lastSdkSnapshotAt = 0;
   private serverClockOffsetMs = 0;
   private hasPresenceBaseline = false;
-  private latestPresenceEntries: Array<{ uid: string; status?: string; queueMode?: string; lastMs: number }> = [];
+  private latestPresenceEntries: Array<{
+    uid: string;
+    status?: string;
+    queueMode?: string;
+    isBackground?: boolean;
+    lastMs: number;
+  }> = [];
   private unsubPresence: (() => void) | null = null;
   private unsubMyQueue: (() => void) | null = null;
   private unsubRoom: (() => void) | null = null;
@@ -274,7 +283,8 @@ export class FirestoreRealtimeClient {
       const uid = data.uid;
       if (!uid || liveUids.has(uid)) continue;
       const isSelf = uid === this.profile.uid;
-      if (!isSelf && data.lastMs > 0 && now - data.lastMs > PRESENCE_STALE_MS) continue;
+      const staleLimit = data.isBackground ? BACKGROUND_STALE_MS : PRESENCE_STALE_MS;
+      if (!isSelf && data.lastMs > 0 && now - data.lastMs > staleLimit) continue;
       liveUids.add(uid);
       online += 1;
       if (this.friendUids.has(uid)) {
@@ -299,7 +309,8 @@ export class FirestoreRealtimeClient {
     });
     this.cb.onOnlineFriends(onlineFriends);
 
-    // Auto-exit active 1-on-1 chat immediately if partner's device went offline!
+    // Auto-exit active 1-on-1 chat immediately if partner's device truly went offline or closed the tab.
+    // Minimized mobile tabs (isBackground === true) stay connected as long as within BACKGROUND_STALE_MS.
     if (
       this.currentRoomId &&
       this.currentPartnerUid &&
@@ -307,9 +318,10 @@ export class FirestoreRealtimeClient {
       Date.now() - this.roomJoinedAt > PARTNER_GRACE_MS
     ) {
       const partnerEntry = this.latestPresenceEntries.find((e) => e.uid === this.currentPartnerUid);
+      const partnerLimit = partnerEntry?.isBackground ? BACKGROUND_STALE_MS : PRESENCE_STALE_MS;
       const partnerStale =
         !partnerEntry ||
-        (partnerEntry.lastMs > 0 && now - partnerEntry.lastMs > PRESENCE_STALE_MS);
+        (partnerEntry.lastMs > 0 && now - partnerEntry.lastMs > partnerLimit);
       if (partnerStale) {
         void this.leaveRoom('disconnected', true);
       }
@@ -317,7 +329,13 @@ export class FirestoreRealtimeClient {
   }
 
   private applyPresenceEntries(
-    entries: Array<{ uid?: string; status?: string; queueMode?: string; lastMs: number }>
+    entries: Array<{
+      uid?: string;
+      status?: string;
+      queueMode?: string;
+      isBackground?: boolean;
+      lastMs: number;
+    }>
   ) {
     if (this.isOffline) return;
     const normalized = entries
@@ -326,6 +344,7 @@ export class FirestoreRealtimeClient {
         uid: e.uid!,
         status: e.status,
         queueMode: e.queueMode,
+        isBackground: Boolean(e.isBackground),
         lastMs: e.lastMs,
       }));
 
@@ -382,6 +401,9 @@ export class FirestoreRealtimeClient {
       }
     }, REST_POLL_MS);
 
+    this.isBackground = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    this.closeBeaconSent = false;
+
     const handleOffline = () => {
       if (!this.active) return;
       this.goOffline();
@@ -393,9 +415,18 @@ export class FirestoreRealtimeClient {
       void this.writePresenceViaRest();
       void this.fetchPresenceViaRest();
     };
-    const handleResume = () => {
+    const handleVisibilityChange = () => {
       if (!this.active) return;
-      if (document.visibilityState === 'hidden') return;
+      if (document.visibilityState === 'hidden') {
+        // User minimized browser or switched apps — keep them online & in chat!
+        this.isBackground = true;
+        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+          void this.writePresenceViaRest(true);
+        }
+        return;
+      }
+      this.isBackground = false;
+      this.closeBeaconSent = false;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         this.goOffline();
         return;
@@ -403,23 +434,47 @@ export class FirestoreRealtimeClient {
       void this.writePresence();
       void this.fetchPresenceViaRest();
     };
-    const handlePageHide = () => {
-      void deleteDoc(doc(db, 'liveQueues', this.profile.uid)).catch(() => {});
-      void deleteDoc(doc(db, 'livePresence', this.profile.uid)).catch(() => {});
+    const handleResume = () => {
+      if (!this.active) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      this.isBackground = false;
+      this.closeBeaconSent = false;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        this.goOffline();
+        return;
+      }
+      void this.writePresence();
+      void this.fetchPresenceViaRest();
+    };
+    const handlePageHide = (event: PageTransitionEvent) => {
+      // If persisted (bfcache / mobile app-switch), DO NOT disconnect!
+      if (event.persisted) {
+        this.isBackground = true;
+        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+          void this.writePresenceViaRest(true);
+        }
+        return;
+      }
+      this.sendCloseBeacon();
+    };
+    const handleBeforeUnload = () => {
+      this.sendCloseBeacon();
     };
     window.addEventListener('offline', handleOffline);
     window.addEventListener('online', handleOnline);
     window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handleBeforeUnload);
     window.addEventListener('pageshow', handleResume);
     window.addEventListener('focus', handleResume);
-    document.addEventListener('visibilitychange', handleResume);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     this.cleanupUnload = () => {
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
       window.removeEventListener('pageshow', handleResume);
       window.removeEventListener('focus', handleResume);
-      document.removeEventListener('visibilitychange', handleResume);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
 
     const q = query(
@@ -443,12 +498,14 @@ export class FirestoreRealtimeClient {
             uid?: string;
             status?: string;
             queueMode?: string;
+            isBackground?: boolean;
             lastSeenAt?: unknown;
           };
           return {
             uid: data.uid || d.id,
             status: data.status,
             queueMode: data.queueMode,
+            isBackground: Boolean(data.isBackground),
             lastMs: toMs(data.lastSeenAt),
           };
         });
@@ -477,7 +534,54 @@ export class FirestoreRealtimeClient {
     }
   }
 
-  private async writePresenceViaRest() {
+  private sendCloseBeacon() {
+    if (this.closeBeaconSent) return;
+    this.closeBeaconSent = true;
+    const keyParam = `key=${encodeURIComponent(firebaseConfig.apiKey)}`;
+    const uid = encodeURIComponent(this.profile.uid);
+    try {
+      void fetch(`${FIRESTORE_REST_BASE}/liveQueues/${uid}?${keyParam}`, {
+        method: 'DELETE',
+        keepalive: true,
+      }).catch(() => {});
+      void fetch(`${FIRESTORE_REST_BASE}/livePresence/${uid}?${keyParam}`, {
+        method: 'DELETE',
+        keepalive: true,
+      }).catch(() => {});
+      if (this.currentRoomId) {
+        const roomDocPath = `projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/liveRooms/${this.currentRoomId}`;
+        void fetch(`${FIRESTORE_REST_BASE}:commit?${keyParam}`, {
+          method: 'POST',
+          keepalive: true,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            writes: [
+              {
+                update: {
+                  name: roomDocPath,
+                  fields: {
+                    status: { stringValue: 'ended' },
+                    endedBy: { stringValue: this.profile.uid },
+                    endedReason: { stringValue: 'disconnected' },
+                  },
+                },
+                updateMask: {
+                  fieldPaths: ['status', 'endedBy', 'endedReason'],
+                },
+                updateTransforms: [
+                  { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+                ],
+              },
+            ],
+          }),
+        }).catch(() => {});
+      }
+    } catch {
+      // ignore unload network errors
+    }
+  }
+
+  private async writePresenceViaRest(keepalive = false) {
     if (!this.active) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       this.goOffline();
@@ -487,10 +591,11 @@ export class FirestoreRealtimeClient {
     const queueMode = this.currentQueueMode || 'none';
     const docPath = `projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/livePresence/${this.profile.uid}`;
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 5_000);
+    const timer = keepalive ? null : window.setTimeout(() => controller.abort(), 5_000);
     try {
       const resp = await fetch(`${FIRESTORE_REST_BASE}:commit?key=${encodeURIComponent(firebaseConfig.apiKey)}`, {
         method: 'POST',
+        keepalive,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           writes: [
@@ -502,6 +607,7 @@ export class FirestoreRealtimeClient {
                   nickname: { stringValue: this.profile.nickname.slice(0, 24) },
                   status: { stringValue: status },
                   queueMode: { stringValue: queueMode },
+                  isBackground: { booleanValue: this.isBackground },
                 },
               },
               updateTransforms: [
@@ -510,7 +616,7 @@ export class FirestoreRealtimeClient {
             },
           ],
         }),
-        signal: controller.signal,
+        ...(keepalive ? {} : { signal: controller.signal }),
       });
       if (resp.ok) {
         const json = (await resp.json()) as { commitTime?: string };
@@ -519,15 +625,17 @@ export class FirestoreRealtimeClient {
           if (!Number.isNaN(serverMs)) this.calibrateServerClock(serverMs);
         }
         this.markOnline();
-      } else {
+      } else if (!keepalive) {
         this.consecutiveWriteFailures += 1;
         if (this.consecutiveWriteFailures >= 2) this.goOffline();
       }
     } catch {
-      this.consecutiveWriteFailures += 1;
-      if (this.consecutiveWriteFailures >= 2) this.goOffline();
+      if (!keepalive) {
+        this.consecutiveWriteFailures += 1;
+        if (this.consecutiveWriteFailures >= 2) this.goOffline();
+      }
     } finally {
-      window.clearTimeout(timer);
+      if (timer !== null) window.clearTimeout(timer);
     }
   }
 
@@ -571,7 +679,10 @@ export class FirestoreRealtimeClient {
         readTime?: string;
         document?: {
           name?: string;
-          fields?: Record<string, { stringValue?: string; timestampValue?: string }>;
+          fields?: Record<
+            string,
+            { stringValue?: string; timestampValue?: string; booleanValue?: boolean }
+          >;
         };
       }>;
       const serverReadTime = rows.find((r) => r.readTime)?.readTime;
@@ -590,6 +701,7 @@ export class FirestoreRealtimeClient {
             uid: f.uid?.stringValue || docId,
             status: f.status?.stringValue || 'online',
             queueMode: f.queueMode?.stringValue || 'none',
+            isBackground: f.isBackground?.booleanValue === true,
             lastMs: Number.isNaN(parsedTs) ? 0 : parsedTs,
           };
         });
@@ -617,6 +729,7 @@ export class FirestoreRealtimeClient {
         nickname: this.profile.nickname.slice(0, 24),
         status,
         queueMode,
+        isBackground: this.isBackground,
         lastSeenAt: serverTimestamp(),
       });
       this.markOnline();

@@ -11,9 +11,22 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { api } from '../lib/api';
-import { getLocalSocial, saveLocalSocial } from '../lib/browserStore';
+import {
+  clearLocalSocial,
+  getLocalSocial,
+  saveLocalSocial,
+} from '../lib/browserStore';
 import { FirestoreRealtimeClient } from '../lib/firestoreRealtime';
+import {
+  acceptLiveFriendRequest,
+  blockLiveUser,
+  cancelLiveFriendRequest,
+  declineLiveFriendRequest,
+  sendLiveFriendRequest,
+  subscribeLiveSocial,
+  unfriendLiveUser,
+  unblockLiveUser,
+} from '../lib/firestoreSocial';
 import type {
   AppSection,
   BlockedEntry,
@@ -25,7 +38,7 @@ import type {
   StrangerMessage,
   StrangerPartner,
 } from '../types';
-import { StrangerChatPanel, type ReportReason } from './StrangerChatPanel';
+import { StrangerChatPanel } from './StrangerChatPanel';
 import { InterestChatPanel } from './InterestChatPanel';
 import { UniversityForumsPanel, type ForumLiveEvent } from './UniversityForumsPanel';
 import { FriendsPanel, type DmLiveEvent } from './FriendsPanel';
@@ -81,7 +94,10 @@ export const AppShell: React.FC<AppShellProps> = ({
   const [endedNotice, setEndedNotice] = useState('');
   const [endedMode, setEndedMode] = useState<'global' | 'interest' | null>(null);
   const [slangWarning, setSlangWarning] = useState('');
-  const [sentFriendUids, setSentFriendUids] = useState<Set<string>>(new Set());
+  const [reqToast, setReqToast] = useState<FriendRequest | null>(null);
+  const reqToastTimerRef = useRef<number | null>(null);
+  const seenIncomingIdsRef = useRef<Set<string>>(new Set());
+  const socialReadyRef = useRef(false);
   const partnerRef = useRef<StrangerPartner | null>(null);
   const sendingFriendReqRef = useRef(false);
 
@@ -92,19 +108,13 @@ export const AppShell: React.FC<AppShellProps> = ({
     partnerRef.current = partner;
   }, [partner]);
 
-  const refreshSocial = useCallback(async () => {
-    try {
-      const snap = await api.getSocial();
-      setFriends(snap.friends);
-      setBlockedUsers(snap.blocked);
-      setIncomingRequests(snap.incomingRequests);
-      setOutgoingRequests(snap.outgoingRequests);
-      saveLocalSocial(snap);
-    } catch (err) {
-      console.error('Could not load social data:', err);
-    }
+  useEffect(() => {
+    return () => {
+      if (reqToastTimerRef.current) window.clearTimeout(reqToastTimerRef.current);
+    };
   }, []);
 
+  // Load cached social state immediately, then subscribe live to global Firestore (friends, requests, blocked)
   useEffect(() => {
     const cached = getLocalSocial();
     if (cached) {
@@ -113,8 +123,44 @@ export const AppShell: React.FC<AppShellProps> = ({
       setIncomingRequests(cached.incomingRequests);
       setOutgoingRequests(cached.outgoingRequests);
     }
-    void refreshSocial();
-  }, [refreshSocial]);
+
+    socialReadyRef.current = false;
+    seenIncomingIdsRef.current = new Set();
+
+    const unsubscribe = subscribeLiveSocial(
+      profile.uid,
+      (snap) => {
+        // Trigger a 3-second instant popup notification for any newly arrived friend request
+        if (!socialReadyRef.current) {
+          socialReadyRef.current = true;
+          snap.incomingRequests.forEach((r) => seenIncomingIdsRef.current.add(r.id));
+        } else {
+          const newest = snap.incomingRequests.find((r) => !seenIncomingIdsRef.current.has(r.id));
+          snap.incomingRequests.forEach((r) => seenIncomingIdsRef.current.add(r.id));
+          if (newest) {
+            setReqToast(newest);
+            if (reqToastTimerRef.current) window.clearTimeout(reqToastTimerRef.current);
+            reqToastTimerRef.current = window.setTimeout(() => {
+              setReqToast(null);
+            }, 3_000);
+          }
+        }
+
+        setFriends(snap.friends);
+        setBlockedUsers(snap.blocked);
+        setIncomingRequests(snap.incomingRequests);
+        setOutgoingRequests(snap.outgoingRequests);
+        saveLocalSocial(snap);
+      },
+      (err) => {
+        console.error('Live social sync error:', err);
+      }
+    );
+
+    return () => {
+      unsubscribe();
+    };
+  }, [profile.uid]);
 
   const metaRef = useRef({ profile, friendUids, blockedUids });
   useEffect(() => {
@@ -254,110 +300,98 @@ export const AppShell: React.FC<AppShellProps> = ({
   const sendFriendRequest = useCallback(async () => {
     if (!partner || sendingFriendReqRef.current) return;
     if (friendUids.has(partner.uid)) return;
+    if (blockedUids.has(partner.uid)) {
+      setActionError('Unblock this user first to send a friend request.');
+      return;
+    }
     sendingFriendReqRef.current = true;
     setActionError('');
     try {
-      await api.sendFriendRequest(partner.uid, sharedInterest.slice(0, 60));
-      setSentFriendUids((prev) => new Set(prev).add(partner.uid));
-      await refreshSocial();
+      await sendLiveFriendRequest(profile, partner, sharedInterest.slice(0, 60));
     } catch (err) {
       setActionError((err as Error)?.message || 'Could not send friend request right now.');
     } finally {
       sendingFriendReqRef.current = false;
     }
-  }, [partner, sharedInterest, friendUids, refreshSocial]);
+  }, [partner, sharedInterest, friendUids, blockedUids, profile]);
 
-  const acceptRequest = useCallback(async (req: FriendRequest) => {
+  const acceptRequest = useCallback(
+    async (req: FriendRequest) => {
+      setActionError('');
+      try {
+        await acceptLiveFriendRequest(profile, req);
+      } catch (err) {
+        setActionError((err as Error)?.message || 'Could not accept friend request.');
+      }
+    },
+    [profile]
+  );
+
+  const declineRequest = useCallback(async (req: FriendRequest) => {
     setActionError('');
-    const data = await api.acceptFriendRequest(req.id);
-    setFriends(data.social.friends);
-    setBlockedUsers(data.social.blocked);
-    setIncomingRequests(data.social.incomingRequests);
-    setOutgoingRequests(data.social.outgoingRequests);
-    saveLocalSocial(data.social);
+    try {
+      await declineLiveFriendRequest(req.id);
+    } catch (err) {
+      setActionError((err as Error)?.message || 'Could not decline friend request.');
+    }
   }, []);
 
-  const declineRequest = useCallback(
-    async (req: FriendRequest) => {
-      await api.declineFriendRequest(req.id);
-      await refreshSocial();
-    },
-    [refreshSocial]
-  );
-
-  const cancelRequest = useCallback(
-    async (req: FriendRequest) => {
-      await api.cancelFriendRequest(req.id);
-      await refreshSocial();
-    },
-    [refreshSocial]
-  );
+  const cancelRequest = useCallback(async (req: FriendRequest) => {
+    setActionError('');
+    try {
+      await cancelLiveFriendRequest(req.id);
+    } catch (err) {
+      setActionError((err as Error)?.message || 'Could not cancel friend request.');
+    }
+  }, []);
 
   const blockUser = useCallback(
     async (targetUid: string, targetNickname: string) => {
       setActionError('');
       try {
-        await api.blockUser(targetUid, targetNickname);
-        await refreshSocial();
+        await blockLiveUser(profile.uid, targetUid, targetNickname);
         if (partner?.uid === targetUid) {
           const prevMode = matchMode;
           void rtRef.current?.leaveRoom('blocked', false);
           setPartner(null);
           setMatchMode(null);
           setEndedMode(prevMode);
-          setEndedNotice(`${targetNickname} has been blocked.`);
+          setEndedNotice(`${targetNickname} has been blocked and skipped.`);
         }
       } catch (err) {
         setActionError((err as Error)?.message || 'Could not block this user right now.');
       }
     },
-    [partner, matchMode, refreshSocial]
-  );
-
-  const reportPartner = useCallback(
-    async (reason: ReportReason, details: string, alsoBlock: boolean) => {
-      if (!partner) return;
-      const context: 'global' | 'interest' = matchMode === 'interest' ? 'interest' : 'global';
-      await api.reportUser({
-        reportedUid: partner.uid,
-        reportedNickname: partner.nickname,
-        reason,
-        details: details.slice(0, 400),
-        context,
-      });
-      if (alsoBlock) {
-        await blockUser(partner.uid, partner.nickname);
-      }
-    },
-    [partner, matchMode, blockUser]
+    [profile.uid, partner, matchMode]
   );
 
   const unblockUser = useCallback(
     async (blockedUid: string) => {
+      setActionError('');
       try {
-        await api.unblockUser(blockedUid);
-        await refreshSocial();
+        await unblockLiveUser(profile.uid, blockedUid);
       } catch (err) {
         setActionError((err as Error)?.message || 'Could not unblock this user right now.');
       }
     },
-    [refreshSocial]
+    [profile.uid]
   );
 
   const unfriendUser = useCallback(
     async (friend: FriendEntry) => {
+      setActionError('');
       try {
-        await api.unfriend(friend.uid);
-        await refreshSocial();
+        await unfriendLiveUser(profile.uid, friend.uid);
       } catch (err) {
         setActionError((err as Error)?.message || 'Could not remove friend right now.');
       }
     },
-    [refreshSocial]
+    [profile.uid]
   );
 
   const handleReset = async () => {
     rtRef.current?.stop();
+    clearLocalSocial();
     await onResetSession();
   };
 
@@ -387,8 +421,9 @@ export const AppShell: React.FC<AppShellProps> = ({
   ];
 
   const alreadyFriend = partner ? friendUids.has(partner.uid) : false;
+  // Derived strictly from live outgoing requests so once rejected/declined, the sender can send again!
   const friendRequestSent = partner
-    ? sentFriendUids.has(partner.uid) || outgoingRequests.some((r) => r.toUid === partner.uid)
+    ? outgoingRequests.some((r) => r.toUid === partner.uid)
     : false;
 
   const sidebarContent = (
@@ -586,7 +621,6 @@ export const AppShell: React.FC<AppShellProps> = ({
             onLeaveChat={leaveStrangerChat}
             onAddFriend={sendFriendRequest}
             onBlockPartner={() => partner && blockUser(partner.uid, partner.nickname)}
-            onReportPartner={reportPartner}
           />
         )}
 
@@ -620,7 +654,6 @@ export const AppShell: React.FC<AppShellProps> = ({
             onLeaveChat={leaveStrangerChat}
             onAddFriend={sendFriendRequest}
             onBlockPartner={() => partner && blockUser(partner.uid, partner.nickname)}
-            onReportPartner={reportPartner}
           />
         )}
 
@@ -711,6 +744,42 @@ export const AppShell: React.FC<AppShellProps> = ({
           )}
         </div>
       </nav>
+
+      {/* Instant 3-Second Friend Request Popup Notification (persists in Friends tab until accepted/declined) */}
+      {reqToast && (
+        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[60] w-[calc(100%-2rem)] max-w-sm ct-enter">
+          <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-[#141e3b]/95 backdrop-blur-md border border-[#9278ff]/55 shadow-2xl">
+            <div className="min-w-0">
+              <div className="text-sm font-bold text-white truncate">
+                {reqToast.fromNickname} sent a friend request
+              </div>
+              <div className="text-xs text-[#b7a7ff] truncate">
+                Saved in Friends until you accept or decline
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setReqToast(null);
+                  setSection('friends');
+                }}
+                className="ct-btn-primary px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer"
+              >
+                View
+              </button>
+              <button
+                type="button"
+                onClick={() => setReqToast(null)}
+                aria-label="Dismiss notification"
+                className="p-1.5 rounded-lg text-[#a8b2ca] hover:text-white cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

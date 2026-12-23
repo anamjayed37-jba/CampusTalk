@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { GraduationCap } from 'lucide-react';
 import { ALL_INTERESTS } from '../shared/interests';
 import type { LivePresence, PublicProfile, StrangerMessage, StrangerPartner } from '../types';
-import { StrangerChatPanel, type ReportReason } from './StrangerChatPanel';
+import { StrangerChatPanel } from './StrangerChatPanel';
 
 interface InterestChatPanelProps {
   profile: PublicProfile;
@@ -27,7 +27,6 @@ interface InterestChatPanelProps {
   onLeaveChat: () => void;
   onAddFriend: () => void;
   onBlockPartner: () => void;
-  onReportPartner: (reason: ReportReason, details: string, alsoBlock: boolean) => Promise<void>;
 }
 
 export const InterestChatPanel: React.FC<InterestChatPanelProps> = ({
@@ -53,7 +52,6 @@ export const InterestChatPanel: React.FC<InterestChatPanelProps> = ({
   onLeaveChat,
   onAddFriend,
   onBlockPartner,
-  onReportPartner,
 }) => {
   const [selectedInterest, setSelectedInterest] = useState<string>('Any interest');
 
@@ -87,7 +85,6 @@ export const InterestChatPanel: React.FC<InterestChatPanelProps> = ({
       onLeaveChat={onLeaveChat}
       onAddFriend={onAddFriend}
       onBlockPartner={onBlockPartner}
-      onReportPartner={onReportPartner}
       headerControls={
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-2 text-xs text-[#9ef3d5]">

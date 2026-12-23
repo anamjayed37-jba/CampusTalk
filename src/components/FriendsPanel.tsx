@@ -15,7 +15,13 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { api, prepareStickerMedia } from '../lib/api';
+import { prepareStickerMedia } from '../lib/api';
+import {
+  clearLiveDmMessages,
+  deleteLiveDmMessage,
+  sendLiveDmMessage,
+  subscribeLiveDmMessages,
+} from '../lib/firestoreSocial';
 import {
   clearLocalDmMessages,
   getLocalDmMessages,
@@ -98,30 +104,30 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
       setMediaPreview(null);
       return;
     }
-    let cancelled = false;
     const cached = getLocalDmMessages(activeRoomId);
     setMessages(cached);
     setLoadingMsgs(cached.length === 0);
     setActionError('');
     setConfirmClear(false);
-    api
-      .getDmMessages(activeRoomId)
-      .then((data) => {
-        if (!cancelled) {
-          setMessages(data.messages);
-          saveLocalDmMessages(activeRoomId, data.messages);
+
+    const unsubscribe = subscribeLiveDmMessages(
+      activeRoomId,
+      (liveMsgs) => {
+        setMessages(liveMsgs);
+        saveLocalDmMessages(activeRoomId, liveMsgs);
+        setLoadingMsgs(false);
+      },
+      (err) => {
+        console.error('Private DM stream error:', err);
+        setLoadingMsgs(false);
+        if (cached.length === 0) {
+          setActionError('Could not load messages right now. Please try again.');
         }
-      })
-      .catch((err) => {
-        if (!cancelled && cached.length === 0) {
-          setActionError((err as Error)?.message || 'Could not load messages right now.');
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingMsgs(false);
-      });
+      }
+    );
+
     return () => {
-      cancelled = true;
+      unsubscribe();
     };
   }, [activeRoomId]);
 
@@ -185,12 +191,15 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     setActionError('');
     setSending(true);
     try {
-      const data = await api.sendDmMessage(activeRoomId, {
+      const sent = await sendLiveDmMessage({
+        roomId: activeRoomId,
+        senderUid: profile.uid,
+        senderNickname: profile.nickname,
         text: text.slice(0, 800),
         mediaBase64: media,
       });
       setMessages((prev) => {
-        const next = prev.some((m) => m.id === data.message.id) ? prev : [...prev, data.message];
+        const next = prev.some((m) => m.id === sent.id) ? prev : [...prev, sent];
         saveLocalDmMessages(activeRoomId, next);
         return next;
       });
@@ -207,7 +216,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     if (!activeRoomId) return;
     setActionError('');
     try {
-      await api.deleteDmMessage(activeRoomId, msgId);
+      await deleteLiveDmMessage(activeRoomId, msgId);
       setMessages((prev) => {
         const next = prev.filter((m) => m.id !== msgId);
         saveLocalDmMessages(activeRoomId, next);
@@ -222,7 +231,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     if (!activeRoomId) return;
     setActionError('');
     try {
-      await api.clearDmMessages(activeRoomId);
+      await clearLiveDmMessages(activeRoomId);
       setMessages([]);
       clearLocalDmMessages(activeRoomId);
       setConfirmClear(false);
@@ -240,7 +249,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
         <div>
           <h1 className="font-display font-extrabold text-2xl sm:text-3xl text-white">Friends</h1>
           <p className="text-sm sm:text-[15px] text-[#b3bfd8] mt-1">
-            Private chats stay saved in this browser until you delete them or clear your cookies.
+            Private friend chats stay saved permanently until deleted, cleared, or blocked.
           </p>
         </div>
 
@@ -514,7 +523,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
               {/* Browser-Saved Permanent Messages Note */}
               <div className="px-4 py-1.5 bg-[#6ee7c2]/[0.07] border-b border-white/8 flex items-center gap-2 text-xs text-[#a8f0d8] shrink-0">
                 <InfinityIcon className="w-3.5 h-3.5 shrink-0" />
-                <span>Saved in this browser until you delete them or clear cookies.</span>
+                <span>Saved permanently (blocking permanently deletes chat history).</span>
               </div>
 
               <div className="flex-1 overflow-y-auto ct-scroll p-3.5 sm:p-5 space-y-2.5 bg-[#020711]/30 min-h-0">

@@ -84,6 +84,14 @@ export function getLocalSocial(): LocalSocialCache | null {
   return safeGet<LocalSocialCache>(KEY_SOCIAL);
 }
 
+export function clearLocalSocial() {
+  try {
+    window.localStorage.removeItem(KEY_SOCIAL);
+  } catch {
+    // ignore
+  }
+}
+
 export function saveLocalDmMessages(roomId: string, messages: DirectMessage[]) {
   if (!roomId) return;
   safeSet(`${KEY_DM_PREFIX}${roomId}`, messages);
