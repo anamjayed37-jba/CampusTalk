@@ -70,13 +70,14 @@ export interface LiveRoomDoc {
   typingUntil: number;
 }
 
-const PRESENCE_STALE_MS = 14_000;
+const PRESENCE_STALE_MS = 22_000;
 const BACKGROUND_CHAT_STALE_MS = 2 * 60 * 1000;
-const QUEUE_STALE_MS = 25_000;
-const HEARTBEAT_MS = 5_000;
-const SWEEP_INTERVAL_MS = 2_000;
-const REST_POLL_MS = 4_000;
+const QUEUE_STALE_MS = 32_000;
+const HEARTBEAT_MS = 8_000;
+const SWEEP_INTERVAL_MS = 2_500;
+const REST_POLL_MS = 6_000;
 const PARTNER_GRACE_MS = 6_000;
+const MIN_MANUAL_WRITE_GAP_MS = 2_500;
 const TAB_SYNC_CHANNEL = 'campustalk_tab_sync_v1';
 
 // Prevents an unmounting client's async deleteDoc() from deleting a newly mounted client's livePresence doc
@@ -188,6 +189,7 @@ export class FirestoreRealtimeClient {
   private isOffline = false;
   private isBackground = false;
   private closeBeaconSent = false;
+  private lastManualWriteAt = 0;
   private clientSeq = 0;
   private tabId = `tab_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   private tabChannel: BroadcastChannel | null = null;
@@ -456,6 +458,7 @@ export class FirestoreRealtimeClient {
       void this.fetchPresenceViaRest();
     }
 
+    const hbJitter = Math.floor(Math.random() * 1400);
     this.heartbeatTimer = window.setInterval(() => {
       if (!this.active) return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -469,7 +472,7 @@ export class FirestoreRealtimeClient {
           updatedAt: serverTimestamp(),
         }).catch(() => {});
       }
-    }, HEARTBEAT_MS);
+    }, HEARTBEAT_MS + hbJitter);
 
     // Local sweep every 2s drops disconnected users immediately when their heartbeat crosses 14s old,
     // even if Firestore sends no new snapshot (because an offline device stops writing!).
@@ -571,6 +574,12 @@ export class FirestoreRealtimeClient {
         this.goOffline();
         return;
       }
+      const now = Date.now();
+      if (now - this.lastManualWriteAt < MIN_MANUAL_WRITE_GAP_MS) {
+        void this.syncRoomHealth();
+        return;
+      }
+      this.lastManualWriteAt = now;
       void this.writePresence();
       void this.fetchPresenceViaRest();
       void this.syncRoomHealth();
@@ -979,9 +988,10 @@ export class FirestoreRealtimeClient {
     });
 
     void this.tryPair(myEpoch);
+    const pairJitter = Math.floor(Math.random() * 900);
     this.matchPollTimer = window.setInterval(() => {
       void this.tryPair(myEpoch);
-    }, 2200);
+    }, 2400 + pairJitter);
   }
 
   private async tryPair(myEpoch: number) {
@@ -1023,6 +1033,12 @@ export class FirestoreRealtimeClient {
         }
         candidates.push(data);
       });
+
+      // Shuffle candidates (Fisher-Yates) so dozens of concurrent searchers don't collide on the same doc
+      for (let i = candidates.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [candidates[i], candidates[j]] = [candidates[j], candidates[i]];
+      }
 
       let chosen: { other: QueueDocData; shared: string } | null = null;
       let skipFallback: { other: QueueDocData; shared: string } | null = null;
@@ -1192,31 +1208,34 @@ export class FirestoreRealtimeClient {
 
     const msgQ = query(
       collection(db, `liveRooms/${roomId}/messages`),
-      orderBy('createdAt', 'asc'),
+      orderBy('createdAt', 'desc'),
       limit(120)
     );
     this.unsubRoomMsgs = onSnapshot(
       msgQ,
       (snap) => {
         if (!this.active || this.roomEpoch !== myRoomEpoch) return;
-        snap.docs.forEach((d) => {
-          if (this.seenMsgIds.has(d.id)) return;
-          this.seenMsgIds.add(d.id);
-          const data = d.data() as {
-            senderUid: string;
-            senderNickname: string;
-            text: string;
-            createdAt?: unknown;
-          };
-          this.cb.onMessage({
-            id: d.id,
-            roomId,
-            senderUid: data.senderUid,
-            senderNickname: data.senderNickname,
-            text: data.text,
-            timestamp: toMs(data.createdAt) || Date.now(),
+        snap.docs
+          .slice()
+          .reverse()
+          .forEach((d) => {
+            if (this.seenMsgIds.has(d.id)) return;
+            this.seenMsgIds.add(d.id);
+            const data = d.data() as {
+              senderUid: string;
+              senderNickname: string;
+              text: string;
+              createdAt?: unknown;
+            };
+            this.cb.onMessage({
+              id: d.id,
+              roomId,
+              senderUid: data.senderUid,
+              senderNickname: data.senderNickname,
+              text: data.text,
+              timestamp: toMs(data.createdAt) || Date.now(),
+            });
           });
-        });
       },
       (err) => {
         console.error('Live room messages error:', err);

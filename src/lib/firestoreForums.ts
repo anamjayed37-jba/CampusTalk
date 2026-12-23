@@ -75,17 +75,20 @@ export function subscribeGlobalForumMessages(
 ): () => void {
   const q = query(
     collection(db, 'liveForums', slug, 'messages'),
-    orderBy('createdAtMs', 'asc'),
+    orderBy('createdAtMs', 'desc'),
     limit(150)
   );
   return onSnapshot(
     q,
     (snap) => {
       const list: ForumMessage[] = [];
-      snap.docs.forEach((d) => {
-        const mapped = mapDocToForumMessage(d.id, slug, d.data() as Record<string, unknown>);
-        if (mapped) list.push(mapped);
-      });
+      snap.docs
+        .slice()
+        .reverse()
+        .forEach((d) => {
+          const mapped = mapDocToForumMessage(d.id, slug, d.data() as Record<string, unknown>);
+          if (mapped) list.push(mapped);
+        });
       onMessages(list);
     },
     (err) => {

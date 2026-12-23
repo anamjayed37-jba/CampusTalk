@@ -230,11 +230,14 @@ export async function cancelLiveFriendRequest(requestId: string): Promise<void> 
 }
 
 export async function clearLiveDmMessages(roomId: string): Promise<void> {
-  const snap = await getDocs(query(collection(db, 'liveDmRooms', roomId, 'messages'), limit(300)));
-  if (snap.docs.length > 0) {
+  // Loop in batches of 250 so even friendships with hundreds/thousands of messages are permanently purged
+  while (true) {
+    const snap = await getDocs(query(collection(db, 'liveDmRooms', roomId, 'messages'), limit(250)));
+    if (snap.empty) break;
     const batch = writeBatch(db);
     snap.docs.forEach((d) => batch.delete(d.ref));
     await batch.commit();
+    if (snap.size < 250) break;
   }
   clearLocalDmMessages(roomId);
 }
@@ -287,25 +290,28 @@ export function subscribeLiveDmMessages(
 ): () => void {
   const q = query(
     collection(db, 'liveDmRooms', roomId, 'messages'),
-    orderBy('createdAtMs', 'asc'),
+    orderBy('createdAtMs', 'desc'),
     limit(200)
   );
   return onSnapshot(
     q,
     (snap) => {
-      const list: DirectMessage[] = snap.docs.map((d) => {
-        const data = d.data() as Record<string, unknown>;
-        return {
-          id: d.id,
-          senderUid: String(data.senderUid || ''),
-          senderNickname: String(data.senderNickname || 'Friend'),
-          text: String(data.text || ''),
-          ...(typeof data.mediaUrl === 'string' && data.mediaUrl.startsWith('data:image/')
-            ? { mediaUrl: data.mediaUrl, mediaMime: String(data.mediaMime || 'image/gif') }
-            : {}),
-          createdAt: Number(data.createdAtMs || Date.now()),
-        };
-      });
+      const list: DirectMessage[] = snap.docs
+        .slice()
+        .reverse()
+        .map((d) => {
+          const data = d.data() as Record<string, unknown>;
+          return {
+            id: d.id,
+            senderUid: String(data.senderUid || ''),
+            senderNickname: String(data.senderNickname || 'Friend'),
+            text: String(data.text || ''),
+            ...(typeof data.mediaUrl === 'string' && data.mediaUrl.startsWith('data:image/')
+              ? { mediaUrl: data.mediaUrl, mediaMime: String(data.mediaMime || 'image/gif') }
+              : {}),
+            createdAt: Number(data.createdAtMs || Date.now()),
+          };
+        });
       onMessages(list);
     },
     (err) => onError?.(err)
