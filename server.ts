@@ -850,7 +850,7 @@ app.post('/api/forums/:slug/messages', requireAuth, (req: AuthedRequest, res) =>
   const hideNickname = Boolean(req.body?.hideNickname);
 
   if (!text && !mediaBase64) {
-    return res.status(400).json({ error: 'Write a message or attach a GIF/sticker.' });
+    return res.status(400).json({ error: 'Write a message, emoji, or attach a GIF.' });
   }
   if (text) {
     const slang = checkSlang(text);

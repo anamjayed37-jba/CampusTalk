@@ -325,6 +325,51 @@ export function maskStudentId(rawId: string): string {
   return `•••• ${cleaned.slice(-4)}`;
 }
 
+export const MAX_FORUM_GIF_BYTES = 2 * 1024 * 1024; // 2 MB max GIF
+
+/**
+ * Pure Web Standard GIF validator (no Node Buffer).
+ * Accepts strictly GIF87a or GIF89a magic bytes — rejects PNG/JPG/WebP/SVG/etc.
+ */
+export function validateGifDataUrl(
+  dataUrlOrBase64: unknown
+): { dataUrl: string; mimeType: 'image/gif'; size: number } | { error: string } {
+  if (typeof dataUrlOrBase64 !== 'string' || !dataUrlOrBase64.trim()) {
+    return { error: 'Invalid GIF data.' };
+  }
+  const cleanB64 = dataUrlOrBase64.includes(',')
+    ? dataUrlOrBase64.split(',')[1].replace(/\s+/g, '')
+    : dataUrlOrBase64.replace(/\s+/g, '');
+
+  if (cleanB64.length < 16) {
+    return { error: 'Only valid GIF files can be uploaded in University Forums.' };
+  }
+  if (cleanB64.length > Math.ceil((MAX_FORUM_GIF_BYTES * 4) / 3) + 64) {
+    return { error: 'GIF must be under 2 MB.' };
+  }
+
+  try {
+    const head = base64ToBytes(cleanB64.slice(0, 24));
+    const sig = bytesToAscii(head, 0, 6);
+    if (sig !== 'GIF87a' && sig !== 'GIF89a') {
+      return {
+        error: 'Only GIF files can be uploaded in University Forums. Images (PNG, JPG, WebP) are not allowed.',
+      };
+    }
+    const approxBytes = Math.floor((cleanB64.length * 3) / 4);
+    if (approxBytes > MAX_FORUM_GIF_BYTES) {
+      return { error: 'GIF must be under 2 MB.' };
+    }
+    return {
+      dataUrl: `data:image/gif;base64,${cleanB64}`,
+      mimeType: 'image/gif',
+      size: approxBytes,
+    };
+  } catch {
+    return { error: 'Only valid GIF files can be uploaded in University Forums.' };
+  }
+}
+
 export function detectImageMimeFromMagicBytes(base64: string): string | null {
   try {
     const head = base64ToBytes(base64.slice(0, 48));

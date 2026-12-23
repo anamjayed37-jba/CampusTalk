@@ -85,6 +85,41 @@ function formatRelativeTime(ts: number): string {
   return `${diffHr}h ago`;
 }
 
+const FORUM_CACHE_PREFIX = 'campustalk_local_v1_forum_';
+const FORUM_TTL_MS = 24 * 60 * 60 * 1000;
+
+function loadCachedForumMessages(slug: string): ForumMessage[] {
+  try {
+    const raw = window.localStorage.getItem(`${FORUM_CACHE_PREFIX}${slug}`);
+    if (!raw) return [];
+    const list = JSON.parse(raw) as ForumMessage[];
+    if (!Array.isArray(list)) return [];
+    const now = Date.now();
+    return list.filter((m) => m && now < m.expiresAt && now - m.createdAt < FORUM_TTL_MS);
+  } catch {
+    return [];
+  }
+}
+
+function saveCachedForumMessages(slug: string, list: ForumMessage[]) {
+  try {
+    const now = Date.now();
+    const kept = list
+      .filter((m) => m && now < m.expiresAt && now - m.createdAt < FORUM_TTL_MS)
+      .slice(-40);
+    window.localStorage.setItem(`${FORUM_CACHE_PREFIX}${slug}`, JSON.stringify(kept));
+  } catch {
+    // Ignore storage quota errors (e.g., very large GIFs)
+  }
+}
+
+function mergeForumMessages(a: ForumMessage[], b: ForumMessage[]): ForumMessage[] {
+  const byId = new Map<string, ForumMessage>();
+  for (const m of a) if (m?.id) byId.set(m.id, m);
+  for (const m of b) if (m?.id) byId.set(m.id, m);
+  return Array.from(byId.values()).sort((x, y) => x.createdAt - y.createdAt);
+}
+
 export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
   profile,
   activeSlug,
@@ -161,28 +196,36 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
       return;
     }
     let cancelled = false;
-    setLoadingMsgs(true);
+    const cached = loadCachedForumMessages(activeSlug);
+    if (cached.length > 0) {
+      setMessages(cached);
+    } else {
+      setMessages([]);
+    }
+    setLoadingMsgs(cached.length === 0);
     setErrorMsg('');
     setWarning('');
     api
       .getForumMessages(activeSlug)
       .then((data) => {
         if (cancelled) return;
-        setMessages(data.messages);
+        const merged = mergeForumMessages(cached, data.messages);
+        setMessages(merged);
+        saveCachedForumMessages(activeSlug, merged);
         setActiveCount(Math.max(1, data.activeCount));
         setSummaries((prev) => ({
           ...prev,
           [activeSlug]: {
             slug: activeSlug,
-            messageCount: data.messages.length,
+            messageCount: merged.length,
             activeCount: data.activeCount,
             lastActivityAt:
-              data.messages.length > 0 ? data.messages[data.messages.length - 1].createdAt : 0,
+              merged.length > 0 ? merged[merged.length - 1].createdAt : 0,
           },
         }));
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!cancelled && cached.length === 0) {
           setErrorMsg((err as Error)?.message || 'Could not load this discussion forum right now.');
         }
       })
@@ -287,13 +330,17 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
     if (!file) return;
     e.target.value = '';
     setErrorMsg('');
+    setWarning('');
     setMediaBusy(true);
     try {
-      const dataUrl = await prepareStickerMedia(file);
+      const dataUrl = await prepareStickerMedia(file, { gifOnly: true });
       setMediaPreview(dataUrl);
       setShowStickers(false);
     } catch (err) {
-      setErrorMsg((err as Error)?.message || 'Could not load that GIF or sticker.');
+      setErrorMsg(
+        (err as Error)?.message ||
+          'Only GIF files can be uploaded here. Images (JPG, PNG, WebP) are not allowed.'
+      );
     } finally {
       setMediaBusy(false);
     }
@@ -325,9 +372,11 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
         mediaBase64: media,
         hideNickname,
       });
-      setMessages((prev) =>
-        prev.some((m) => m.id === data.message.id) ? prev : [...prev, data.message]
-      );
+      setMessages((prev) => {
+        const next = prev.some((m) => m.id === data.message.id) ? prev : [...prev, data.message];
+        saveCachedForumMessages(activeSlug, next);
+        return next;
+      });
       if (quickEmoji === undefined) {
         setDraft('');
         setMediaPreview(null);
@@ -345,7 +394,11 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
     setErrorMsg('');
     try {
       await api.deleteForumMessage(activeSlug, msgId);
-      setMessages((prev) => prev.filter((m) => m.id !== msgId));
+      setMessages((prev) => {
+        const next = prev.filter((m) => m.id !== msgId);
+        saveCachedForumMessages(activeSlug, next);
+        return next;
+      });
     } catch (err) {
       setErrorMsg((err as Error)?.message || 'Could not delete message.');
     }
@@ -418,7 +471,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
                 <MessageSquareText className="w-10 h-10 mb-3 opacity-45" />
                 <div className="text-base font-bold text-white">Start the conversation</div>
                 <p className="text-sm mt-1 max-w-sm leading-relaxed">
-                  Share campus updates, ask about courses, or drop a GIF/sticker. Messages here reset every 24 hours.
+                  Share campus updates, ask about courses, or drop a GIF or emoji. Messages here reset every 24 hours.
                 </p>
               </div>
             ) : (
@@ -448,7 +501,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
                         {m.mediaUrl && (
                           <img
                             src={m.mediaUrl}
-                            alt="Forum GIF or sticker"
+                            alt="Forum GIF"
                             loading="lazy"
                             className={`max-w-[220px] sm:max-w-[260px] max-h-[240px] w-auto h-auto rounded-xl object-contain block ${
                               m.text ? 'mb-2' : ''
@@ -494,17 +547,17 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
               <div className="flex items-center gap-3 min-w-0">
                 <img
                   src={mediaPreview}
-                  alt="Selected GIF or sticker preview"
+                  alt="Selected GIF preview"
                   className="h-14 w-auto max-w-[100px] rounded-xl border border-white/15 object-contain bg-black/30"
                 />
                 <span className="text-xs sm:text-sm text-[#c8d2e8] truncate">
-                  GIF / sticker ready to send
+                  GIF ready to send
                 </span>
               </div>
               <button
                 type="button"
                 onClick={() => setMediaPreview(null)}
-                aria-label="Remove attachment"
+                aria-label="Remove GIF"
                 className="p-1.5 rounded-lg bg-white/[0.06] text-white hover:bg-white/15 cursor-pointer"
               >
                 <X className="w-4 h-4" />
@@ -512,7 +565,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
             </div>
           )}
 
-          {/* Quick Sticker/Emoji Tray */}
+          {/* Quick Emoji Tray */}
           {showStickers && (
             <div className="px-3.5 py-2.5 bg-[#0c1429] border-t border-white/10 shrink-0">
               <div className="grid grid-cols-8 gap-1.5">
@@ -539,7 +592,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
             <input
               ref={fileInputRef}
               type="file"
-              accept="image/gif,image/webp,image/png,image/jpeg"
+              accept="image/gif,.gif"
               onChange={handleStickerPick}
               className="hidden"
             />
@@ -547,8 +600,8 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
               type="button"
               onClick={() => fileInputRef.current?.click()}
               disabled={mediaBusy || sending}
-              title="Add GIF or sticker from your phone"
-              aria-label="Add GIF or sticker from your device"
+              title="Upload GIF only (no images)"
+              aria-label="Upload GIF only from your device"
               className="h-11 px-3 rounded-xl bg-white/[0.06] border border-white/12 text-[#d7cbff] hover:bg-[#9278ff]/20 hover:border-[#9278ff]/45 flex items-center gap-1.5 text-xs font-bold transition-colors cursor-pointer shrink-0"
             >
               {mediaBusy ? (
@@ -561,8 +614,8 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
             <button
               type="button"
               onClick={() => setShowStickers((v) => !v)}
-              title="Quick stickers"
-              aria-label="Quick stickers"
+              title="Quick emojis"
+              aria-label="Quick emojis"
               className={`h-11 w-11 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
                 showStickers
                   ? 'bg-[#9278ff]/25 border-[#9278ff]/55 text-white'

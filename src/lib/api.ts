@@ -373,15 +373,38 @@ export async function compressImageForScan(file: Blob | File | string): Promise<
 
 /**
  * Helper to read a GIF or sticker from mobile gallery/downloads.
- * Preserves animated GIFs and WebPs untouched; compresses large PNG/JPG stickers under 2 MB.
+ * When gifOnly is true (University Forums), strictly accepts only GIF87a/GIF89a files under 2 MB.
  */
-export async function prepareStickerMedia(file: File): Promise<string> {
+export async function prepareStickerMedia(
+  file: File,
+  options?: { gifOnly?: boolean }
+): Promise<string> {
   const MAX_BYTES = 2 * 1024 * 1024;
-  const isAnimatedFormat = file.type === 'image/gif' || file.type === 'image/webp';
+  const gifOnly = Boolean(options?.gifOnly);
+  const lowerName = (file.name || '').toLowerCase();
+  const isGifType = file.type === 'image/gif' || lowerName.endsWith('.gif');
+
+  if (gifOnly && !isGifType) {
+    throw new Error('Only GIF files can be uploaded here. Images (JPG, PNG, WebP) are not allowed.');
+  }
+
+  const isAnimatedFormat = isGifType || (!gifOnly && file.type === 'image/webp');
 
   if (isAnimatedFormat) {
     if (file.size > MAX_BYTES) {
-      throw new Error('This GIF or sticker is over 2 MB. Please choose a smaller GIF or sticker.');
+      throw new Error(
+        gifOnly
+          ? 'This GIF is over 2 MB. Please choose a smaller GIF.'
+          : 'This GIF or sticker is over 2 MB. Please choose a smaller GIF or sticker.'
+      );
+    }
+    // Check actual magic bytes on GIFs so renamed images are rejected immediately
+    if (gifOnly) {
+      const headBytes = new Uint8Array(await file.slice(0, 6).arrayBuffer());
+      const sig = String.fromCharCode(...headBytes);
+      if (sig !== 'GIF87a' && sig !== 'GIF89a') {
+        throw new Error('Only real GIF files can be uploaded here. Images (JPG, PNG, WebP) are not allowed.');
+      }
     }
     return new Promise((resolve, reject) => {
       const reader = new FileReader();

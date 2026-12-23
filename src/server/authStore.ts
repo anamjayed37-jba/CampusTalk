@@ -317,7 +317,17 @@ export function saveValidatedMedia(
   }
   const mime = validateStickerMagicBytes(buf);
   if (!mime) {
-    return { error: 'Only GIF, WebP, PNG, and JPG stickers are allowed.' };
+    return {
+      error:
+        scope === 'forum'
+          ? 'Only GIF files can be uploaded in University Forums. Images are not allowed.'
+          : 'Only GIF, WebP, PNG, and JPG stickers are allowed.',
+    };
+  }
+  if (scope === 'forum' && mime !== 'image/gif') {
+    return {
+      error: 'Only GIF files can be uploaded in University Forums. Images (PNG, JPG, WebP) are not allowed.',
+    };
   }
   const ext = MEDIA_EXT_BY_MIME[mime] || '.bin';
   const mediaId = crypto.randomUUID().replace(/-/g, '');
