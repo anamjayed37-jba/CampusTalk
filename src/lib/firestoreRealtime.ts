@@ -70,9 +70,11 @@ export interface LiveRoomDoc {
   typingUntil: number;
 }
 
-const PRESENCE_STALE_MS = 120_000;
-const HEARTBEAT_MS = 15_000;
-const REST_POLL_MS = 6_000;
+const PRESENCE_STALE_MS = 14_000;
+const HEARTBEAT_MS = 5_000;
+const SWEEP_INTERVAL_MS = 2_000;
+const REST_POLL_MS = 4_000;
+const PARTNER_GRACE_MS = 6_000;
 
 function toMs(val: unknown): number {
   if (!val) return 0;
@@ -155,7 +157,7 @@ export interface FirestoreRealtimeCallbacks {
   onQueueJoined: (mode: RealtimeMode) => void;
   onQueueLeft: () => void;
   onMatchFound: (roomId: string, mode: RealtimeMode, partner: StrangerPartner, sharedInterest: string) => void;
-  onMatchEnded: (reason: 'left' | 'disconnected') => void;
+  onMatchEnded: (reason: 'left' | 'disconnected' | 'self_offline') => void;
   onMessage: (msg: StrangerMessage) => void;
   onTyping: (isTyping: boolean) => void;
   onSlangBlocked: (reason: string) => void;
@@ -168,12 +170,17 @@ export class FirestoreRealtimeClient {
   private cb: FirestoreRealtimeCallbacks;
 
   private active = false;
+  private isOffline = false;
+  private consecutiveWriteFailures = 0;
   private heartbeatTimer: number | null = null;
+  private sweepTimer: number | null = null;
   private matchPollTimer: number | null = null;
   private restPollTimer: number | null = null;
   private sdkSnapshotReceived = false;
   private lastSdkSnapshotAt = 0;
   private serverClockOffsetMs = 0;
+  private hasPresenceBaseline = false;
+  private latestPresenceEntries: Array<{ uid: string; status?: string; queueMode?: string; lastMs: number }> = [];
   private unsubPresence: (() => void) | null = null;
   private unsubMyQueue: (() => void) | null = null;
   private unsubRoom: (() => void) | null = null;
@@ -182,6 +189,8 @@ export class FirestoreRealtimeClient {
   private currentQueueMode: RealtimeMode | null = null;
   private currentQueueInterest = '';
   private currentRoomId: string | null = null;
+  private currentPartnerUid = '';
+  private roomJoinedAt = 0;
   private lastPartnerUid = '';
   private isPairing = false;
   private seenMsgIds = new Set<string>();
@@ -204,18 +213,54 @@ export class FirestoreRealtimeClient {
 
   private calibrateServerClock(serverMs: number) {
     if (!serverMs) return;
-    // Clamp against obviously stale timestamps by only calibrating when our own write just landed
-    this.serverClockOffsetMs = serverMs - Date.now();
+    const nextOffset = serverMs - Date.now();
+    if (Math.abs(nextOffset - this.serverClockOffsetMs) > 3_000) {
+      this.serverClockOffsetMs = nextOffset;
+    }
   }
 
-  private applyPresenceEntries(
-    entries: Array<{ uid?: string; status?: string; queueMode?: string; lastMs: number }>
-  ) {
-    // Always calibrate clock offset from our own freshly resolved server timestamp first
-    const selfEntry = entries.find((e) => e.uid === this.profile.uid && e.lastMs > 0);
-    if (selfEntry && Math.abs(Date.now() - selfEntry.lastMs) > 30_000) {
-      // Only update offset if the device clock differs meaningfully from server time
-      this.calibrateServerClock(selfEntry.lastMs);
+  private markOnline() {
+    this.consecutiveWriteFailures = 0;
+    if (this.isOffline) {
+      this.isOffline = false;
+    }
+    this.cb.onConnectionState?.(true);
+  }
+
+  private goOffline() {
+    if (this.isOffline) return;
+    this.isOffline = true;
+    this.latestPresenceEntries = [];
+    this.hasPresenceBaseline = false;
+    this.cb.onConnectionState?.(
+      false,
+      'You are offline. Reconnecting automatically when internet returns…'
+    );
+    this.cb.onPresence({
+      onlineCount: 0,
+      waitingCount: 0,
+      globalWaiting: 0,
+      interestWaiting: 0,
+    });
+    this.cb.onOnlineFriends(new Set());
+
+    if (this.currentQueueMode) {
+      this.stopQueueWatch();
+      this.cb.onQueueLeft();
+    }
+    if (this.currentRoomId) {
+      this.stopRoomWatch();
+      this.currentRoomId = null;
+      this.currentPartnerUid = '';
+      this.cb.onMatchEnded('self_offline');
+    }
+  }
+
+  private evaluatePresence() {
+    if (!this.active) return;
+    if (this.isOffline || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+      this.goOffline();
+      return;
     }
 
     const now = this.estimatedServerNow();
@@ -223,17 +268,16 @@ export class FirestoreRealtimeClient {
     let globalWaiting = 0;
     let interestWaiting = 0;
     const onlineFriends = new Set<string>();
-    const countedUids = new Set<string>();
+    const liveUids = new Set<string>();
 
-    for (const data of entries) {
-      const uid = data.uid || '';
-      if (uid && countedUids.has(uid)) continue;
+    for (const data of this.latestPresenceEntries) {
+      const uid = data.uid;
+      if (!uid || liveUids.has(uid)) continue;
       const isSelf = uid === this.profile.uid;
-      // Never drop our own pending heartbeat, and tolerate up to 2 minutes of silence/network handoff
       if (!isSelf && data.lastMs > 0 && now - data.lastMs > PRESENCE_STALE_MS) continue;
-      if (uid) countedUids.add(uid);
+      liveUids.add(uid);
       online += 1;
-      if (uid && this.friendUids.has(uid)) {
+      if (this.friendUids.has(uid)) {
         onlineFriends.add(uid);
       }
       if (data.status === 'waiting') {
@@ -242,13 +286,58 @@ export class FirestoreRealtimeClient {
       }
     }
 
+    // Ensure self is counted while verified online even before first resolved server write
+    if (!liveUids.has(this.profile.uid)) {
+      online += 1;
+    }
+
     this.cb.onPresence({
-      onlineCount: Math.max(1, online),
+      onlineCount: online,
       waitingCount: globalWaiting + interestWaiting,
       globalWaiting,
       interestWaiting,
     });
     this.cb.onOnlineFriends(onlineFriends);
+
+    // Auto-exit active 1-on-1 chat immediately if partner's device went offline!
+    if (
+      this.currentRoomId &&
+      this.currentPartnerUid &&
+      this.hasPresenceBaseline &&
+      Date.now() - this.roomJoinedAt > PARTNER_GRACE_MS
+    ) {
+      const partnerEntry = this.latestPresenceEntries.find((e) => e.uid === this.currentPartnerUid);
+      const partnerStale =
+        !partnerEntry ||
+        (partnerEntry.lastMs > 0 && now - partnerEntry.lastMs > PRESENCE_STALE_MS);
+      if (partnerStale) {
+        void this.leaveRoom('disconnected', true);
+      }
+    }
+  }
+
+  private applyPresenceEntries(
+    entries: Array<{ uid?: string; status?: string; queueMode?: string; lastMs: number }>
+  ) {
+    if (this.isOffline) return;
+    const normalized = entries
+      .filter((e) => Boolean(e.uid))
+      .map((e) => ({
+        uid: e.uid!,
+        status: e.status,
+        queueMode: e.queueMode,
+        lastMs: e.lastMs,
+      }));
+
+    // Calibrate client clock offset from our own freshly resolved server timestamp
+    const selfEntry = normalized.find((e) => e.uid === this.profile.uid && e.lastMs > 0);
+    if (selfEntry) {
+      this.calibrateServerClock(selfEntry.lastMs);
+    }
+
+    this.latestPresenceEntries = normalized;
+    this.hasPresenceBaseline = true;
+    this.evaluatePresence();
   }
 
   start() {
@@ -256,27 +345,61 @@ export class FirestoreRealtimeClient {
     this.active = true;
     this.sdkSnapshotReceived = false;
 
-    void this.writePresence();
-    void this.fetchPresenceViaRest(); // Instant cross-network global count over plain HTTPS
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      this.goOffline();
+    } else {
+      void this.writePresence();
+      void this.fetchPresenceViaRest();
+    }
 
     this.heartbeatTimer = window.setInterval(() => {
+      if (!this.active) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        this.goOffline();
+        return;
+      }
       void this.writePresence();
     }, HEARTBEAT_MS);
 
+    // Local sweep every 2s drops disconnected users immediately when their heartbeat crosses 14s old,
+    // even if Firestore sends no new snapshot (because an offline device stops writing!).
+    this.sweepTimer = window.setInterval(() => {
+      this.evaluatePresence();
+    }, SWEEP_INTERVAL_MS);
+
     // If SDK streaming/long-polling stalls on a strict Wi-Fi router or mobile carrier,
-    // REST polling keeps global online count 100% live across every network automatically.
+    // REST polling keeps global online count live across every network automatically.
     this.restPollTimer = window.setInterval(() => {
       if (!this.active) return;
-      const sdkStale = !this.sdkSnapshotReceived || Date.now() - this.lastSdkSnapshotAt > 25_000;
-      if (sdkStale) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        this.goOffline();
+        return;
+      }
+      const sdkStale = !this.sdkSnapshotReceived || Date.now() - this.lastSdkSnapshotAt > 10_000;
+      if (sdkStale || this.isOffline) {
         void this.writePresenceViaRest();
         void this.fetchPresenceViaRest();
       }
     }, REST_POLL_MS);
 
+    const handleOffline = () => {
+      if (!this.active) return;
+      this.goOffline();
+    };
+    const handleOnline = () => {
+      if (!this.active) return;
+      this.consecutiveWriteFailures = 0;
+      void this.writePresence();
+      void this.writePresenceViaRest();
+      void this.fetchPresenceViaRest();
+    };
     const handleResume = () => {
       if (!this.active) return;
       if (document.visibilityState === 'hidden') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        this.goOffline();
+        return;
+      }
       void this.writePresence();
       void this.fetchPresenceViaRest();
     };
@@ -284,16 +407,18 @@ export class FirestoreRealtimeClient {
       void deleteDoc(doc(db, 'liveQueues', this.profile.uid)).catch(() => {});
       void deleteDoc(doc(db, 'livePresence', this.profile.uid)).catch(() => {});
     };
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
     window.addEventListener('pagehide', handlePageHide);
     window.addEventListener('pageshow', handleResume);
     window.addEventListener('focus', handleResume);
-    window.addEventListener('online', handleResume);
     document.addEventListener('visibilitychange', handleResume);
     this.cleanupUnload = () => {
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
       window.removeEventListener('pagehide', handlePageHide);
       window.removeEventListener('pageshow', handleResume);
       window.removeEventListener('focus', handleResume);
-      window.removeEventListener('online', handleResume);
       document.removeEventListener('visibilitychange', handleResume);
     };
 
@@ -305,9 +430,13 @@ export class FirestoreRealtimeClient {
     this.unsubPresence = onSnapshot(
       q,
       (snap) => {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          this.goOffline();
+          return;
+        }
         this.sdkSnapshotReceived = true;
         this.lastSdkSnapshotAt = Date.now();
-        this.cb.onConnectionState?.(true);
+        this.markOnline();
 
         const entries = snap.docs.map((d) => {
           const data = d.data() as {
@@ -327,6 +456,10 @@ export class FirestoreRealtimeClient {
       },
       (err) => {
         console.error('Firestore presence error (switching to HTTPS REST fallback):', err);
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          this.goOffline();
+          return;
+        }
         void this.writePresenceViaRest();
         void this.fetchPresenceViaRest();
       }
@@ -339,18 +472,22 @@ export class FirestoreRealtimeClient {
     this.profile = profile;
     this.friendUids = friendUids;
     this.blockedUids = blockedUids;
-    if (this.active) {
+    if (this.active && !this.isOffline) {
       void this.writePresence();
     }
   }
 
   private async writePresenceViaRest() {
     if (!this.active) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      this.goOffline();
+      return;
+    }
     const status = this.currentRoomId ? 'chatting' : this.currentQueueMode ? 'waiting' : 'online';
     const queueMode = this.currentQueueMode || 'none';
     const docPath = `projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/livePresence/${this.profile.uid}`;
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 7_000);
+    const timer = window.setTimeout(() => controller.abort(), 5_000);
     try {
       const resp = await fetch(`${FIRESTORE_REST_BASE}:commit?key=${encodeURIComponent(firebaseConfig.apiKey)}`, {
         method: 'POST',
@@ -381,10 +518,14 @@ export class FirestoreRealtimeClient {
           const serverMs = Date.parse(json.commitTime);
           if (!Number.isNaN(serverMs)) this.calibrateServerClock(serverMs);
         }
-        this.cb.onConnectionState?.(true);
+        this.markOnline();
+      } else {
+        this.consecutiveWriteFailures += 1;
+        if (this.consecutiveWriteFailures >= 2) this.goOffline();
       }
     } catch {
-      // retry next cycle
+      this.consecutiveWriteFailures += 1;
+      if (this.consecutiveWriteFailures >= 2) this.goOffline();
     } finally {
       window.clearTimeout(timer);
     }
@@ -392,8 +533,12 @@ export class FirestoreRealtimeClient {
 
   private async fetchPresenceViaRest() {
     if (!this.active) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      this.goOffline();
+      return;
+    }
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 7_000);
+    const timer = window.setTimeout(() => controller.abort(), 5_000);
     try {
       const resp = await fetch(`${FIRESTORE_REST_BASE}:runQuery?key=${encodeURIComponent(firebaseConfig.apiKey)}`, {
         method: 'POST',
@@ -448,10 +593,11 @@ export class FirestoreRealtimeClient {
             lastMs: Number.isNaN(parsedTs) ? 0 : parsedTs,
           };
         });
-      this.cb.onConnectionState?.(true);
+      this.markOnline();
       this.applyPresenceEntries(entries);
     } catch {
-      // retry next cycle
+      this.consecutiveWriteFailures += 1;
+      if (this.consecutiveWriteFailures >= 2) this.goOffline();
     } finally {
       window.clearTimeout(timer);
     }
@@ -459,6 +605,10 @@ export class FirestoreRealtimeClient {
 
   private async writePresence() {
     if (!this.active) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      this.goOffline();
+      return;
+    }
     const status = this.currentRoomId ? 'chatting' : this.currentQueueMode ? 'waiting' : 'online';
     const queueMode = this.currentQueueMode || 'none';
     try {
@@ -469,6 +619,7 @@ export class FirestoreRealtimeClient {
         queueMode,
         lastSeenAt: serverTimestamp(),
       });
+      this.markOnline();
     } catch {
       // Immediately retry over plain HTTPS REST if SDK write stalls/fails
       void this.writePresenceViaRest();
@@ -658,12 +809,15 @@ export class FirestoreRealtimeClient {
       }
       const room = snap.data() as LiveRoomDoc;
       const partner = extractPartnerFromRoom(room, this.profile.uid);
+      this.currentPartnerUid = partner.uid;
+      this.roomJoinedAt = Date.now();
       this.lastPartnerUid = partner.uid;
       this.cb.onMatchFound(roomId, room.mode, partner, room.sharedInterest || '');
       void this.writePresence();
     } catch (err) {
       console.error('Enter room failed:', err);
       this.currentRoomId = null;
+      this.currentPartnerUid = '';
       return;
     }
 
@@ -675,6 +829,7 @@ export class FirestoreRealtimeClient {
         if (room.status === 'ended' && room.endedBy !== this.profile.uid) {
           this.stopRoomWatch();
           this.currentRoomId = null;
+          this.currentPartnerUid = '';
           this.cb.onMatchEnded(room.endedReason === 'disconnected' ? 'disconnected' : 'left');
           void this.writePresence();
           return;
@@ -687,7 +842,9 @@ export class FirestoreRealtimeClient {
       },
       (err) => {
         console.error('Live room snapshot error:', err);
-        this.cb.onConnectionState?.(false, 'Connection interrupted. Retrying…');
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          this.goOffline();
+        }
       }
     );
 
@@ -769,6 +926,7 @@ export class FirestoreRealtimeClient {
     const roomId = this.currentRoomId;
     this.stopRoomWatch();
     this.currentRoomId = null;
+    this.currentPartnerUid = '';
     if (roomId) {
       await updateDoc(doc(db, 'liveRooms', roomId), {
         status: 'ended',
@@ -780,7 +938,9 @@ export class FirestoreRealtimeClient {
     if (notifyLocal) {
       this.cb.onMatchEnded(reason === 'disconnected' ? 'disconnected' : 'left');
     }
-    void this.writePresence();
+    if (!this.isOffline) {
+      void this.writePresence();
+    }
   }
 
   private stopQueueWatch() {
@@ -815,6 +975,10 @@ export class FirestoreRealtimeClient {
     if (this.heartbeatTimer) {
       window.clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
+    }
+    if (this.sweepTimer) {
+      window.clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
     }
     if (this.restPollTimer) {
       window.clearInterval(this.restPollTimer);

@@ -176,8 +176,10 @@ export const AppShell: React.FC<AppShellProps> = ({
           });
           setEndedNotice(
             reason === 'disconnected'
-              ? 'The other student disconnected.'
-              : 'Conversation ended. Click Find a stranger to meet someone new.'
+              ? 'The other student went offline and left the chat.'
+              : reason === 'self_offline'
+                ? 'You went offline and left the chat. Reconnect to internet to chat again.'
+                : 'Conversation ended. Click Find a stranger to meet someone new.'
           );
         },
         onMessage: (msg) => {
@@ -209,6 +211,10 @@ export const AppShell: React.FC<AppShellProps> = ({
   }, [profile.uid]);
 
   const startQueue = useCallback((mode: 'global' | 'interest', interest?: string) => {
+    if (!wsConnected || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+      setActionError('You are offline. Turn on Wi-Fi or mobile data to find a match.');
+      return;
+    }
     setActionError('');
     setPartner(null);
     setStrangerMessages([]);
@@ -218,7 +224,7 @@ export const AppShell: React.FC<AppShellProps> = ({
     setMatchMode(mode);
     setIsSearching(true);
     void rtRef.current?.joinQueue(mode, interest || '');
-  }, []);
+  }, [wsConnected]);
 
   const cancelQueue = useCallback(() => {
     setIsSearching(false);
@@ -403,11 +409,11 @@ export const AppShell: React.FC<AppShellProps> = ({
       <div className="grid grid-cols-2 gap-2 mb-6">
         <div className="p-3 rounded-xl bg-white/[0.04] border border-white/10">
           <div className="flex items-center gap-1.5 text-xs text-[#a8b2ca]">
-            <Users className="w-3.5 h-3.5 text-[#6ee7c2]" />
-            <span>Online</span>
+            <Users className={`w-3.5 h-3.5 ${wsConnected ? 'text-[#6ee7c2]' : 'text-[#ff8eb2]'}`} />
+            <span>{wsConnected ? 'Online' : 'Status'}</span>
           </div>
-          <div className="font-display font-extrabold text-lg text-white mt-0.5 tabular-nums">
-            {presence.onlineCount}
+          <div className={`font-display font-extrabold text-lg mt-0.5 tabular-nums ${wsConnected ? 'text-white' : 'text-[#ff9fbd]'}`}>
+            {wsConnected ? presence.onlineCount : 'Offline'}
           </div>
         </div>
         <div className="p-3 rounded-xl bg-white/[0.04] border border-white/10">
@@ -416,7 +422,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             <span>Waiting</span>
           </div>
           <div className="font-display font-extrabold text-lg text-white mt-0.5 tabular-nums">
-            {presence.waitingCount}
+            {wsConnected ? presence.waitingCount : 0}
           </div>
         </div>
       </div>
@@ -510,7 +516,13 @@ export const AppShell: React.FC<AppShellProps> = ({
 
         <div className="flex items-center gap-3">
           <div className="text-xs text-[#c6d0e8] tabular-nums">
-            <span className="font-bold text-[#6ee7c2]">{presence.onlineCount}</span> online
+            {wsConnected ? (
+              <>
+                <span className="font-bold text-[#6ee7c2]">{presence.onlineCount}</span> online
+              </>
+            ) : (
+              <span className="font-bold text-[#ff9fbd]">Offline</span>
+            )}
           </div>
           <button
             onClick={() => setMobileNavOpen(true)}

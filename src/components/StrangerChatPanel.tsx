@@ -11,6 +11,7 @@ import {
   Sparkles,
   UserPlus,
   Users,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { checkSlang } from '../shared/slangFilter';
@@ -203,22 +204,31 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
 
         <div className="flex items-center gap-3 text-xs text-[#c6d0e8] shrink-0">
           <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/[0.05] border border-white/10 tabular-nums">
-            <Users className="w-3.5 h-3.5 text-[#6ee7c2]" />
-            <span className="font-bold text-white">{presence.onlineCount}</span>
-            <span className="text-[#a8b2ca]">online</span>
+            {wsConnected ? (
+              <>
+                <Users className="w-3.5 h-3.5 text-[#6ee7c2]" />
+                <span className="font-bold text-white">{presence.onlineCount}</span>
+                <span className="text-[#a8b2ca]">online</span>
+              </>
+            ) : (
+              <>
+                <WifiOff className="w-3.5 h-3.5 text-[#ff8eb2]" />
+                <span className="font-bold text-[#ff9fbd]">Offline</span>
+              </>
+            )}
           </div>
           <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/[0.05] border border-white/10 tabular-nums">
             <Clock className="w-3.5 h-3.5 text-[#b7a7ff]" />
-            <span className="font-bold text-white">{presence.waitingCount}</span>
+            <span className="font-bold text-white">{wsConnected ? presence.waitingCount : 0}</span>
             <span className="text-[#a8b2ca]">waiting</span>
           </div>
         </div>
       </div>
 
       {!wsConnected && (
-        <div className="px-4 py-2.5 rounded-2xl bg-[#ffd27a]/12 border border-[#ffd27a]/35 text-xs text-[#f6e0ae] flex items-center gap-2">
-          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-          <span>Connecting to live chat…</span>
+        <div className="px-4 py-2.5 rounded-2xl bg-[#ff8eb2]/12 border border-[#ff8eb2]/35 text-xs text-[#ffc4d6] flex items-center gap-2">
+          <WifiOff className="w-3.5 h-3.5 shrink-0" />
+          <span>You are offline — waiting for internet connection…</span>
         </div>
       )}
 
@@ -275,10 +285,11 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
             )}
             <button
               onClick={onStartSearch}
-              className="ct-btn-primary inline-flex items-center gap-2 px-7 py-3.5 rounded-2xl text-sm font-bold cursor-pointer"
+              disabled={!wsConnected}
+              className="ct-btn-primary inline-flex items-center gap-2 px-7 py-3.5 rounded-2xl text-sm font-bold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              <Sparkles className="w-4 h-4" />
-              <span>Find a stranger</span>
+              {wsConnected ? <Sparkles className="w-4 h-4" /> : <WifiOff className="w-4 h-4" />}
+              <span>{wsConnected ? 'Find a stranger' : 'Offline — reconnect first'}</span>
             </button>
           </div>
         )}
