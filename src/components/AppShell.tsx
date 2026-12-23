@@ -62,9 +62,12 @@ export const AppShell: React.FC<AppShellProps> = ({
   const [dmLiveEvent, setDmLiveEvent] = useState<DmLiveEvent | null>(null);
   const eventSeqRef = useRef(0);
 
-  // Live WebSocket presence & Two Strangers state
+  // Live WebSocket presence & automatic HTTP Live Sync fallback (for Cloudflare Pages)
   const wsRef = useRef<WebSocket | null>(null);
   const wsAuthedRef = useRef(false);
+  const transportModeRef = useRef<'connecting' | 'ws' | 'http'>('connecting');
+  const httpSyncTimerRef = useRef<number | null>(null);
+  const httpSyncBusyRef = useRef(false);
   const [wsConnected, setWsConnected] = useState(false);
   const [actionError, setActionError] = useState('');
   const [presence, setPresence] = useState<LivePresence>({
@@ -172,20 +175,139 @@ export const AppShell: React.FC<AppShellProps> = ({
     }
   }, [activeForumSlug, sendWs]);
 
-  // Connect real-time WebSocket
+  const runHttpSyncRef = useRef<
+    (action?: {
+      type: 'heartbeat' | 'queue:join' | 'queue:leave' | 'match:leave' | 'chat:message' | 'chat:typing';
+      mode?: 'global' | 'interest';
+      interest?: string;
+      text?: string;
+      isTyping?: boolean;
+      reason?: 'left' | 'blocked';
+    }) => Promise<void>
+  >(async () => {});
+
+  useEffect(() => {
+    runHttpSyncRef.current = async (action) => {
+      if (transportModeRef.current !== 'http') return;
+      if (!action && httpSyncBusyRef.current) return;
+      httpSyncBusyRef.current = true;
+      try {
+        const { profile: p, friendUids: f, blockedUids: b } = metaRef.current;
+        const res = await api.liveSync({
+          interests: [...p.interests, ...p.customInterests],
+          friendUids: Array.from(f),
+          blockedUids: Array.from(b),
+          action,
+        });
+        setWsConnected(true);
+        setActionError('');
+        setPresence(res.presence);
+        setOnlineFriendUids(new Set(res.onlineFriendUids));
+        if (res.blockedReason) {
+          setSlangWarning(res.blockedReason);
+        }
+        if (res.match) {
+          setIsSearching(false);
+          setMatchMode(res.match.mode);
+          setPartner(res.match.partner);
+          setSharedInterest(res.match.sharedInterest);
+          setStrangerMessages(res.match.messages);
+          setPartnerTyping(res.match.partnerTyping);
+          setEndedNotice('');
+          setEndedMode(null);
+          setSection((curr) => (curr === 'global' || curr === 'interest' ? res.match!.mode : curr));
+        } else if (res.endedNotice) {
+          setPartner(null);
+          setIsSearching(false);
+          setPartnerTyping(false);
+          setMatchMode((currMode) => {
+            setEndedMode(currMode);
+            return null;
+          });
+          setEndedNotice(res.endedNotice);
+        } else if (res.queueMode) {
+          setIsSearching(true);
+          setMatchMode(res.queueMode);
+        }
+      } catch (err) {
+        console.error('Live sync error:', err);
+      } finally {
+        httpSyncBusyRef.current = false;
+      }
+    };
+  }, []);
+
+  // Connect real-time WebSocket (Express / custom WS URL), with instant automatic HTTP Live Sync fallback on Cloudflare Pages
   useEffect(() => {
     let closed = false;
     let reconnectTimer: number | null = null;
+    let connectTimeout: number | null = null;
     let attempt = 0;
+    let wsEverOpened = false;
+
+    const startHttpFallback = () => {
+      if (closed || transportModeRef.current === 'http') return;
+      transportModeRef.current = 'http';
+      setWsConnected(true);
+      setActionError('');
+      // Immediately flush any search the user already clicked
+      if (isSearchingRef.current && lastQueueRef.current) {
+        void runHttpSyncRef.current({
+          type: 'queue:join',
+          mode: lastQueueRef.current.mode,
+          interest: lastQueueRef.current.interest,
+        });
+      } else {
+        void runHttpSyncRef.current({ type: 'heartbeat' });
+      }
+      const tick = () => {
+        if (closed || transportModeRef.current !== 'http') return;
+        const fast = isSearchingRef.current || Boolean(partnerRef.current);
+        httpSyncTimerRef.current = window.setTimeout(() => {
+          if (closed || transportModeRef.current !== 'http') return;
+          void runHttpSyncRef.current().finally(tick);
+        }, fast ? 1800 : 6000);
+      };
+      tick();
+    };
 
     const connect = () => {
       if (closed) return;
-      const ws = new WebSocket(getWebSocketUrl());
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(getWebSocketUrl());
+      } catch {
+        startHttpFallback();
+        return;
+      }
       wsRef.current = ws;
       wsAuthedRef.current = false;
 
+      if (!wsEverOpened) {
+        connectTimeout = window.setTimeout(() => {
+          if (!closed && !wsEverOpened) {
+            try {
+              ws.close();
+            } catch {
+              // ignore
+            }
+            startHttpFallback();
+          }
+        }, 2800);
+      }
+
       ws.onopen = () => {
+        if (connectTimeout) {
+          window.clearTimeout(connectTimeout);
+          connectTimeout = null;
+        }
+        wsEverOpened = true;
         attempt = 0;
+        transportModeRef.current = 'ws';
+        if (httpSyncTimerRef.current) {
+          window.clearTimeout(httpSyncTimerRef.current);
+          httpSyncTimerRef.current = null;
+        }
         setWsConnected(true);
         pushHello(ws);
       };
@@ -210,7 +332,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             }
           } else if (data.type === 'auth:error') {
             wsAuthedRef.current = false;
-            setActionError(data.reason || 'Live session expired. Please sign in again.');
+            setActionError(data.reason || 'Live session expired. Please scan your Student ID again.');
           } else if (data.type === 'presence:update') {
             setPresence({
               onlineCount: Number(data.onlineCount) || 0,
@@ -314,7 +436,19 @@ export const AppShell: React.FC<AppShellProps> = ({
       ws.onerror = () => {};
 
       ws.onclose = () => {
+        if (connectTimeout) {
+          window.clearTimeout(connectTimeout);
+          connectTimeout = null;
+        }
         wsAuthedRef.current = false;
+        if (closed) return;
+
+        // If /ws never opened on this host (e.g. Cloudflare Pages), switch immediately to real HTTP Live Sync
+        if (!wsEverOpened) {
+          startHttpFallback();
+          return;
+        }
+
         setWsConnected(false);
         if (partnerRef.current) {
           setPartner(null);
@@ -325,12 +459,10 @@ export const AppShell: React.FC<AppShellProps> = ({
           });
           setEndedNotice('Connection dropped. Please click Find a stranger once reconnected.');
         }
-        if (!closed) {
-          attempt = Math.min(attempt + 1, 6);
-          const base = Math.min(1500 * Math.pow(1.6, attempt - 1), 12_000);
-          const jitter = Math.floor(Math.random() * 600);
-          reconnectTimer = window.setTimeout(connect, base + jitter);
-        }
+        attempt = Math.min(attempt + 1, 6);
+        const base = Math.min(1500 * Math.pow(1.6, attempt - 1), 12_000);
+        const jitter = Math.floor(Math.random() * 600);
+        reconnectTimer = window.setTimeout(connect, base + jitter);
       };
     };
 
@@ -339,6 +471,8 @@ export const AppShell: React.FC<AppShellProps> = ({
     return () => {
       closed = true;
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      if (connectTimeout) window.clearTimeout(connectTimeout);
+      if (httpSyncTimerRef.current) window.clearTimeout(httpSyncTimerRef.current);
       wsRef.current?.close();
     };
   }, [pushHello, refreshSocial]);
@@ -355,7 +489,13 @@ export const AppShell: React.FC<AppShellProps> = ({
       setIsSearching(true);
       const cleanInterest = interest || '';
       lastQueueRef.current = { mode, interest: cleanInterest };
-      if (wsAuthedRef.current) {
+      if (transportModeRef.current === 'http') {
+        void runHttpSyncRef.current({
+          type: 'queue:join',
+          mode,
+          interest: cleanInterest,
+        });
+      } else if (wsAuthedRef.current) {
         sendWs({
           type: 'queue:join',
           mode,
@@ -370,22 +510,42 @@ export const AppShell: React.FC<AppShellProps> = ({
     setIsSearching(false);
     lastQueueRef.current = null;
     if (!partnerRef.current) setMatchMode(null);
-    sendWs({ type: 'queue:leave' });
+    if (transportModeRef.current === 'http') {
+      void runHttpSyncRef.current({ type: 'queue:leave' });
+    } else {
+      sendWs({ type: 'queue:leave' });
+    }
   }, [sendWs]);
 
   const sendStrangerMessage = useCallback(
-    (text: string) => sendWs({ type: 'chat:message', text }),
+    (text: string) => {
+      if (transportModeRef.current === 'http') {
+        void runHttpSyncRef.current({ type: 'chat:message', text });
+      } else {
+        sendWs({ type: 'chat:message', text });
+      }
+    },
     [sendWs]
   );
 
   const sendTyping = useCallback(
-    (isTyping: boolean) => sendWs({ type: 'chat:typing', isTyping }),
+    (isTyping: boolean) => {
+      if (transportModeRef.current === 'http') {
+        void runHttpSyncRef.current({ type: 'chat:typing', isTyping });
+      } else {
+        sendWs({ type: 'chat:typing', isTyping });
+      }
+    },
     [sendWs]
   );
 
   const leaveStrangerChat = useCallback(() => {
     const prevMode = matchMode;
-    sendWs({ type: 'match:leave', reason: 'left' });
+    if (transportModeRef.current === 'http') {
+      void runHttpSyncRef.current({ type: 'match:leave', reason: 'left' });
+    } else {
+      sendWs({ type: 'match:leave', reason: 'left' });
+    }
     setPartner(null);
     setIsSearching(false);
     setPartnerTyping(false);
@@ -445,7 +605,11 @@ export const AppShell: React.FC<AppShellProps> = ({
         await refreshSocial();
         if (partner?.uid === targetUid) {
           const prevMode = matchMode;
-          sendWs({ type: 'match:leave', reason: 'blocked' });
+          if (transportModeRef.current === 'http') {
+            void runHttpSyncRef.current({ type: 'match:leave', reason: 'blocked' });
+          } else {
+            sendWs({ type: 'match:leave', reason: 'blocked' });
+          }
           setPartner(null);
           setMatchMode(null);
           setEndedMode(prevMode);

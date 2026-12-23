@@ -259,64 +259,94 @@ app.post('/api/auth/enter', async (req, res) => {
     });
   }
 
-  let cleanNickname = String(req.body?.nickname || '').trim().slice(0, 24);
-  if (!cleanNickname) {
-    cleanNickname = `Student${crypto.randomInt(1000, 9999)}`;
-  }
-  if (cleanNickname.length < 2) {
+  const rawBrowserId = typeof req.body?.browserId === 'string' ? req.body.browserId.trim() : '';
+  const requestedBrowserId = /^[a-zA-Z0-9_-]{12,64}$/.test(rawBrowserId) ? rawBrowserId : '';
+
+  const existingToken = extractSessionToken(req);
+  const existingVerified = verifySessionToken(existingToken);
+  const existingSession = existingVerified ? store.sessions[existingVerified.uid] : undefined;
+  const existingProfile = existingVerified ? store.profiles[existingVerified.uid] : undefined;
+
+  // Same browser keeps its existing identity; any different browser/device ALWAYS gets a distinct identity
+  const isSameBrowser = Boolean(
+    existingVerified &&
+      existingSession &&
+      existingProfile &&
+      (!existingSession.browserId ||
+        !requestedBrowserId ||
+        existingSession.browserId === requestedBrowserId)
+  );
+
+  const requestedNickname = String(req.body?.nickname || '').trim().slice(0, 24);
+  if (requestedNickname && requestedNickname.length < 2) {
     return res.status(400).json({ error: 'Choose an anonymous nickname (2–24 characters).' });
   }
-  if (checkSlang(cleanNickname).blocked) {
+  if (requestedNickname && checkSlang(requestedNickname).blocked) {
     return res.status(400).json({ error: 'Nickname contains restricted language. Please choose another.' });
   }
 
+  const cleanNickname =
+    requestedNickname ||
+    (isSameBrowser && existingProfile?.nickname ? existingProfile.nickname : '') ||
+    `Student${crypto.randomInt(1000, 9999)}`;
+
   const chosenDept = String(
-    req.body?.department || req.body?.program || verifiedPayload.department || 'Other'
+    req.body?.department ||
+      req.body?.program ||
+      verifiedPayload.department ||
+      (isSameBrowser ? existingProfile?.department : '') ||
+      'Other'
   )
     .trim()
     .slice(0, 100);
-  const uid = crypto.randomUUID().replace(/-/g, '').slice(0, 24);
+
+  const uid = isSameBrowser ? existingVerified!.uid : crypto.randomUUID().replace(/-/g, '').slice(0, 24);
+  const browserId =
+    requestedBrowserId || (isSameBrowser && existingSession?.browserId ? existingSession.browserId : `br_${uid}`);
   const now = Date.now();
 
   const session = {
     uid,
+    browserId,
     university: verifiedPayload.university.slice(0, 120),
     department: chosenDept || 'Other',
     studyPeriod: verifiedPayload.studyPeriod.slice(0, 60),
     graduationYear: verifiedPayload.graduationYear,
     verified: true,
-    createdAt: now,
+    createdAt: isSameBrowser && existingSession ? existingSession.createdAt : now,
     updatedAt: now,
   };
 
   const profile: PublicProfile = {
+    ...(isSameBrowser && existingProfile ? existingProfile : {}),
     uid,
     nickname: cleanNickname,
     university: session.university,
     department: session.department,
-    bio: '',
-    interests: [],
-    customInterests: [],
-    showUniversityInGlobal: false,
-    showInterestsInGlobal: false,
+    bio: isSameBrowser && existingProfile ? existingProfile.bio : '',
+    interests: isSameBrowser && existingProfile ? existingProfile.interests : [],
+    customInterests: isSameBrowser && existingProfile ? existingProfile.customInterests : [],
+    showUniversityInGlobal: isSameBrowser && existingProfile ? Boolean(existingProfile.showUniversityInGlobal) : false,
+    showInterestsInGlobal: isSameBrowser && existingProfile ? Boolean(existingProfile.showInterestsInGlobal) : false,
     verified: true,
-    createdAt: now,
+    createdAt: isSameBrowser && existingProfile?.createdAt ? existingProfile.createdAt : now,
     updatedAt: now,
   };
 
   store.sessions[uid] = session;
   store.profiles[uid] = profile;
-  store.friends[uid] = {};
-  store.blocked[uid] = {};
+  if (!store.friends[uid]) store.friends[uid] = {};
+  if (!store.blocked[uid]) store.blocked[uid] = {};
   scheduleSave();
 
   const token = signSessionToken(uid);
   setSessionCookie(req, res, token);
 
-  return res.status(201).json({
+  return res.status(isSameBrowser ? 200 : 201).json({
     sessionToken: token,
     profile,
     sessionInfo: toSessionInfo(session),
+    reusedBrowserIdentity: isSameBrowser,
   });
 });
 

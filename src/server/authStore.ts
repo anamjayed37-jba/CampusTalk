@@ -23,6 +23,7 @@ const MEDIA_DIR = path.join(DATA_DIR, 'media');
 
 export interface StoredSession {
   uid: string;
+  browserId?: string;
   university: string;
   department: string;
   studyPeriod: string;

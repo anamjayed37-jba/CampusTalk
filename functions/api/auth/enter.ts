@@ -1,6 +1,8 @@
 import {
   isOriginAllowed,
+  parseCookieHeader,
   signEdgeSessionToken,
+  verifyEdgeSessionToken,
   verifyVerificationToken,
 } from '../../../src/server/verifyIdCore.ts';
 import { checkSlang } from '../../../src/shared/slangFilter.ts';
@@ -31,6 +33,11 @@ function randomFourDigitSuffix(): string {
   const arr = new Uint32Array(1);
   globalThis.crypto.getRandomValues(arr);
   return String(1000 + (arr[0] % 9000));
+}
+
+function sanitizeBrowserId(raw: unknown): string {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  return /^[a-zA-Z0-9_-]{12,64}$/.test(s) ? s : '';
 }
 
 export async function onRequestPost(context: CloudflarePagesContext): Promise<Response> {
@@ -79,44 +86,82 @@ export async function onRequestPost(context: CloudflarePagesContext): Promise<Re
     );
   }
 
-  let cleanNickname = String(parsedBody.nickname || '').trim().slice(0, 24);
-  if (!cleanNickname) {
-    cleanNickname = `Student${randomFourDigitSuffix()}`;
-  }
-  if (cleanNickname.length < 2) {
+  const requestedBrowserId = sanitizeBrowserId(parsedBody.browserId);
+  const cookies = parseCookieHeader(request.headers.get('cookie'));
+  const existingToken = cookies[SESSION_COOKIE_NAME] || null;
+  const existingSession = await verifyEdgeSessionToken(
+    existingToken,
+    env.SESSION_SECRET,
+    env.GEMINI_API_KEY
+  );
+
+  // Same browser keeps its existing identity; any different browser/device ALWAYS gets a brand-new identity
+  const isSameBrowser = Boolean(
+    existingSession &&
+      existingSession.uid &&
+      (!existingSession.browserId ||
+        !requestedBrowserId ||
+        existingSession.browserId === requestedBrowserId)
+  );
+
+  const requestedNickname = String(parsedBody.nickname || '').trim().slice(0, 24);
+  if (requestedNickname && requestedNickname.length < 2) {
     return new Response(
       JSON.stringify({ error: 'Choose an anonymous nickname (2–24 characters).' }),
       { status: 400, headers: BASE_HEADERS }
     );
   }
-  if (checkSlang(cleanNickname).blocked) {
+  if (requestedNickname && checkSlang(requestedNickname).blocked) {
     return new Response(
       JSON.stringify({ error: 'Nickname contains restricted language. Please choose another.' }),
       { status: 400, headers: BASE_HEADERS }
     );
   }
 
+  const existingProfile = isSameBrowser ? existingSession!.profile || {} : {};
+  const existingNickname =
+    typeof existingProfile.nickname === 'string' && existingProfile.nickname.trim().length >= 2
+      ? existingProfile.nickname.trim()
+      : '';
+  const cleanNickname =
+    requestedNickname || existingNickname || `Student${randomFourDigitSuffix()}`;
+
   const chosenDept = String(
-    parsedBody.department || parsedBody.program || verifiedPayload.department || 'Other'
+    parsedBody.department ||
+      parsedBody.program ||
+      verifiedPayload.department ||
+      (typeof existingProfile.department === 'string' ? existingProfile.department : '') ||
+      'Other'
   )
     .trim()
     .slice(0, 100);
 
-  const uid = globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 24);
+  const uid = isSameBrowser
+    ? existingSession!.uid
+    : globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 24);
+  const browserId =
+    requestedBrowserId ||
+    (isSameBrowser && existingSession?.browserId ? existingSession.browserId : `br_${uid}`);
   const now = Date.now();
 
   const profile = {
+    ...(isSameBrowser ? existingProfile : {}),
     uid,
     nickname: cleanNickname,
     university: verifiedPayload.university.slice(0, 120),
     department: chosenDept || 'Other',
-    bio: '',
-    interests: [] as string[],
-    customInterests: [] as string[],
-    showUniversityInGlobal: false,
-    showInterestsInGlobal: false,
+    bio: isSameBrowser && typeof existingProfile.bio === 'string' ? existingProfile.bio : '',
+    interests:
+      isSameBrowser && Array.isArray(existingProfile.interests) ? existingProfile.interests : [],
+    customInterests:
+      isSameBrowser && Array.isArray(existingProfile.customInterests)
+        ? existingProfile.customInterests
+        : [],
+    showUniversityInGlobal: isSameBrowser ? Boolean(existingProfile.showUniversityInGlobal) : false,
+    showInterestsInGlobal: isSameBrowser ? Boolean(existingProfile.showInterestsInGlobal) : false,
     verified: true,
-    createdAt: now,
+    createdAt:
+      isSameBrowser && existingProfile.createdAt ? existingProfile.createdAt : now,
     updatedAt: now,
   };
 
@@ -129,6 +174,7 @@ export async function onRequestPost(context: CloudflarePagesContext): Promise<Re
   const sessionToken = await signEdgeSessionToken(
     {
       uid,
+      browserId,
       profile,
       sessionInfo,
       iat: now,
@@ -148,9 +194,10 @@ export async function onRequestPost(context: CloudflarePagesContext): Promise<Re
       sessionToken,
       profile,
       sessionInfo,
+      reusedBrowserIdentity: isSameBrowser,
     }),
     {
-      status: 201,
+      status: isSameBrowser ? 200 : 201,
       headers: {
         ...BASE_HEADERS,
         'Set-Cookie': `${SESSION_COOKIE_NAME}=${encodeURIComponent(sessionToken)}; Path=/; Max-Age=${SESSION_MAX_AGE_SECONDS}; ${cookieAttrs}`,

@@ -218,7 +218,7 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
       {!wsConnected && (
         <div className="px-4 py-2.5 rounded-2xl bg-[#ffd27a]/12 border border-[#ffd27a]/35 text-xs text-[#f6e0ae] flex items-center gap-2">
           <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-          <span>Reconnecting to live server… Your session will resume automatically.</span>
+          <span>Connecting to live chat…</span>
         </div>
       )}
 

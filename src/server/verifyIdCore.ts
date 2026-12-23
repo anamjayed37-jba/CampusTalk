@@ -145,6 +145,7 @@ export function parseCookieHeader(cookieHeader: string | null | undefined): Reco
 
 export interface EdgeSessionPayload {
   uid: string;
+  browserId?: string;
   profile: Record<string, unknown>;
   sessionInfo: {
     studyPeriod: string;

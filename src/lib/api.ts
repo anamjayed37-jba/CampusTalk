@@ -1,4 +1,5 @@
 import { getApiUrl } from './endpoints';
+import { getOrCreateBrowserId } from './browserStore';
 import type {
   BlockedEntry,
   DirectMessage,
@@ -6,8 +7,11 @@ import type {
   ForumSummary,
   FriendEntry,
   FriendRequest,
+  LivePresence,
   PublicProfile,
   SessionInfo,
+  StrangerMessage,
+  StrangerPartner,
   VerificationResult,
 } from '../types';
 
@@ -90,10 +94,12 @@ export const api = {
     nickname: string;
     department?: string;
     program?: string;
+    browserId?: string;
   }): Promise<SessionResponse> {
+    const browserId = body.browserId || getOrCreateBrowserId();
     const data = await apiRequest<SessionResponse>('/api/auth/enter', {
       method: 'POST',
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, browserId }),
     });
     setSessionToken(data.sessionToken);
     return data;
@@ -101,6 +107,40 @@ export const api = {
   async resetBrowserSession(): Promise<void> {
     await apiRequest('/api/auth/reset', { method: 'POST' }).catch(() => {});
     setSessionToken(null);
+  },
+
+  // Live matchmaking/chat HTTP fallback (used automatically when /ws is unavailable on Cloudflare Pages)
+  liveSync(body: {
+    interests: string[];
+    friendUids: string[];
+    blockedUids: string[];
+    action?: {
+      type: 'heartbeat' | 'queue:join' | 'queue:leave' | 'match:leave' | 'chat:message' | 'chat:typing';
+      mode?: 'global' | 'interest';
+      interest?: string;
+      text?: string;
+      isTyping?: boolean;
+      reason?: 'left' | 'blocked';
+    };
+  }): Promise<{
+    presence: LivePresence;
+    onlineFriendUids: string[];
+    queueMode: 'global' | 'interest' | null;
+    match: {
+      roomId: string;
+      mode: 'global' | 'interest';
+      sharedInterest: string;
+      partner: StrangerPartner;
+      messages: StrangerMessage[];
+      partnerTyping: boolean;
+    } | null;
+    endedNotice: string;
+    blockedReason: string;
+  }> {
+    return apiRequest('/api/live/sync', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
   },
 
   // Profile

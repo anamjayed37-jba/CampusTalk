@@ -11,7 +11,28 @@ const PREFIX = 'campustalk_local_v1_';
 const KEY_PROFILE = `${PREFIX}profile`;
 const KEY_SESSION = `${PREFIX}session`;
 const KEY_SOCIAL = `${PREFIX}social`;
+const KEY_BROWSER_ID = `${PREFIX}browser_id`;
 const KEY_DM_PREFIX = `${PREFIX}dm_`;
+
+export function getOrCreateBrowserId(): string {
+  try {
+    const existing = window.localStorage.getItem(KEY_BROWSER_ID);
+    if (existing && /^[a-zA-Z0-9_-]{12,64}$/.test(existing)) {
+      return existing;
+    }
+    const bytes = new Uint8Array(12);
+    window.crypto.getRandomValues(bytes);
+    let hex = '';
+    for (let i = 0; i < bytes.length; i++) {
+      hex += bytes[i].toString(16).padStart(2, '0');
+    }
+    const next = `br_${hex}`;
+    window.localStorage.setItem(KEY_BROWSER_ID, next);
+    return next;
+  } catch {
+    return `br_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+}
 
 export interface LocalSocialCache {
   friends: FriendEntry[];
