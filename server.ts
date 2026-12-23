@@ -22,6 +22,7 @@ import {
   deleteMediaById,
   extractMediaIdFromUrl,
   flushSave,
+  getPersistentSigningSecret,
   parseCookies,
   pruneExpiredForumMessages,
   resolveMediaFile,
@@ -79,8 +80,9 @@ process.on('SIGTERM', () => {
   process.exit(0);
 });
 
-// Prune expired 24h forum messages at boot & every 5 minutes
+// Prune expired 24h forum messages & ensure persistent signing secret at boot
 pruneExpiredForumMessages();
+getPersistentSigningSecret();
 const forumCleanupTimer = setInterval(() => {
   const removed = pruneExpiredForumMessages();
   if (removed > 0) {
@@ -214,7 +216,7 @@ app.get('/api/presence', (_req, res) => {
   res.json(getPresenceSnapshot());
 });
 
-// Fast Student ID Verification
+// Fast Student ID Verification (English + Bangla)
 app.post('/api/verify-id', async (req, res) => {
   if (!isSameOrigin(req)) {
     return res.status(403).json({ error: 'Cross-origin verification requests are not allowed.' });
@@ -223,6 +225,7 @@ app.post('/api/verify-id', async (req, res) => {
     imageBase64: req.body?.imageBase64,
     mimeType: req.body?.mimeType,
     clientIp: getClientIp(req),
+    sessionSecret: getPersistentSigningSecret(),
   });
   return res.status(outcome.status).json(outcome.body);
 });
@@ -235,12 +238,15 @@ app.post('/api/auth/enter', async (req, res) => {
     return res.status(403).json({ error: 'Cross-origin request rejected.' });
   }
   const ip = getClientIp(req);
-  if (!authRateLimiter.allow(`enter:${ip}`, 25, 10 * 60_000)) {
+  if (!authRateLimiter.allow(`enter:${ip}`, 30, 10 * 60_000)) {
     return res.status(429).json({ error: 'Too many requests. Please wait a moment and try again.' });
   }
 
   const verificationToken = String(req.body?.verificationToken || '');
-  const verifiedPayload = await verifyVerificationToken(verificationToken);
+  const verifiedPayload = await verifyVerificationToken(
+    verificationToken,
+    getPersistentSigningSecret()
+  );
   if (!verifiedPayload) {
     return res.status(400).json({
       error: 'Student ID check expired or missing. Please scan your Student ID card again.',
@@ -258,7 +264,9 @@ app.post('/api/auth/enter', async (req, res) => {
     return res.status(400).json({ error: 'Nickname contains restricted language. Please choose another.' });
   }
 
-  const chosenDept = String(req.body?.department || verifiedPayload.department || 'Other')
+  const chosenDept = String(
+    req.body?.department || req.body?.program || verifiedPayload.department || 'Other'
+  )
     .trim()
     .slice(0, 100);
   const uid = crypto.randomUUID().replace(/-/g, '').slice(0, 24);

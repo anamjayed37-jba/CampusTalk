@@ -62,6 +62,7 @@ interface StoredMediaMeta {
 }
 
 interface StoreData {
+  signingSecret?: string;
   sessions: Record<string, StoredSession>; // uid -> verified browser session
   profiles: Record<string, PublicProfile>; // uid -> public profile
   friends: Record<string, Record<string, FriendEntry>>; // uid -> friendUid -> entry
@@ -102,6 +103,7 @@ function loadStore(): StoreData {
     if (fs.existsSync(STORE_PATH)) {
       const raw = JSON.parse(fs.readFileSync(STORE_PATH, 'utf8')) as Partial<StoreData>;
       return {
+        signingSecret: typeof raw.signingSecret === 'string' ? raw.signingSecret : undefined,
         sessions: raw.sessions || {},
         profiles: raw.profiles || {},
         friends: raw.friends || {},
@@ -158,6 +160,16 @@ export interface SessionPayload {
   exp: number;
 }
 
+export function getPersistentSigningSecret(): string {
+  const fromEnv = process.env.SESSION_SECRET?.trim();
+  if (fromEnv) return fromEnv;
+  if (!store.signingSecret) {
+    store.signingSecret = getSigningSecret();
+    flushSave();
+  }
+  return store.signingSecret;
+}
+
 export function signSessionToken(uid: string): string {
   const now = Date.now();
   const payload: SessionPayload = {
@@ -167,7 +179,7 @@ export function signSessionToken(uid: string): string {
   };
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto
-    .createHmac('sha256', getSigningSecret())
+    .createHmac('sha256', getPersistentSigningSecret())
     .update(`sess:${encoded}`)
     .digest('base64url');
   return `${encoded}.${sig}`;
@@ -180,7 +192,7 @@ export function verifySessionToken(token: string | undefined | null): SessionPay
   const [encoded, sig] = parts;
   if (!encoded || !sig) return null;
   const expectedSig = crypto
-    .createHmac('sha256', getSigningSecret())
+    .createHmac('sha256', getPersistentSigningSecret())
     .update(`sess:${encoded}`)
     .digest('base64url');
   const a = Buffer.from(sig);

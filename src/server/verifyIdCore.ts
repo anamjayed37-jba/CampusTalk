@@ -1,5 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
-import { matchBangladeshUniversity } from '../shared/universities.ts';
+import { bengaliToLatinDigits, matchBangladeshUniversity } from '../shared/universities.ts';
 
 export const ALLOWED_MIME_TYPES = new Set([
   'image/jpeg',
@@ -134,7 +134,7 @@ let activeVerifyCount = 0;
 const MAX_VERIFY_CONCURRENCY = 12;
 
 export function normalizeStudentId(rawId: string): string {
-  return rawId
+  return bengaliToLatinDigits(rawId)
     .toUpperCase()
     .replace(/[^A-Z0-9-]/g, '')
     .replace(/-+/g, '-')
@@ -142,8 +142,91 @@ export function normalizeStudentId(rawId: string): string {
     .slice(0, 32);
 }
 
+/**
+ * Deterministic mathematical parser for English & Bangla study periods, sessions,
+ * batches, and validity dates (e.g. "2023-2027", "২০২২-২৩", "Batch 24", "Valid thru 2028").
+ */
+export function deriveGraduationYear(
+  studyPeriodRaw: string,
+  modelGradYear: number,
+  currentYear: number
+): { graduationYear: number; normalizedLabel: string } {
+  const cleaned = bengaliToLatinDigits(studyPeriodRaw || '').trim();
+  const minValid = 2000;
+  const maxValid = currentYear + 10;
+
+  // 1) Explicit 4-digit range: 2022-2026 or 2022 to 2026
+  const fullRange = cleaned.match(/\b(20\d{2})\s*(?:-|–|—|\/|to)\s*(20\d{2})\b/i);
+  if (fullRange) {
+    const start = Number(fullRange[1]);
+    const end = Number(fullRange[2]);
+    if (start >= minValid && end >= start && end <= maxValid) {
+      // Session like 2022-2023 means admission session -> expected graduation ~4 years later
+      const grad = end - start <= 1 ? start + 4 : end;
+      return { graduationYear: grad, normalizedLabel: cleaned };
+    }
+  }
+
+  // 2) Short session/range: 2022-23 or 2022-26
+  const shortRange = cleaned.match(/\b(20\d{2})\s*(?:-|–|—|\/)\s*(\d{2})\b/);
+  if (shortRange) {
+    const start = Number(shortRange[1]);
+    const endTwo = Number(shortRange[2]);
+    const endFull = Math.floor(start / 100) * 100 + endTwo;
+    if (start >= minValid && endFull >= start && endFull <= maxValid) {
+      const grad = endFull - start <= 1 ? start + 4 : endFull;
+      return { graduationYear: grad, normalizedLabel: cleaned };
+    }
+  }
+
+  // 3) Valid / Expiry keyword with a 4-digit year
+  const validMatch = cleaned.match(/(?:valid|exp|expiry|thru|till|upto|up to|মেয়াদ|মেয়াদ|সাল)[^0-9]{0,16}(20\d{2})/i);
+  if (validMatch) {
+    const yr = Number(validMatch[1]);
+    if (yr >= minValid && yr <= maxValid) {
+      return { graduationYear: yr, normalizedLabel: cleaned };
+    }
+  }
+
+  // 4) Semester/admission/session with a 4-digit year (e.g. "Fall 2023", "Spring 2024")
+  const admitMatch = cleaned.match(/(?:spring|summer|fall|winter|session|admission|batch|ভর্তি|শিক্ষাবর্ষ)[^0-9]{0,12}(20\d{2})/i);
+  if (admitMatch) {
+    const yr = Number(admitMatch[1]);
+    if (yr >= minValid && yr <= currentYear + 1) {
+      return { graduationYear: Math.max(yr, yr + 4), normalizedLabel: cleaned };
+    }
+  }
+
+  // 5) Two-digit batch like "Batch 24" or "ব্যাচ ২৪"
+  const batchMatch = cleaned.match(/(?:batch|ব্যাচ)[^0-9]{0,6}(\d{2})\b/i);
+  if (batchMatch) {
+    const b = Number(batchMatch[1]);
+    if (b >= 15 && b <= 35) {
+      return { graduationYear: 2000 + b + 4, normalizedLabel: cleaned };
+    }
+  }
+
+  // 6) Trust model's parsed year if plausible
+  if (modelGradYear >= minValid && modelGradYear <= maxValid) {
+    return { graduationYear: modelGradYear, normalizedLabel: cleaned || `Expected ${modelGradYear}` };
+  }
+
+  // 7) Any standalone 4-digit year inside the label
+  const anyYears = Array.from(cleaned.matchAll(/\b(20\d{2})\b/g)).map((m) => Number(m[1]));
+  if (anyYears.length > 0) {
+    const latest = Math.max(...anyYears);
+    if (latest >= minValid && latest <= maxValid) {
+      // If it looks like a past/current single admission year without "valid/exp", add 4 years
+      const grad = latest <= currentYear && !/exp|valid|till|thru/i.test(cleaned) ? latest + 4 : latest;
+      return { graduationYear: grad, normalizedLabel: cleaned };
+    }
+  }
+
+  return { graduationYear: 0, normalizedLabel: cleaned };
+}
+
 export function maskStudentId(rawId: string): string {
-  const cleaned = rawId.replace(/\s+/g, '').trim();
+  const cleaned = bengaliToLatinDigits(rawId).replace(/\s+/g, '').trim();
   if (!cleaned) return 'Verified';
   if (cleaned.length <= 4) return `•••• ${cleaned}`;
   return `•••• ${cleaned.slice(-4)}`;
@@ -359,6 +442,7 @@ export async function verifyStudentIdRequest(params: {
     };
   }
 
+  const startedAt = Date.now();
   activeVerifyCount += 1;
   try {
     const ai = new GoogleGenAI({
@@ -368,69 +452,79 @@ export async function verifyStudentIdRequest(params: {
 
     const currentYear = new Date().getFullYear();
 
-    // Concise, ultra-fast prompt focusing strictly on name, ID, university, and study period
-    const prompt = `Quickly read this Bangladesh university Student ID photo. Ignore any face/portrait photo completely.
-Extract:
-- isStudentIdCard (true if it shows a student ID card, digital student portal ID, or library/campus card)
-- studentName (name printed on card, or "")
-- studentId (ID / roll / registration number, or "")
-- universityName (university or college name)
-- department (department/program if shown, or "")
-- studyPeriod (exact session / batch / valid-thru / expiry text printed, e.g. "2023-2027", "Batch 24", "Valid thru 2028")
-- graduationYear (4-digit expected graduation or expiry year; if only admission year/session like 2023-24 is shown, add 4 years; 0 if unknown)
-Current year is ${currentYear}. Be fast, accurate, and forgiving of camera angles/lighting.`;
+    // Ultra-concise prompt supporting BOTH English & Bangla (বাংলা) university ID cards
+    const prompt = `Read this Bangladesh university/college Student ID card (English or Bangla/বাংলা). Ignore face photos.
+Return JSON:
+- isStudentIdCard: true if student ID, digital portal ID, admit/library/campus card
+- studentName: student full name (English or Bangla)
+- program: program/degree/department (e.g. "B.Sc. in CSE", "BBA", "বিএসসি", "অনার্স বাংলা")
+- universityName: full university or college name (English or Bangla)
+- studyPeriod: exact session/batch/valid-thru/expiry text printed (e.g. "2023-2027", "২০২২-২৩", "Valid till 2028", "Batch 24")
+- studentId: student ID/roll/reg number (digits may be English or Bangla)
+- graduationYear: 4-digit expected graduation or validity year (if admission session like 2023-24, add 4 years; 0 if unreadable)
+- rejectionReason: short reason only if isStudentIdCard is false
+Current year: ${currentYear}. Be fast and forgiving of angles/lighting.`;
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      input: [
-        {
-          type: 'image',
-          mime_type: (finalMime === 'image/bmp' || finalMime === 'image/gif' ? 'image/jpeg' : finalMime) as
-            | 'image/jpeg'
-            | 'image/png'
-            | 'image/webp'
-            | 'image/heic'
-            | 'image/heif',
-          data: cleanBase64,
-        },
-        {
-          type: 'text',
-          text: prompt,
-        },
+    const safeMime = (finalMime === 'image/bmp' || finalMime === 'image/gif' ? 'image/jpeg' : finalMime) as
+      | 'image/jpeg'
+      | 'image/png'
+      | 'image/webp'
+      | 'image/heic'
+      | 'image/heif';
+
+    const requestSchema = {
+      type: 'object' as const,
+      properties: {
+        isStudentIdCard: { type: 'boolean' as const },
+        studentName: { type: 'string' as const },
+        program: { type: 'string' as const },
+        universityName: { type: 'string' as const },
+        studyPeriod: { type: 'string' as const },
+        studentId: { type: 'string' as const },
+        graduationYear: { type: 'integer' as const },
+        rejectionReason: { type: 'string' as const },
+      },
+      required: [
+        'isStudentIdCard',
+        'studentName',
+        'program',
+        'universityName',
+        'studyPeriod',
+        'studentId',
+        'graduationYear',
+        'rejectionReason',
       ],
-      store: false,
-      // Minimal thinking for dramatically faster ID scan response
-      generation_config: {
-        thinking_level: 'minimal',
-      },
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            isStudentIdCard: { type: 'boolean' },
-            studentName: { type: 'string' },
-            studentId: { type: 'string' },
-            universityName: { type: 'string' },
-            department: { type: 'string' },
-            studyPeriod: { type: 'string' },
-            graduationYear: { type: 'integer' },
-            rejectionReason: { type: 'string' },
-          },
-          required: [
-            'isStudentIdCard',
-            'studentName',
-            'studentId',
-            'universityName',
-            'department',
-            'studyPeriod',
-            'graduationYear',
-            'rejectionReason',
-          ],
+    };
+
+    const runInteraction = (model: string) =>
+      ai.interactions.create({
+        model,
+        input: [
+          { type: 'image', mime_type: safeMime, data: cleanBase64 },
+          { type: 'text', text: prompt },
+        ],
+        store: false,
+        generation_config: {
+          thinking_level: 'minimal',
         },
-      },
-    });
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: requestSchema,
+        },
+      });
+
+    // Primary ultra-fast model (zero default thinking latency); fallback seamlessly if needed
+    let interaction;
+    try {
+      interaction = await runInteraction('gemini-3.5-flash-lite');
+    } catch (primaryErr) {
+      const msg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+      if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
+        throw primaryErr;
+      }
+      interaction = await runInteraction('gemini-helium');
+    }
 
     const rawText = interaction.output_text?.trim();
     if (!rawText) {
@@ -443,18 +537,33 @@ Current year is ${currentYear}. Be fast, accurate, and forgiving of camera angle
     const parsed = JSON.parse(rawText) as {
       isStudentIdCard: boolean;
       studentName: string;
-      studentId: string;
+      program?: string;
+      department?: string;
       universityName: string;
-      department: string;
       studyPeriod: string;
+      studentId: string;
       graduationYear: number;
       rejectionReason: string;
     };
 
     const matchedUni = matchBangladeshUniversity(parsed.universityName || '');
-    const rawStudentId = (parsed.studentId || '').trim().slice(0, 40);
+    const rawStudentId = bengaliToLatinDigits((parsed.studentId || '').trim()).slice(0, 40);
     const normalizedStudentId = normalizeStudentId(rawStudentId);
-    const gradYear = Number(parsed.graduationYear) || 0;
+    const programText = (parsed.program || parsed.department || '').trim().slice(0, 100);
+    const studentName = (parsed.studentName || '').trim().slice(0, 80);
+
+    // Real-time deterministic JavaScript math for validity/session/graduation year
+    const periodDerived = deriveGraduationYear(
+      parsed.studyPeriod || '',
+      Number(parsed.graduationYear) || 0,
+      currentYear
+    );
+    const gradYear = periodDerived.graduationYear;
+    const studyPeriod =
+      (parsed.studyPeriod || '').trim().slice(0, 60) ||
+      periodDerived.normalizedLabel ||
+      (gradYear ? `Expected ${gradYear}` : '');
+
     const isCurrentStudent = gradYear === 0 ? false : gradYear >= currentYear;
     const hasStudentId = normalizedStudentId.length >= 3;
 
@@ -472,16 +581,14 @@ Current year is ${currentYear}. Be fast, accurate, and forgiving of camera angle
     } else if (!matchedUni) {
       failureReason = parsed.universityName
         ? `"${parsed.universityName}" was not found in our Bangladesh university directory.`
-        : 'Could not clearly read the university name on this ID.';
+        : 'Could not clearly read the university name on this ID (English or Bangla).';
     } else if (!hasStudentId) {
       failureReason = 'Could not clearly read your Student ID / Roll number. Please hold the camera slightly closer.';
     } else if (gradYear > 0 && gradYear < currentYear) {
-      failureReason = `The detected study period/graduation year (${gradYear}) appears expired for ${currentYear}.`;
+      failureReason = `The detected study period/validity (${gradYear}) appears expired for ${currentYear}.`;
     } else if (gradYear === 0) {
-      failureReason = 'Could not detect your study period, batch, session, or validity date on this ID.';
+      failureReason = 'Could not detect your study period, session, batch, or validity date on this ID.';
     }
-
-    const studyPeriod = (parsed.studyPeriod || '').trim().slice(0, 60) || (gradYear ? `Expected ${gradYear}` : '');
 
     const verificationToken =
       verified && matchedUni
@@ -490,11 +597,11 @@ Current year is ${currentYear}. Be fast, accurate, and forgiving of camera angle
               normalizedStudentId,
               rawStudentId: rawStudentId || normalizedStudentId,
               university: matchedUni.name,
-              department: (parsed.department || '').trim().slice(0, 100),
+              department: programText,
               studyPeriod,
               graduationYear: gradYear,
               verified: true,
-              exp: Date.now() + 20 * 60_000, // 20 min to finish setting nickname
+              exp: Date.now() + 30 * 60_000, // 30 min window to enter
             },
             sessionSecret
           )
@@ -505,14 +612,15 @@ Current year is ${currentYear}. Be fast, accurate, and forgiving of camera angle
       body: {
         verified,
         isStudentIdCard: parsed.isStudentIdCard,
-        studentName: (parsed.studentName || '').trim().slice(0, 80),
+        studentName,
         rawStudentId: rawStudentId || normalizedStudentId,
         normalizedStudentId,
         detectedUniversityName: parsed.universityName || '',
         matchedUniversity: matchedUni,
         studentIdMasked: maskStudentId(normalizedStudentId || rawStudentId),
         hasStudentId,
-        department: (parsed.department || '').trim().slice(0, 100),
+        department: programText,
+        program: programText,
         studyPeriod,
         graduationYear: gradYear,
         validThroughLabel: studyPeriod,
@@ -522,10 +630,12 @@ Current year is ${currentYear}. Be fast, accurate, and forgiving of camera angle
           matchedUni ? 'University matched' : '',
           hasStudentId ? 'Student ID read' : '',
           isCurrentStudent ? 'Active study period' : '',
+          programText ? 'Program read' : '',
         ].filter(Boolean),
         failureReason,
         privacyNote: 'Your face and raw ID photo were never stored.',
         verificationToken,
+        scanDurationMs: Date.now() - startedAt,
       },
     };
   } catch (err) {

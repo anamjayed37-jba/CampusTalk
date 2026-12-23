@@ -12,7 +12,7 @@ import {
   ArrowRight,
   RefreshCw,
 } from 'lucide-react';
-import { api, compressImageForScan } from '../lib/api';
+import { api, ApiError, compressImageForScan, enhanceCanvasForScan } from '../lib/api';
 import { checkSlang } from '../shared/slangFilter';
 import { DEPARTMENTS } from '../shared/universities';
 import type { PublicProfile, SessionInfo, VerificationResult } from '../types';
@@ -35,6 +35,7 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
   const [imageDataUrl, setImageDataUrl] = useState<string | null>(null);
   const [imageMime, setImageMime] = useState<string>('image/jpeg');
   const [cameraActive, setCameraActive] = useState(false);
+  const [cameraLoading, setCameraLoading] = useState(false);
   const [cameraError, setCameraError] = useState('');
   const [verifying, setVerifying] = useState(false);
   const [verifyError, setVerifyError] = useState('');
@@ -49,6 +50,18 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
   const [entering, setEntering] = useState(false);
   const [enterError, setEnterError] = useState('');
 
+  const stopCamera = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setCameraActive(false);
+    setCameraLoading(false);
+  };
+
   useEffect(() => {
     const mobileQuery =
       /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
@@ -59,38 +72,60 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
     };
   }, []);
 
-  const stopCamera = () => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
+  // Reliably bind active MediaStream as soon as the <video> element mounts (fixes first-tap blank camera bug)
+  useEffect(() => {
+    if (!cameraActive || !streamRef.current) return;
+    const video = videoRef.current;
+    if (!video) return;
+
+    const stream = streamRef.current;
+    if (video.srcObject !== stream) {
+      video.srcObject = stream;
     }
-    setCameraActive(false);
-  };
+    video.play().catch(() => {
+      // Some mobile browsers trigger play on loadedmetadata
+    });
+  }, [cameraActive]);
 
   const startCamera = async () => {
     setCameraError('');
     setVerifyError('');
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setCameraError(
+        'Camera access is unavailable in this browser. Tap "Upload Any Photo" to scan your Student ID.'
+      );
+      return;
+    }
+
+    stopCamera();
+    setCameraLoading(true);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: 'environment' },
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-        },
-        audio: false,
-      });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+          audio: false,
+        });
+      } catch {
+        // Fallback for laptops/devices that reject rear-camera constraints
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: true,
+          audio: false,
+        });
+      }
       streamRef.current = stream;
       setCameraActive(true);
-      requestAnimationFrame(() => {
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          videoRef.current.play().catch(() => {});
-        }
-      });
     } catch {
       setCameraError(
         'Camera permission was denied or unavailable. Tap "Upload Any Photo" to pick a photo from your device.'
       );
+    } finally {
+      setCameraLoading(false);
     }
   };
 
@@ -98,33 +133,24 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
     setVerifying(true);
     setVerifyError('');
     try {
-      const resp = await fetch('/api/verify-id', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ imageBase64: dataUrl, mimeType }),
-      });
-      const contentType = resp.headers.get('content-type') || '';
-      if (!contentType.includes('application/json')) {
-        setVerifyError('Verification service returned an unexpected response. Please try again.');
-        return;
-      }
-      const data = (await resp.json()) as VerificationResult & { error?: string };
-      if (!resp.ok) {
-        setVerifyError(data.error || 'Could not scan this photo. Please try again.');
-        return;
-      }
+      const data = await api.verifyStudentId(dataUrl, mimeType);
       setResult(data);
       if (data.verified && data.matchedUniversity && data.verificationToken) {
-        setDepartment(data.department || '');
+        setDepartment(data.program || data.department || '');
+        setEnterError('');
         setStep(2);
       } else {
         setVerifyError(
           data.failureReason ||
-            'Could not confirm this as an active Bangladesh student ID. Try a brighter photo showing your university, ID number, and study period.'
+            'Could not confirm this as an active Bangladesh student ID. Try a brighter photo showing your university, program, ID number, and study period (English or Bangla).'
         );
       }
-    } catch {
-      setVerifyError('Network error while scanning your ID. Check your connection and try again.');
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setVerifyError(err.message || 'Could not scan this photo. Please try again.');
+      } else {
+        setVerifyError('Network error while scanning your ID. Check your connection and try again.');
+      }
     } finally {
       setVerifying(false);
     }
@@ -133,10 +159,10 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
   const captureFromCamera = async () => {
     const video = videoRef.current;
     if (!video || !video.videoWidth) {
-      setCameraError('Camera is warming up — wait a second and tap again.');
+      setCameraError('Camera is warming up — wait a second and tap Capture again.');
       return;
     }
-    const maxDim = 1024;
+    const maxDim = 800;
     let w = video.videoWidth;
     let h = video.videoHeight;
     if (w > maxDim || h > maxDim) {
@@ -151,10 +177,11 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
     const canvas = document.createElement('canvas');
     canvas.width = w;
     canvas.height = h;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return;
     ctx.drawImage(video, 0, 0, w, h);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+    enhanceCanvasForScan(canvas);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.74);
     setImageDataUrl(dataUrl);
     setImageMime('image/jpeg');
     setResult(null);
@@ -203,15 +230,17 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
 
     setEntering(true);
     try {
+      const chosenProgram = department.trim() || result.program || result.department || 'Other';
       const data = await api.enterWithStudentId({
         verificationToken: result.verificationToken,
         nickname: cleanNick,
-        department: department.trim() || result.department || 'Other',
+        department: chosenProgram,
+        program: chosenProgram,
       });
       setImageDataUrl(null);
       onEntered(data.profile, data.sessionInfo);
     } catch (err) {
-      setEnterError((err as Error)?.message || 'Could not enter CampusTalk right now.');
+      setEnterError((err as Error)?.message || 'Could not enter CampusTalk right now. Please try scanning again.');
     } finally {
       setEntering(false);
     }
@@ -297,13 +326,20 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
                 <button
                   type="button"
                   onClick={startCamera}
-                  className="py-8 px-5 rounded-2xl border-2 border-dashed border-[#9278ff]/55 bg-[#9278ff]/[0.1] hover:bg-[#9278ff]/[0.16] transition-colors flex flex-col items-center justify-center text-center cursor-pointer"
+                  disabled={cameraLoading}
+                  className="py-8 px-5 rounded-2xl border-2 border-dashed border-[#9278ff]/55 bg-[#9278ff]/[0.1] hover:bg-[#9278ff]/[0.16] transition-colors flex flex-col items-center justify-center text-center cursor-pointer disabled:opacity-60"
                 >
                   <div className="w-14 h-14 rounded-2xl bg-[#9278ff]/25 text-[#d7cbff] flex items-center justify-center mb-3">
-                    <Camera className="w-7 h-7" />
+                    {cameraLoading ? (
+                      <Loader2 className="w-7 h-7 animate-spin" />
+                    ) : (
+                      <Camera className="w-7 h-7" />
+                    )}
                   </div>
-                  <div className="text-base font-bold text-white">Open Camera</div>
-                  <div className="text-xs text-[#b3bfd8] mt-1">Instant auto-scan on capture</div>
+                  <div className="text-base font-bold text-white">
+                    {cameraLoading ? 'Opening Camera…' : 'Open Camera'}
+                  </div>
+                  <div className="text-xs text-[#b3bfd8] mt-1">English & Bangla ID cards supported</div>
                 </button>
 
                 <button
@@ -324,10 +360,19 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
               <div className="mt-4 space-y-3">
                 <div className="relative rounded-2xl overflow-hidden bg-black border border-white/15">
                   <video
-                    ref={videoRef}
+                    ref={(el) => {
+                      videoRef.current = el;
+                      if (el && streamRef.current && el.srcObject !== streamRef.current) {
+                        el.srcObject = streamRef.current;
+                        el.play().catch(() => {});
+                      }
+                    }}
                     autoPlay
                     playsInline
                     muted
+                    onLoadedMetadata={(e) => {
+                      e.currentTarget.play().catch(() => {});
+                    }}
                     className="w-full h-[56vw] max-h-[360px] object-cover"
                   />
                   <div className="absolute inset-4 sm:inset-8 border-2 border-[#6ee7c2]/80 rounded-2xl pointer-events-none" />
@@ -420,9 +465,10 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
             {result && !result.verified && (
               <div className="mt-4 p-4 rounded-2xl bg-white/[0.04] border border-white/10 text-sm text-[#c6d0e8] space-y-1">
                 <div>Name: <b className="text-white">{result.studentName || 'Not detected'}</b></div>
-                <div>Student ID: <b className="text-white">{result.rawStudentId || 'Not detected'}</b></div>
+                <div>Program: <b className="text-white">{result.program || result.department || 'Not detected'}</b></div>
                 <div>University: <b className="text-white">{result.detectedUniversityName || 'Not detected'}</b></div>
-                <div>Study period: <b className="text-white">{result.studyPeriod || result.graduationYear || 'Not detected'}</b></div>
+                <div>Student ID: <b className="text-white">{result.rawStudentId || 'Not detected'}</b></div>
+                <div>Validity / Study period: <b className="text-white">{result.studyPeriod || result.graduationYear || 'Not detected'}</b></div>
               </div>
             )}
           </div>
@@ -447,6 +493,20 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/10">
+                <div className="text-xs text-[#a8b2ca]">Name</div>
+                <div className="text-sm sm:text-[15px] font-bold text-white mt-1">
+                  {result.studentName || 'Verified Student'}
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/10">
+                <div className="text-xs text-[#a8b2ca]">Student ID</div>
+                <div className="text-sm sm:text-[15px] font-bold text-white mt-1 tabular-nums">
+                  {result.rawStudentId || result.studentIdMasked}
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/10 sm:col-span-2">
                 <div className="text-xs text-[#a8b2ca]">University</div>
                 <div className="text-sm sm:text-[15px] font-bold text-white mt-1">
                   {result.matchedUniversity?.name || result.detectedUniversityName}
@@ -454,7 +514,14 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
               </div>
 
               <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/10">
-                <div className="text-xs text-[#a8b2ca]">Study Period</div>
+                <div className="text-xs text-[#a8b2ca]">Program</div>
+                <div className="text-sm sm:text-[15px] font-bold text-white mt-1">
+                  {result.program || result.department || 'Not specified'}
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/10">
+                <div className="text-xs text-[#a8b2ca]">Validity / Study Period</div>
                 <div className="text-sm sm:text-[15px] font-bold text-white mt-1 tabular-nums">
                   {result.studyPeriod || `Expected ${result.graduationYear}`}
                 </div>
@@ -501,9 +568,21 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
             </div>
 
             {enterError && (
-              <div className="p-3.5 rounded-xl bg-[#ff8eb2]/10 border border-[#ff8eb2]/30 text-sm text-[#ffc4d6] flex items-start gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{enterError}</span>
+              <div className="p-3.5 rounded-xl bg-[#ff8eb2]/10 border border-[#ff8eb2]/30 text-sm text-[#ffc4d6] flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{enterError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEnterError('');
+                    setStep(1);
+                  }}
+                  className="text-xs font-bold text-white underline underline-offset-2 shrink-0 cursor-pointer"
+                >
+                  Scan again
+                </button>
               </div>
             )}
 

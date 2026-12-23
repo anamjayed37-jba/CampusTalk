@@ -8,6 +8,7 @@ import type {
   FriendRequest,
   PublicProfile,
   SessionInfo,
+  VerificationResult,
 } from '../types';
 
 // Keep session token strictly in JS memory; the browser holds the HttpOnly session cookie.
@@ -73,6 +74,12 @@ export interface SocialSnapshot {
 
 export const api = {
   // Passwordless Student ID entry & browser-scoped session
+  async verifyStudentId(imageBase64: string, mimeType: string): Promise<VerificationResult> {
+    return apiRequest<VerificationResult>('/api/verify-id', {
+      method: 'POST',
+      body: JSON.stringify({ imageBase64, mimeType }),
+    });
+  },
   async getMe(): Promise<SessionResponse> {
     const data = await apiRequest<SessionResponse>('/api/auth/me');
     setSessionToken(data.sessionToken);
@@ -82,6 +89,7 @@ export const api = {
     verificationToken: string;
     nickname: string;
     department?: string;
+    program?: string;
   }): Promise<SessionResponse> {
     const data = await apiRequest<SessionResponse>('/api/auth/enter', {
       method: 'POST',
@@ -201,8 +209,106 @@ export const api = {
 };
 
 /**
+ * Real-time client-side JS mathematical enhancement for crisp English & Bangla ID cards:
+ * - Percentile luminance auto-contrast stretching (lifts dark cards, sharpens ink)
+ * - Fast 3x3 unsharp kernel boosting text edges (helps Bangla conjuncts & small digits)
+ * - Returns enhanced image stats (brightness, contrast)
+ */
+export function enhanceCanvasForScan(canvas: HTMLCanvasElement): {
+  brightness: number;
+  contrast: number;
+} {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return { brightness: 128, contrast: 64 };
+  const { width, height } = canvas;
+  if (width < 8 || height < 8) return { brightness: 128, contrast: 64 };
+
+  const imgData = ctx.getImageData(0, 0, width, height);
+  const data = imgData.data;
+  const totalPixels = width * height;
+
+  // 1) Fast luminance histogram (sampled every 2nd pixel for <6ms execution)
+  const hist = new Uint32Array(256);
+  let sumY = 0;
+  let count = 0;
+  for (let i = 0; i < data.length; i += 8) {
+    const y = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
+    hist[y] += 1;
+    sumY += y;
+    count += 1;
+  }
+  const avgBrightness = count > 0 ? sumY / count : 128;
+
+  // Compute 2nd and 98th percentile luminance floors/ceilings
+  const lowTarget = Math.floor(count * 0.02);
+  const highTarget = Math.floor(count * 0.98);
+  let acc = 0;
+  let pLow = 0;
+  let pHigh = 255;
+  for (let v = 0; v < 256; v++) {
+    acc += hist[v];
+    if (acc >= lowTarget) {
+      pLow = v;
+      break;
+    }
+  }
+  acc = 0;
+  for (let v = 0; v < 256; v++) {
+    acc += hist[v];
+    if (acc >= highTarget) {
+      pHigh = v;
+      break;
+    }
+  }
+
+  const range = Math.max(24, pHigh - pLow);
+  // Precompute 256-entry LUT (60% contrast stretch + gentle gamma lift for dim photos)
+  const gamma = avgBrightness < 95 ? 0.86 : 1.0;
+  const lut = new Uint8ClampedArray(256);
+  for (let v = 0; v < 256; v++) {
+    const stretched = Math.max(0, Math.min(255, ((v - pLow) * 255) / range));
+    const blended = v * 0.4 + stretched * 0.6;
+    lut[v] = gamma === 1.0 ? blended : Math.pow(blended / 255, gamma) * 255;
+  }
+
+  // Apply LUT
+  for (let i = 0; i < data.length; i += 4) {
+    data[i] = lut[data[i]];
+    data[i + 1] = lut[data[i + 1]];
+    data[i + 2] = lut[data[i + 2]];
+  }
+
+  // 2) Fast 3x3 unsharp text-edge enhancement (lightweight copy only for <= 800px)
+  if (totalPixels <= 820 * 820) {
+    const src = new Uint8ClampedArray(data);
+    const rowStride = width * 4;
+    for (let y = 1; y < height - 1; y++) {
+      const row = y * rowStride;
+      for (let x = 1; x < width - 1; x++) {
+        const idx = row + x * 4;
+        // Sharpen R, G, B gently with integer cross kernel (k = 0.25)
+        for (let c = 0; c < 3; c++) {
+          const center = src[idx + c];
+          const avgNeighbors =
+            (src[idx + c - 4] +
+              src[idx + c + 4] +
+              src[idx + c - rowStride] +
+              src[idx + c + rowStride]) >>
+            2;
+          const sharpened = center + ((center - avgNeighbors) >> 2);
+          data[idx + c] = sharpened < 0 ? 0 : sharpened > 255 ? 255 : sharpened;
+        }
+      }
+    }
+  }
+
+  ctx.putImageData(imgData, 0, 0);
+  return { brightness: Math.round(avgBrightness), contrast: range };
+}
+
+/**
  * Helper to quickly optimize any photo (camera or gallery) client-side before sending
- * for ultra-fast Student ID scanning. Supports any image format the browser can decode.
+ * for ultra-fast Student ID scanning (~1-3s). Supports any image format the browser can decode.
  */
 export async function compressImageForScan(file: Blob | File | string): Promise<{ dataUrl: string; mimeType: string }> {
   const loadImage = (src: string) =>
@@ -221,7 +327,8 @@ export async function compressImageForScan(file: Blob | File | string): Promise<
         : ((objectUrl = URL.createObjectURL(file)), objectUrl);
     const img = await loadImage(src);
 
-    const maxDim = 1024;
+    // 800px max edge cuts upload & vision tokens dramatically while keeping English & Bangla text crisp
+    const maxDim = 800;
     let w = img.naturalWidth || img.width;
     let h = img.naturalHeight || img.height;
     if (w > maxDim || h > maxDim) {
@@ -237,10 +344,11 @@ export async function compressImageForScan(file: Blob | File | string): Promise<
     const canvas = document.createElement('canvas');
     canvas.width = w;
     canvas.height = h;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) throw new Error('Canvas unavailable');
     ctx.drawImage(img, 0, 0, w, h);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+    enhanceCanvasForScan(canvas);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.74);
     return { dataUrl, mimeType: 'image/jpeg' };
   } catch {
     if (typeof file === 'string') {

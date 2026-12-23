@@ -11,6 +11,7 @@ export interface VerificationResult {
   studentIdMasked: string;
   hasStudentId: boolean;
   department: string;
+  program?: string;
   studyPeriod: string;
   graduationYear: number;
   validThroughLabel: string;
@@ -20,6 +21,7 @@ export interface VerificationResult {
   failureReason: string;
   privacyNote: string;
   verificationToken?: string;
+  scanDurationMs?: number;
 }
 
 export interface PublicProfile {
