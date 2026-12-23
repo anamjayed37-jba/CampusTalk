@@ -940,7 +940,7 @@ export class FirestoreRealtimeClient {
     const showInt = mode === 'interest' ? true : Boolean(this.profile.showInterestsInGlobal);
     const allInterests = Array.from(
       new Set([...(this.profile.interests || []), ...(this.profile.customInterests || [])])
-    ).slice(0, 40);
+    ).slice(0, 8);
 
     const myQueueDoc: Record<string, unknown> = {
       uid: this.profile.uid,

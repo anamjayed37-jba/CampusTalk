@@ -127,7 +127,7 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
       if (sharedInterest) parts.push(`Shared: ${sharedInterest}`);
       return parts.join(' · ') || 'Same university match';
     }
-    // Global Chat: strictly respect privacy flags!
+    // Stranger Chat: strictly respect privacy flags!
     const parts: string[] = [];
     if (partner?.showUniversity && partner.university) {
       parts.push(partner.university);
@@ -253,7 +253,7 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
             <p className="text-sm text-[#a8b2ca] max-w-sm mb-3 leading-relaxed">
               {mode === 'interest'
                 ? 'Waiting for another student from your university with matching interests. This keeps searching automatically until a pair is available.'
-                : 'Waiting for another verified student to join Global Chat. This keeps searching automatically until paired.'}
+                : 'Waiting for another verified student to join Stranger Chat. This keeps searching automatically until paired.'}
             </p>
             <div className="text-xs text-[#b7a7ff] tabular-nums mb-6">
               {presence.waitingCount} waiting · {presence.onlineCount} online right now
@@ -335,7 +335,7 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
               (mode === 'global' && partner.showInterests && partner.interests.length > 0)) && (
               <div className="px-5 py-2.5 bg-white/[0.02] border-b border-white/10 flex flex-wrap items-center gap-1.5 text-[11px]">
                 <span className="text-[#a8b2ca] mr-1">Interests:</span>
-                {partner.interests.slice(0, 6).map((tag) => (
+                {partner.interests.slice(0, 8).map((tag) => (
                   <span key={tag} className="px-2.5 py-0.5 rounded-full bg-[#9278ff]/15 text-[#d5caff] border border-[#9278ff]/25">
                     {tag}
                   </span>

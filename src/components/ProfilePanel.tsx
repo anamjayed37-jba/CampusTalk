@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import { INTEREST_GROUPS, MAX_CUSTOM_INTERESTS } from '../shared/interests';
+import { INTEREST_GROUPS, MAX_TOTAL_INTERESTS } from '../shared/interests';
 import { DEPARTMENTS, UNIVERSITY_DIRECTORY } from '../shared/universities';
 import { checkSlang } from '../shared/slangFilter';
 import type { PublicProfile, SessionInfo } from '../types';
@@ -33,8 +33,12 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
   const [university, setUniversity] = useState(profile.university);
   const [department, setDepartment] = useState(profile.department);
   const [bio, setBio] = useState(profile.bio);
-  const [interests, setInterests] = useState<string[]>(profile.interests || []);
-  const [customInterests, setCustomInterests] = useState<string[]>(profile.customInterests || []);
+  const initialCustom = (profile.customInterests || []).slice(0, MAX_TOTAL_INTERESTS);
+  const initialPresets = (profile.interests || [])
+    .filter((tag) => !initialCustom.some((c) => c.toLowerCase() === tag.toLowerCase()))
+    .slice(0, Math.max(0, MAX_TOTAL_INTERESTS - initialCustom.length));
+  const [interests, setInterests] = useState<string[]>(initialPresets);
+  const [customInterests, setCustomInterests] = useState<string[]>(initialCustom);
   const [showUniversityInGlobal, setShowUniversityInGlobal] = useState<boolean>(
     Boolean(profile.showUniversityInGlobal)
   );
@@ -49,11 +53,25 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
   const [confirmReset, setConfirmReset] = useState(false);
   const [resetting, setResetting] = useState(false);
 
+  const totalSelected = interests.length + customInterests.length;
+  const atInterestLimit = totalSelected >= MAX_TOTAL_INTERESTS;
+
   const togglePreset = (tag: string) => {
     setSavedNotice(false);
-    setInterests((prev) =>
-      prev.includes(tag) ? prev.filter((item) => item !== tag) : prev.length < 40 ? [...prev, tag] : prev
-    );
+    setCustomError('');
+    setInterests((prev) => {
+      if (prev.includes(tag)) {
+        return prev.filter((item) => item !== tag);
+      }
+      if (prev.length + customInterests.length >= MAX_TOTAL_INTERESTS) {
+        setCustomError(`You can select up to ${MAX_TOTAL_INTERESTS} interests total (preset + custom combined).`);
+        return prev;
+      }
+      if (customInterests.some((c) => c.toLowerCase() === tag.toLowerCase())) {
+        return prev;
+      }
+      return [...prev, tag];
+    });
   };
 
   const addCustomTag = () => {
@@ -69,8 +87,8 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
 
     const next = [...customInterests];
     for (const p of pieces) {
-      if (next.length >= MAX_CUSTOM_INTERESTS) {
-        setCustomError(`You can add up to ${MAX_CUSTOM_INTERESTS} custom hobbies.`);
+      if (interests.length + next.length >= MAX_TOTAL_INTERESTS) {
+        setCustomError(`You can select up to ${MAX_TOTAL_INTERESTS} interests total (preset + custom combined).`);
         break;
       }
       const check = checkSlang(p);
@@ -79,7 +97,9 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
         return;
       }
       const clean = p.slice(0, 32);
-      if (!next.some((x) => x.toLowerCase() === clean.toLowerCase())) {
+      const existsInCustom = next.some((x) => x.toLowerCase() === clean.toLowerCase());
+      const existsInPreset = interests.some((x) => x.toLowerCase() === clean.toLowerCase());
+      if (!existsInCustom && !existsInPreset) {
         next.push(clean);
       }
     }
@@ -112,13 +132,15 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
 
     setSaving(true);
     try {
+      const clampedCustom = customInterests.slice(0, MAX_TOTAL_INTERESTS);
+      const clampedPresets = interests.slice(0, Math.max(0, MAX_TOTAL_INTERESTS - clampedCustom.length));
       const data = await api.updateProfile({
         nickname: cleanNick,
         university: university.slice(0, 120),
         department: department.slice(0, 100),
         bio: bio.trim().slice(0, 280),
-        interests: interests.slice(0, 40),
-        customInterests: customInterests.slice(0, MAX_CUSTOM_INTERESTS),
+        interests: clampedPresets,
+        customInterests: clampedCustom,
         showUniversityInGlobal,
         showInterestsInGlobal,
       });
@@ -250,16 +272,16 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
           </div>
         </div>
 
-        {/* Global Chat Privacy Controls */}
+        {/* Stranger Chat Privacy Controls */}
         <div className="ct-card rounded-3xl p-5 sm:p-7 space-y-4">
           <div className="flex items-start gap-3">
             <div className="w-10 h-10 rounded-xl bg-[#54b8ff]/15 border border-[#54b8ff]/30 text-[#9ad9ff] flex items-center justify-center shrink-0">
               <Eye className="w-5 h-5" />
             </div>
             <div>
-              <h2 className="font-display font-bold text-lg text-white">Global Chat Privacy</h2>
+              <h2 className="font-display font-bold text-lg text-white">Stranger Chat Privacy</h2>
               <p className="text-xs sm:text-sm text-[#a8b2ca] mt-0.5 leading-relaxed">
-                In Global Chat, only your anonymous nickname is visible by default. Toggle either option if you want partners to see more.
+                In Stranger Chat, only your anonymous nickname is visible by default. Toggle either option if you want partners to see more.
               </p>
             </div>
           </div>
@@ -277,10 +299,10 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
               />
               <div>
                 <div className="text-sm sm:text-[15px] font-bold text-white">
-                  Show my university in Global Chat
+                  Show my university in Stranger Chat
                 </div>
                 <p className="text-xs sm:text-sm text-[#a8b2ca] mt-0.5">
-                  When unchecked, strangers in Global Chat won’t see your university.
+                  When unchecked, strangers in Stranger Chat won’t see your university.
                 </p>
               </div>
             </label>
@@ -297,10 +319,10 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
               />
               <div>
                 <div className="text-sm sm:text-[15px] font-bold text-white">
-                  Show my interests in Global Chat
+                  Show my interests in Stranger Chat
                 </div>
                 <p className="text-xs sm:text-sm text-[#a8b2ca] mt-0.5">
-                  When unchecked, your hobbies remain hidden during Global Chat sessions.
+                  When unchecked, your hobbies remain hidden during Stranger Chat sessions.
                 </p>
               </div>
             </label>
@@ -313,17 +335,23 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
             <div>
               <h2 className="font-display font-bold text-lg text-white">Hobbies & Interests</h2>
               <p className="text-xs sm:text-sm text-[#a8b2ca] mt-0.5">
-                Tap hobbies to highlight what you love talking about.
+                Pick up to {MAX_TOTAL_INTERESTS} interests total — combining presets and your own custom hobbies.
               </p>
             </div>
-            <span className="text-xs font-bold text-[#c8baff] tabular-nums">
-              {interests.length} selected · {customInterests.length}/{MAX_CUSTOM_INTERESTS} custom
+            <span
+              className={`text-xs font-bold tabular-nums px-3 py-1 rounded-full border ${
+                atInterestLimit
+                  ? 'bg-[#ff8eb2]/15 border-[#ff8eb2]/40 text-[#ffc4d6]'
+                  : 'bg-[#9278ff]/15 border-[#9278ff]/35 text-[#d7cbff]'
+              }`}
+            >
+              {totalSelected} / {MAX_TOTAL_INTERESTS} selected
             </span>
           </div>
 
           <div className="p-4 rounded-2xl bg-white/[0.03] border border-white/10 space-y-3">
             <label className="block text-sm font-bold text-[#dce3f5]">
-              Add your own custom hobbies (max {MAX_CUSTOM_INTERESTS})
+              Add your own custom hobby ({MAX_TOTAL_INTERESTS - totalSelected} slot{MAX_TOTAL_INTERESTS - totalSelected === 1 ? '' : 's'} left)
             </label>
             <div className="flex gap-2">
               <input
@@ -340,15 +368,19 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
                   }
                 }}
                 maxLength={40}
-                disabled={customInterests.length >= MAX_CUSTOM_INTERESTS}
-                placeholder="e.g. Stargazing, Lo-fi beats"
+                disabled={atInterestLimit}
+                placeholder={
+                  atInterestLimit
+                    ? `Limit reached (${MAX_TOTAL_INTERESTS}/${MAX_TOTAL_INTERESTS}). Remove one to add another.`
+                    : 'e.g. Stargazing, Lo-fi beats'
+                }
                 className="flex-1 min-w-0 rounded-xl bg-[#070d1d] border border-white/15 px-4 py-2.5 text-base text-white placeholder-[#74809c] focus:outline-none focus:border-[#9278ff] disabled:opacity-50"
               />
               <button
                 type="button"
                 onClick={addCustomTag}
-                disabled={customInterests.length >= MAX_CUSTOM_INTERESTS || !customInput.trim()}
-                className="ct-btn-primary inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-sm font-bold cursor-pointer shrink-0"
+                disabled={atInterestLimit || !customInput.trim()}
+                className="ct-btn-primary inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-sm font-bold cursor-pointer shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <Plus className="w-4 h-4" />
                 <span>Add</span>
@@ -386,15 +418,19 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
                 <div className="flex flex-wrap gap-2">
                   {tags.map((tag) => {
                     const active = interests.includes(tag);
+                    const disabled = !active && atInterestLimit;
                     return (
                       <button
                         key={tag}
                         type="button"
                         onClick={() => togglePreset(tag)}
-                        className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs sm:text-sm font-semibold border transition-all cursor-pointer ${
+                        disabled={disabled}
+                        className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs sm:text-sm font-semibold border transition-all ${
                           active
-                            ? 'bg-gradient-to-r from-[#9278ff] to-[#627eff] border-[#b9aaff] text-white shadow-[0_4px_18px_rgba(146,120,255,0.35)]'
-                            : 'bg-white/[0.05] border-white/14 text-[#dbe2f5] hover:border-[#9278ff]/60 hover:bg-white/[0.09]'
+                            ? 'bg-gradient-to-r from-[#9278ff] to-[#627eff] border-[#b9aaff] text-white shadow-[0_4px_18px_rgba(146,120,255,0.35)] cursor-pointer'
+                            : disabled
+                            ? 'bg-white/[0.02] border-white/8 text-[#64718f] opacity-50 cursor-not-allowed'
+                            : 'bg-white/[0.05] border-white/14 text-[#dbe2f5] hover:border-[#9278ff]/60 hover:bg-white/[0.09] cursor-pointer'
                         }`}
                       >
                         {active && <Check className="w-3.5 h-3.5" />}

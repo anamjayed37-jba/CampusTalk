@@ -9,12 +9,15 @@ import {
   orderBy,
   query,
   serverTimestamp,
+  setDoc,
 } from 'firebase/firestore';
 import { db } from './firebase';
 import { checkSlang } from '../shared/slangFilter';
 import type { ForumMessage } from '../types';
 
 export const FIRESTORE_FORUM_TTL_MS = 24 * 60 * 60 * 1000;
+export const FORUM_BAN_DURATION_MS = 60 * 60 * 1000; // 1 hour forum-specific ban
+const INTERNAL_REPORT_DELETE_THRESHOLD = 5;
 export const MAX_FORUM_GIF_FIRESTORE_BYTES = 650 * 1024; // 650 KB binary -> fits comfortably inside Firestore 1 MiB doc limit
 
 function isValidGifDataUrl(dataUrl: string): boolean {
@@ -193,3 +196,86 @@ export async function fetchGlobalForumRecentCount(slug: string): Promise<{
   });
   return { count, lastActivityAt };
 }
+
+export async function reportForumMessage(params: {
+  slug: string;
+  messageId: string;
+  targetUid: string;
+  reporterUid: string;
+}): Promise<{ removed: boolean }> {
+  const { slug, messageId, targetUid, reporterUid } = params;
+  if (!slug || !messageId || !targetUid || !reporterUid || targetUid === reporterUid) {
+    return { removed: false };
+  }
+
+  const now = Date.now();
+  const reportRef = doc(db, 'liveForums', slug, 'messages', messageId, 'reports', reporterUid);
+  await setDoc(reportRef, {
+    messageId,
+    targetUid,
+    reporterUid,
+    createdAtMs: now,
+    createdAt: serverTimestamp(),
+  });
+
+  const reportsSnap = await getDocs(
+    query(collection(db, 'liveForums', slug, 'messages', messageId, 'reports'), limit(10))
+  );
+  const distinctReporters = new Set<string>();
+  reportsSnap.docs.forEach((d) => {
+    const rid = String(d.data().reporterUid || d.id);
+    if (rid) distinctReporters.add(rid);
+  });
+
+  if (distinctReporters.size >= INTERNAL_REPORT_DELETE_THRESHOLD) {
+    try {
+      await setDoc(doc(db, 'liveForums', slug, 'bans', targetUid), {
+        uid: targetUid,
+        slug,
+        bannedUntilMs: now + FORUM_BAN_DURATION_MS,
+        createdAt: serverTimestamp(),
+      });
+    } catch (err) {
+      console.error('Could not record forum access restriction:', err);
+    }
+    try {
+      await deleteDoc(doc(db, 'liveForums', slug, 'messages', messageId));
+    } catch {
+      // Message may have already been removed concurrently by another report
+    }
+    return { removed: true };
+  }
+
+  return { removed: false };
+}
+
+export function subscribeForumBan(
+  slug: string,
+  uid: string,
+  onBanChange: (bannedUntilMs: number | null) => void
+): () => void {
+  if (!slug || !uid) {
+    onBanChange(null);
+    return () => undefined;
+  }
+  return onSnapshot(
+    doc(db, 'liveForums', slug, 'bans', uid),
+    (snap) => {
+      if (!snap.exists()) {
+        onBanChange(null);
+        return;
+      }
+      const data = snap.data() as Record<string, unknown>;
+      const untilMs = Number(data.bannedUntilMs || 0);
+      if (untilMs > Date.now()) {
+        onBanChange(untilMs);
+      } else {
+        onBanChange(null);
+      }
+    },
+    () => {
+      onBanChange(null);
+    }
+  );
+}
+

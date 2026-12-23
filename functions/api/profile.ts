@@ -112,6 +112,7 @@ export async function onRequestPut(context: CloudflarePagesContext): Promise<Res
     );
   }
 
+  const MAX_TOTAL_INTERESTS = 8;
   const rawCustom = Array.isArray(body.customInterests) ? body.customInterests : existingCustom;
   const customInterests: string[] = [];
   for (const item of rawCustom) {
@@ -127,14 +128,23 @@ export async function onRequestPut(context: CloudflarePagesContext): Promise<Res
     if (!customInterests.some((x) => x.toLowerCase() === clean.toLowerCase())) {
       customInterests.push(clean);
     }
-    if (customInterests.length >= 10) break;
+    if (customInterests.length >= MAX_TOTAL_INTERESTS) break;
   }
 
   const rawInterests = Array.isArray(body.interests) ? body.interests : existingInterests;
-  const interests = rawInterests
-    .filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0)
-    .map((x: string) => x.trim().slice(0, 40))
-    .slice(0, 40);
+  const seenPreset = new Set<string>();
+  const dedupPreset: string[] = [];
+  for (const item of rawInterests) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim().slice(0, 40);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seenPreset.has(key) || customInterests.some((c) => c.toLowerCase() === key)) continue;
+    seenPreset.add(key);
+    dedupPreset.push(clean);
+  }
+  const remainingSlots = Math.max(0, MAX_TOTAL_INTERESTS - customInterests.length);
+  const interests = dedupPreset.slice(0, remainingSlots);
 
   const university = String(body.university ?? existingUniversity).trim().slice(0, 120) || existingUniversity;
   const department = String(body.department ?? existingDepartment).trim().slice(0, 100);

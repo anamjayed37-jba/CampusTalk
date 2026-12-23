@@ -253,6 +253,30 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidLiveForumMessageReport(data, messageId, reporterUid) {
+      return data.keys().hasAll(['messageId', 'targetUid', 'reporterUid', 'createdAtMs', 'createdAt'])
+        && data.keys().hasOnly(['messageId', 'targetUid', 'reporterUid', 'createdAtMs', 'createdAt'])
+        && data.messageId == messageId
+        && data.reporterUid == reporterUid
+        && isValidId(data.messageId)
+        && isValidId(data.targetUid)
+        && isValidId(data.reporterUid)
+        && data.targetUid != data.reporterUid
+        && data.createdAtMs is int
+        && data.createdAt is timestamp;
+    }
+
+    function isValidLiveForumBan(data, slug, userId) {
+      return data.keys().hasAll(['uid', 'slug', 'bannedUntilMs', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'slug', 'bannedUntilMs', 'createdAt'])
+        && data.uid == userId
+        && data.slug == slug
+        && isValidId(data.uid)
+        && isValidId(data.slug)
+        && data.bannedUntilMs is int
+        && data.createdAt is timestamp;
+    }
+
     function isValidLiveFriendRequest(data) {
       return data.keys().hasAll(['fromUid', 'toUid', 'fromNickname', 'fromUniversity', 'toNickname', 'toUniversity', 'sharedInterest', 'status', 'createdAtMs', 'createdAt'])
         && data.keys().hasOnly(['fromUid', 'toUid', 'fromNickname', 'fromUniversity', 'toNickname', 'toUniversity', 'sharedInterest', 'status', 'createdAtMs', 'createdAt'])
@@ -545,6 +569,25 @@ service cloud.firestore {
         && isValidLiveForumMessage(incoming(), slug)
         && incoming().createdAt == request.time;
       allow delete: if isValidId(slug) && isValidId(messageId);
+
+      match /reports/{reporterUid} {
+        allow get, list: if isValidId(slug) && isValidId(messageId);
+        allow create, update: if isValidId(slug)
+          && isValidId(messageId)
+          && isValidId(reporterUid)
+          && isValidLiveForumMessageReport(incoming(), messageId, reporterUid)
+          && incoming().createdAt == request.time;
+        allow delete: if isValidId(slug) && isValidId(messageId) && isValidId(reporterUid);
+      }
+    }
+
+    match /liveForums/{slug}/bans/{userId} {
+      allow get: if isValidId(slug) && isValidId(userId);
+      allow create, update: if isValidId(slug)
+        && isValidId(userId)
+        && isValidLiveForumBan(incoming(), slug, userId)
+        && incoming().createdAt == request.time;
+      allow delete: if isValidId(slug) && isValidId(userId);
     }
 
     // 11. Global Zero-Login Instant Friend Requests (zero PII)

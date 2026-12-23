@@ -1,16 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Ban,
+  Check,
   ChevronLeft,
   Clock,
   EyeOff,
   ImagePlus,
   Loader2,
   MessageSquareText,
+  MoreVertical,
   Search,
   Send,
   ShieldAlert,
   Smile,
   Trash2,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react';
@@ -19,6 +23,8 @@ import {
   deleteGlobalForumMessage,
   fetchGlobalForumRecentCount,
   postGlobalForumMessage,
+  reportForumMessage,
+  subscribeForumBan,
   subscribeGlobalForumMessages,
 } from '../lib/firestoreForums';
 import {
@@ -73,6 +79,11 @@ interface UniversityForumsPanelProps {
   activeSlug: string | null;
   onSelectSlug: (slug: string | null) => void;
   liveEvent: ForumLiveEvent | null;
+  friendUids?: Set<string>;
+  blockedUids?: Set<string>;
+  outgoingRequestUids?: Set<string>;
+  onAddFriend?: (target: { uid: string; label: string; university?: string }) => Promise<void>;
+  onBlockUser?: (targetUid: string, targetLabel: string) => Promise<void>;
 }
 
 type CategoryFilter = 'All' | 'My Campus' | 'Public' | 'Private' | 'Special' | 'International';
@@ -124,6 +135,11 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
   activeSlug,
   onSelectSlug,
   liveEvent,
+  friendUids,
+  blockedUids,
+  outgoingRequestUids,
+  onAddFriend,
+  onBlockUser,
 }) => {
   const [summaries, setSummaries] = useState<Record<string, ForumSummary>>({});
   const [loadingSummaries, setLoadingSummaries] = useState(true);
@@ -142,9 +158,32 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
   const [sending, setSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [warning, setWarning] = useState('');
+  const [statusNotice, setStatusNotice] = useState('');
+  const [bannedUntilMs, setBannedUntilMs] = useState<number | null>(null);
+  const [hiddenMsgIds, setHiddenMsgIds] = useState<Set<string>>(() => new Set());
+  const [selectedProfileMsg, setSelectedProfileMsg] = useState<ForumMessage | null>(null);
+  const [actionSheetMsg, setActionSheetMsg] = useState<ForumMessage | null>(null);
+  const [socialBusy, setSocialBusy] = useState(false);
+  const [locallySentFriendUids, setLocallySentFriendUids] = useState<Set<string>>(() => new Set());
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressStartRef = useRef<{ x: number; y: number } | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+
+  const showTransientNotice = (msg: string) => {
+    setStatusNotice(msg);
+    if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => setStatusNotice(''), 3500);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (longPressTimerRef.current) window.clearTimeout(longPressTimerRef.current);
+      if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+    };
+  }, []);
 
   const myUniversity = useMemo(
     () =>
@@ -249,10 +288,29 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
       }
     );
 
+    const unsubscribeBan = subscribeForumBan(activeSlug, profile.uid, (untilMs) => {
+      setBannedUntilMs(untilMs);
+    });
+
     return () => {
       unsubscribe();
+      unsubscribeBan();
     };
-  }, [activeSlug]);
+  }, [activeSlug, profile.uid]);
+
+  // Automatically restore access when a forum restriction expires
+  useEffect(() => {
+    if (!bannedUntilMs) return;
+    const remaining = bannedUntilMs - Date.now();
+    if (remaining <= 0) {
+      setBannedUntilMs(null);
+      return;
+    }
+    const timer = window.setTimeout(() => setBannedUntilMs(null), Math.min(remaining + 250, 2_147_000_000));
+    return () => window.clearTimeout(timer);
+  }, [bannedUntilMs]);
+
+  const isForumRestricted = Boolean(bannedUntilMs && bannedUntilMs > Date.now());
 
   // Apply real-time WebSocket forum events
   useEffect(() => {
@@ -367,7 +425,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
 
   const handleSend = async (e?: React.FormEvent, quickEmoji?: string) => {
     e?.preventDefault();
-    if (!activeSlug) return;
+    if (!activeSlug || isForumRestricted) return;
     const text = quickEmoji !== undefined ? quickEmoji : draft.trim();
     const media = quickEmoji !== undefined ? undefined : mediaPreview || undefined;
 
@@ -424,6 +482,108 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
     }
   };
 
+  const cancelLongPress = () => {
+    if (longPressTimerRef.current) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressStartRef.current = null;
+  };
+
+  const startLongPress = (msg: ForumMessage, e: React.PointerEvent) => {
+    if (msg.senderUid === profile.uid) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    cancelLongPress();
+    longPressStartRef.current = { x: e.clientX, y: e.clientY };
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressTimerRef.current = null;
+      setActionSheetMsg(msg);
+    }, 500);
+  };
+
+  const moveLongPress = (e: React.PointerEvent) => {
+    if (!longPressStartRef.current || !longPressTimerRef.current) return;
+    const dx = Math.abs(e.clientX - longPressStartRef.current.x);
+    const dy = Math.abs(e.clientY - longPressStartRef.current.y);
+    if (dx > 10 || dy > 10) {
+      cancelLongPress();
+    }
+  };
+
+  const handleAddFriendFromForum = async (msg: ForumMessage) => {
+    if (!onAddFriend || msg.senderUid === profile.uid || socialBusy) return;
+    if (friendUids?.has(msg.senderUid) || blockedUids?.has(msg.senderUid)) return;
+    setSocialBusy(true);
+    setErrorMsg('');
+    try {
+      await onAddFriend({
+        uid: msg.senderUid,
+        label: msg.senderLabel,
+        university: activeUni?.name || '',
+      });
+      setLocallySentFriendUids((prev) => new Set(prev).add(msg.senderUid));
+      setSelectedProfileMsg(null);
+      setActionSheetMsg(null);
+      showTransientNotice(`Friend request sent to ${msg.senderLabel}.`);
+    } catch (err) {
+      setErrorMsg((err as Error)?.message || 'Could not send friend request right now.');
+    } finally {
+      setSocialBusy(false);
+    }
+  };
+
+  const handleBlockOnlyFromForum = async (msg: ForumMessage) => {
+    if (!onBlockUser || msg.senderUid === profile.uid || socialBusy) return;
+    setSocialBusy(true);
+    setErrorMsg('');
+    try {
+      await onBlockUser(msg.senderUid, msg.senderLabel);
+      setHiddenMsgIds((prev) => new Set(prev).add(msg.id));
+      setSelectedProfileMsg(null);
+      setActionSheetMsg(null);
+      showTransientNotice(`${msg.senderLabel} has been blocked.`);
+    } catch (err) {
+      setErrorMsg((err as Error)?.message || 'Could not block user right now.');
+    } finally {
+      setSocialBusy(false);
+    }
+  };
+
+  const handleReportAndBlock = async (msg: ForumMessage) => {
+    if (!activeSlug || msg.senderUid === profile.uid || socialBusy) return;
+    setSocialBusy(true);
+    setErrorMsg('');
+    setHiddenMsgIds((prev) => new Set(prev).add(msg.id));
+    setActionSheetMsg(null);
+    setSelectedProfileMsg(null);
+    try {
+      await Promise.allSettled([
+        reportForumMessage({
+          slug: activeSlug,
+          messageId: msg.id,
+          targetUid: msg.senderUid,
+          reporterUid: profile.uid,
+        }),
+        onBlockUser ? onBlockUser(msg.senderUid, msg.senderLabel) : Promise.resolve(),
+      ]);
+      showTransientNotice('Message reported and user blocked.');
+    } catch {
+      showTransientNotice('Message reported and user blocked.');
+    } finally {
+      setSocialBusy(false);
+    }
+  };
+
+  const visibleMessages = useMemo(
+    () =>
+      messages.filter(
+        (m) =>
+          !hiddenMsgIds.has(m.id) &&
+          (m.senderUid === profile.uid || !blockedUids?.has(m.senderUid))
+      ),
+    [messages, hiddenMsgIds, blockedUids, profile.uid]
+  );
+
   // --- FORUM CHAT VIEW ---
   if (activeUni) {
     return (
@@ -479,194 +639,388 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
             </span>
           </div>
 
-          {/* Messages Stream */}
-          <div className="flex-1 overflow-y-auto ct-scroll px-3.5 sm:px-5 py-4 space-y-3 bg-[#020711]/35 min-h-0">
-            {loadingMsgs ? (
-              <div className="flex flex-col items-center justify-center py-16 gap-2.5 text-[#a8b2ca]">
-                <Loader2 className="w-6 h-6 text-[#9278ff] animate-spin" />
-                <span className="text-sm">Loading campus discussion…</span>
+          {/* Messages Stream OR Neutral Access Restriction */}
+          {isForumRestricted ? (
+            <div className="flex-1 flex flex-col items-center justify-center text-center px-6 py-16 bg-[#020711]/35 min-h-0">
+              <div className="w-14 h-14 rounded-2xl bg-[#ff8eb2]/15 border border-[#ff8eb2]/35 text-[#ff9fbd] flex items-center justify-center mb-4">
+                <Ban className="w-7 h-7" />
               </div>
-            ) : messages.length === 0 ? (
-              <div className="flex flex-col items-center justify-center text-center py-16 px-4 text-[#a8b2ca]">
-                <MessageSquareText className="w-10 h-10 mb-3 opacity-45" />
-                <div className="text-base font-bold text-white">Start the conversation</div>
-                <p className="text-sm mt-1 max-w-sm leading-relaxed">
-                  Share campus updates, ask about courses, or drop a GIF or emoji. Messages here reset every 24 hours.
-                </p>
-              </div>
-            ) : (
-              messages.map((m) => {
-                const mine = m.senderUid === profile.uid;
-                return (
-                  <div
-                    key={m.id}
-                    className={`flex flex-col ${mine ? 'items-end' : 'items-start'}`}
-                  >
-                    <div className="flex items-center gap-2 mb-1 px-1">
-                      <span className="text-xs font-bold text-[#b9c6e4]">
-                        {mine ? 'You' : m.senderLabel}
-                      </span>
-                      <span className="text-[11px] text-[#7f8ba8] tabular-nums">
-                        {formatRelativeTime(m.createdAt)}
-                      </span>
-                    </div>
-                    <div className={`flex items-end gap-1.5 max-w-[88%] sm:max-w-[75%] ${mine ? 'flex-row-reverse' : 'flex-row'}`}>
-                      <div
-                        className={`rounded-2xl overflow-hidden break-words ${
-                          mine
-                            ? 'bg-gradient-to-r from-[#7766d9] to-[#536fce] text-white rounded-br-sm'
-                            : 'bg-[#223052] text-[#f3f5ff] rounded-bl-sm'
-                        } ${m.text ? 'px-4 py-2.5' : 'p-1.5'}`}
-                      >
-                        {m.mediaUrl && (
-                          <img
-                            src={m.mediaUrl}
-                            alt="Forum GIF"
-                            loading="lazy"
-                            className={`max-w-[220px] sm:max-w-[260px] max-h-[240px] w-auto h-auto rounded-xl object-contain block ${
-                              m.text ? 'mb-2' : ''
-                            }`}
-                          />
-                        )}
-                        {m.text && (
-                          <div className="text-[15px] leading-relaxed whitespace-pre-wrap">
-                            {m.text}
-                          </div>
-                        )}
-                      </div>
-                      {mine && (
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteMessage(m.id)}
-                          aria-label="Delete message"
-                          title="Delete message"
-                          className="p-1.5 rounded-lg text-[#95a4c6] hover:text-[#ff8eb2] hover:bg-[#ff8eb2]/12 transition-colors cursor-pointer shrink-0"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })
-            )}
-            <div ref={endRef} />
-          </div>
-
-          {/* Warnings / Errors */}
-          {(draftCheck.blocked || warning || errorMsg) && (
-            <div className="px-4 py-2 bg-[#ff8eb2]/12 border-t border-[#ff8eb2]/30 flex items-center gap-2 text-xs sm:text-sm text-[#ffc4d6] shrink-0">
-              <ShieldAlert className="w-4 h-4 shrink-0" />
-              <span>{draftCheck.reason || warning || errorMsg}</span>
-            </div>
-          )}
-
-          {/* Selected GIF/Sticker Preview */}
-          {mediaPreview && (
-            <div className="px-4 py-2.5 bg-[#0b1326] border-t border-white/10 flex items-center justify-between gap-3 shrink-0">
-              <div className="flex items-center gap-3 min-w-0">
-                <img
-                  src={mediaPreview}
-                  alt="Selected GIF preview"
-                  className="h-14 w-auto max-w-[100px] rounded-xl border border-white/15 object-contain bg-black/30"
-                />
-                <span className="text-xs sm:text-sm text-[#c8d2e8] truncate">
-                  GIF ready to send
-                </span>
-              </div>
+              <h3 className="font-display font-extrabold text-xl text-white mb-2">
+                Forum unavailable
+              </h3>
+              <p className="text-sm text-[#a8b2ca] max-w-sm leading-relaxed mb-6">
+                You cannot access this forum right now. Please try again later.
+              </p>
               <button
                 type="button"
-                onClick={() => setMediaPreview(null)}
-                aria-label="Remove GIF"
-                className="p-1.5 rounded-lg bg-white/[0.06] text-white hover:bg-white/15 cursor-pointer"
+                onClick={() => onSelectSlug(null)}
+                className="px-5 py-2.5 rounded-xl text-sm font-bold text-white bg-white/[0.08] border border-white/15 hover:bg-white/14 transition-colors cursor-pointer"
               >
-                <X className="w-4 h-4" />
+                Back to University Forums
               </button>
             </div>
-          )}
+          ) : (
+            <>
+              <div className="flex-1 overflow-y-auto ct-scroll px-3.5 sm:px-5 py-4 space-y-3 bg-[#020711]/35 min-h-0">
+                {loadingMsgs ? (
+                  <div className="flex flex-col items-center justify-center py-16 gap-2.5 text-[#a8b2ca]">
+                    <Loader2 className="w-6 h-6 text-[#9278ff] animate-spin" />
+                    <span className="text-sm">Loading campus discussion…</span>
+                  </div>
+                ) : visibleMessages.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center text-center py-16 px-4 text-[#a8b2ca]">
+                    <MessageSquareText className="w-10 h-10 mb-3 opacity-45" />
+                    <div className="text-base font-bold text-white">Start the conversation</div>
+                    <p className="text-sm mt-1 max-w-sm leading-relaxed">
+                      Share campus updates, ask about courses, or drop a GIF or emoji. Messages here reset every 24 hours.
+                    </p>
+                  </div>
+                ) : (
+                  visibleMessages.map((m) => {
+                    const mine = m.senderUid === profile.uid;
+                    return (
+                      <div
+                        key={m.id}
+                        className={`flex flex-col ${mine ? 'items-end' : 'items-start'}`}
+                      >
+                        <div className="flex items-center gap-2 mb-1 px-1">
+                          {mine ? (
+                            <span className="text-xs font-bold text-[#b9c6e4]">You</span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setSelectedProfileMsg(m)}
+                              className="inline-flex items-center gap-1.5 group cursor-pointer"
+                              title={`View ${m.senderLabel}`}
+                            >
+                              <span className="w-5 h-5 rounded-full bg-gradient-to-br from-[#ae96ff] to-[#56c5e8] text-[#090f1f] text-[10px] font-extrabold flex items-center justify-center shrink-0">
+                                {m.senderLabel.slice(0, 1).toUpperCase()}
+                              </span>
+                              <span className="text-xs font-bold text-[#c8baff] group-hover:underline">
+                                {m.senderLabel}
+                              </span>
+                            </button>
+                          )}
+                          <span className="text-[11px] text-[#7f8ba8] tabular-nums">
+                            {formatRelativeTime(m.createdAt)}
+                          </span>
+                        </div>
+                        <div className={`flex items-end gap-1.5 max-w-[88%] sm:max-w-[75%] ${mine ? 'flex-row-reverse' : 'flex-row'}`}>
+                          <div
+                            onPointerDown={(e) => startLongPress(m, e)}
+                            onPointerMove={moveLongPress}
+                            onPointerUp={cancelLongPress}
+                            onPointerLeave={cancelLongPress}
+                            onPointerCancel={cancelLongPress}
+                            onContextMenu={(e) => {
+                              if (mine) return;
+                              e.preventDefault();
+                              cancelLongPress();
+                              setActionSheetMsg(m);
+                            }}
+                            className={`rounded-2xl overflow-hidden break-words ${
+                              mine
+                                ? 'bg-gradient-to-r from-[#7766d9] to-[#536fce] text-white rounded-br-sm'
+                                : 'bg-[#223052] text-[#f3f5ff] rounded-bl-sm select-none'
+                            } ${m.text ? 'px-4 py-2.5' : 'p-1.5'}`}
+                          >
+                            {m.mediaUrl && (
+                              <img
+                                src={m.mediaUrl}
+                                alt="Forum GIF"
+                                loading="lazy"
+                                className={`max-w-[220px] sm:max-w-[260px] max-h-[240px] w-auto h-auto rounded-xl object-contain block ${
+                                  m.text ? 'mb-2' : ''
+                                }`}
+                              />
+                            )}
+                            {m.text && (
+                              <div className="text-[15px] leading-relaxed whitespace-pre-wrap">
+                                {m.text}
+                              </div>
+                            )}
+                          </div>
+                          {mine ? (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteMessage(m.id)}
+                              aria-label="Delete message"
+                              title="Delete message"
+                              className="p-1.5 rounded-lg text-[#95a4c6] hover:text-[#ff8eb2] hover:bg-[#ff8eb2]/12 transition-colors cursor-pointer shrink-0"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setActionSheetMsg(m)}
+                              aria-label="Message options"
+                              title="More options"
+                              className="p-1.5 rounded-lg text-[#7f8ba8] hover:text-white hover:bg-white/10 transition-colors cursor-pointer shrink-0"
+                            >
+                              <MoreVertical className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+                <div ref={endRef} />
+              </div>
 
-          {/* Quick Emoji Tray */}
-          {showStickers && (
-            <div className="px-3.5 py-2.5 bg-[#0c1429] border-t border-white/10 shrink-0">
-              <div className="grid grid-cols-8 gap-1.5">
-                {QUICK_STICKERS.map((emoji) => (
+              {/* Status Notice */}
+              {statusNotice && (
+                <div className="px-4 py-2 bg-[#6ee7c2]/12 border-t border-[#6ee7c2]/30 flex items-center gap-2 text-xs sm:text-sm text-[#9ef3d5] shrink-0">
+                  <Check className="w-4 h-4 shrink-0" />
+                  <span>{statusNotice}</span>
+                </div>
+              )}
+
+              {/* Warnings / Errors */}
+              {(draftCheck.blocked || warning || errorMsg) && (
+                <div className="px-4 py-2 bg-[#ff8eb2]/12 border-t border-[#ff8eb2]/30 flex items-center gap-2 text-xs sm:text-sm text-[#ffc4d6] shrink-0">
+                  <ShieldAlert className="w-4 h-4 shrink-0" />
+                  <span>{draftCheck.reason || warning || errorMsg}</span>
+                </div>
+              )}
+
+              {/* Selected GIF/Sticker Preview */}
+              {mediaPreview && (
+                <div className="px-4 py-2.5 bg-[#0b1326] border-t border-white/10 flex items-center justify-between gap-3 shrink-0">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <img
+                      src={mediaPreview}
+                      alt="Selected GIF preview"
+                      className="h-14 w-auto max-w-[100px] rounded-xl border border-white/15 object-contain bg-black/30"
+                    />
+                    <span className="text-xs sm:text-sm text-[#c8d2e8] truncate">
+                      GIF ready to send
+                    </span>
+                  </div>
                   <button
-                    key={emoji}
                     type="button"
-                    onClick={() => void handleSend(undefined, emoji)}
-                    disabled={sending}
-                    className="h-10 rounded-xl bg-white/[0.05] hover:bg-white/14 text-xl flex items-center justify-center transition-colors cursor-pointer"
+                    onClick={() => setMediaPreview(null)}
+                    aria-label="Remove GIF"
+                    className="p-1.5 rounded-lg bg-white/[0.06] text-white hover:bg-white/15 cursor-pointer"
                   >
-                    {emoji}
+                    <X className="w-4 h-4" />
                   </button>
-                ))}
+                </div>
+              )}
+
+              {/* Quick Emoji Tray */}
+              {showStickers && (
+                <div className="px-3.5 py-2.5 bg-[#0c1429] border-t border-white/10 shrink-0">
+                  <div className="grid grid-cols-8 gap-1.5">
+                    {QUICK_STICKERS.map((emoji) => (
+                      <button
+                        key={emoji}
+                        type="button"
+                        onClick={() => void handleSend(undefined, emoji)}
+                        disabled={sending}
+                        className="h-10 rounded-xl bg-white/[0.05] hover:bg-white/14 text-xl flex items-center justify-center transition-colors cursor-pointer"
+                      >
+                        {emoji}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Composer */}
+              <form
+                onSubmit={handleSend}
+                className="p-3 sm:p-3.5 border-t border-white/10 flex items-center gap-2 bg-[#0d152a] shrink-0"
+              >
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/gif,.gif"
+                  onChange={handleStickerPick}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={mediaBusy || sending}
+                  title="Upload GIF only (max 650 KB, no images)"
+                  aria-label="Upload GIF only from your device (max 650 KB)"
+                  className="h-11 px-3 rounded-xl bg-white/[0.06] border border-white/12 text-[#d7cbff] hover:bg-[#9278ff]/20 hover:border-[#9278ff]/45 flex items-center gap-1.5 text-xs font-bold transition-colors cursor-pointer shrink-0"
+                >
+                  {mediaBusy ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <ImagePlus className="w-4 h-4" />
+                  )}
+                  <span className="hidden sm:inline">GIF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowStickers((v) => !v)}
+                  title="Quick emojis"
+                  aria-label="Quick emojis"
+                  className={`h-11 w-11 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
+                    showStickers
+                      ? 'bg-[#9278ff]/25 border-[#9278ff]/55 text-white'
+                      : 'bg-white/[0.06] border-white/12 text-[#c6d0e8] hover:bg-white/12'
+                  }`}
+                >
+                  <Smile className="w-5 h-5" />
+                </button>
+                <input
+                  type="text"
+                  value={draft}
+                  onChange={(e) => {
+                    setDraft(e.target.value);
+                    setWarning('');
+                  }}
+                  maxLength={800}
+                  placeholder={
+                    hideNickname ? 'Post anonymously…' : `Post as ${profile.nickname}…`
+                  }
+                  className="flex-1 min-w-0 h-11 px-3.5 sm:px-4 rounded-xl bg-white/[0.06] border border-white/12 text-base text-white placeholder-[#7f8ba8] focus:outline-none focus:border-[#9278ff]"
+                />
+                <button
+                  type="submit"
+                  disabled={sending || (!draft.trim() && !mediaPreview) || draftCheck.blocked}
+                  className="ct-btn-primary h-11 px-4 rounded-xl text-sm font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+                  <span className="hidden sm:inline">Send</span>
+                </button>
+              </form>
+            </>
+          )}
+        </div>
+
+        {/* Profile Tap Popover: Add Friend / Block */}
+        {selectedProfileMsg && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm ct-enter"
+            onClick={() => setSelectedProfileMsg(null)}
+          >
+            <div
+              className="w-full max-w-xs rounded-2xl bg-[#111a33] border border-white/15 p-5 shadow-2xl space-y-4"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-11 h-11 rounded-full bg-gradient-to-br from-[#ae96ff] to-[#56c5e8] text-[#090f1f] font-extrabold text-base flex items-center justify-center shrink-0">
+                    {selectedProfileMsg.senderLabel.slice(0, 1).toUpperCase()}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-base font-bold text-white truncate">
+                      {selectedProfileMsg.senderLabel}
+                    </div>
+                    <div className="text-xs text-[#a8b2ca] truncate">
+                      {activeUni.name}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedProfileMsg(null)}
+                  aria-label="Close"
+                  className="w-8 h-8 rounded-full bg-white/10 text-white flex items-center justify-center cursor-pointer shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="space-y-2">
+                {friendUids?.has(selectedProfileMsg.senderUid) ? (
+                  <div className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold text-[#9ef3d5] bg-[#6ee7c2]/15 border border-[#6ee7c2]/30">
+                    <Check className="w-4 h-4" />
+                    <span>Already friends</span>
+                  </div>
+                ) : outgoingRequestUids?.has(selectedProfileMsg.senderUid) ||
+                  locallySentFriendUids.has(selectedProfileMsg.senderUid) ? (
+                  <div className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold text-[#c8baff] bg-[#9278ff]/15 border border-[#9278ff]/30">
+                    <Clock className="w-4 h-4" />
+                    <span>Request sent</span>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={socialBusy || !onAddFriend}
+                    onClick={() => void handleAddFriendFromForum(selectedProfileMsg)}
+                    className="ct-btn-primary w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    {socialBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <UserPlus className="w-4 h-4" />}
+                    <span>Add Friend</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={socialBusy || !onBlockUser}
+                  onClick={() => void handleBlockOnlyFromForum(selectedProfileMsg)}
+                  className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold text-[#ff8eb2] bg-[#ff8eb2]/10 border border-[#ff8eb2]/25 hover:bg-[#ff8eb2]/20 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Ban className="w-4 h-4" />
+                  <span>Block</span>
+                </button>
               </div>
             </div>
-          )}
+          </div>
+        )}
 
-          {/* Composer */}
-          <form
-            onSubmit={handleSend}
-            className="p-3 sm:p-3.5 border-t border-white/10 flex items-center gap-2 bg-[#0d152a] shrink-0"
+        {/* Long-Press / Menu Action Sheet: Report & Block / Add Friend */}
+        {actionSheetMsg && (
+          <div
+            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-4 bg-black/60 backdrop-blur-sm ct-enter"
+            onClick={() => setActionSheetMsg(null)}
           >
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/gif,.gif"
-              onChange={handleStickerPick}
-              className="hidden"
-            />
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={mediaBusy || sending}
-              title="Upload GIF only (max 650 KB, no images)"
-              aria-label="Upload GIF only from your device (max 650 KB)"
-              className="h-11 px-3 rounded-xl bg-white/[0.06] border border-white/12 text-[#d7cbff] hover:bg-[#9278ff]/20 hover:border-[#9278ff]/45 flex items-center gap-1.5 text-xs font-bold transition-colors cursor-pointer shrink-0"
+            <div
+              className="w-full max-w-xs rounded-2xl bg-[#111a33] border border-white/15 p-4 shadow-2xl space-y-2.5"
+              onClick={(e) => e.stopPropagation()}
             >
-              {mediaBusy ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <ImagePlus className="w-4 h-4" />
-              )}
-              <span className="hidden sm:inline">GIF</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowStickers((v) => !v)}
-              title="Quick emojis"
-              aria-label="Quick emojis"
-              className={`h-11 w-11 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
-                showStickers
-                  ? 'bg-[#9278ff]/25 border-[#9278ff]/55 text-white'
-                  : 'bg-white/[0.06] border-white/12 text-[#c6d0e8] hover:bg-white/12'
-              }`}
-            >
-              <Smile className="w-5 h-5" />
-            </button>
-            <input
-              type="text"
-              value={draft}
-              onChange={(e) => {
-                setDraft(e.target.value);
-                setWarning('');
-              }}
-              maxLength={800}
-              placeholder={
-                hideNickname ? 'Post anonymously…' : `Post as ${profile.nickname}…`
-              }
-              className="flex-1 min-w-0 h-11 px-3.5 sm:px-4 rounded-xl bg-white/[0.06] border border-white/12 text-base text-white placeholder-[#7f8ba8] focus:outline-none focus:border-[#9278ff]"
-            />
-            <button
-              type="submit"
-              disabled={sending || (!draft.trim() && !mediaPreview) || draftCheck.blocked}
-              className="ct-btn-primary h-11 px-4 rounded-xl text-sm font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
-            >
-              {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-              <span className="hidden sm:inline">Send</span>
-            </button>
-          </form>
-        </div>
+              <div className="px-1 pb-2 border-b border-white/10">
+                <div className="text-sm font-bold text-white truncate">
+                  {actionSheetMsg.senderLabel}
+                </div>
+                {actionSheetMsg.text && (
+                  <p className="text-xs text-[#a8b2ca] truncate mt-0.5">
+                    {actionSheetMsg.text}
+                  </p>
+                )}
+              </div>
+
+              {!friendUids?.has(actionSheetMsg.senderUid) &&
+                !outgoingRequestUids?.has(actionSheetMsg.senderUid) &&
+                !locallySentFriendUids.has(actionSheetMsg.senderUid) && (
+                  <button
+                    type="button"
+                    disabled={socialBusy || !onAddFriend}
+                    onClick={() => void handleAddFriendFromForum(actionSheetMsg)}
+                    className="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-sm font-bold text-white bg-[#9278ff]/20 border border-[#9278ff]/35 hover:bg-[#9278ff]/30 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <UserPlus className="w-4 h-4 text-[#c8baff]" />
+                    <span>Add Friend</span>
+                  </button>
+                )}
+
+              <button
+                type="button"
+                disabled={socialBusy}
+                onClick={() => void handleReportAndBlock(actionSheetMsg)}
+                className="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-sm font-bold text-[#ff9fbd] bg-[#ff8eb2]/15 border border-[#ff8eb2]/35 hover:bg-[#ff8eb2]/25 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <ShieldAlert className="w-4 h-4" />
+                <span>Report &amp; Block</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActionSheetMsg(null)}
+                className="w-full px-3.5 py-2 rounded-xl text-xs font-bold text-[#a8b2ca] bg-white/[0.05] hover:bg-white/10 transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     );
   }

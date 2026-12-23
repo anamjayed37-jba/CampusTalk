@@ -400,6 +400,7 @@ app.put('/api/profile', requireAuth, (req: AuthedRequest, res) => {
     return res.status(400).json({ error: 'Bio contains restricted language.' });
   }
 
+  const MAX_TOTAL_INTERESTS = 8;
   const rawCustom = Array.isArray(req.body?.customInterests) ? req.body.customInterests : existing.customInterests;
   const customInterests: string[] = [];
   for (const item of rawCustom) {
@@ -412,14 +413,23 @@ app.put('/api/profile', requireAuth, (req: AuthedRequest, res) => {
     if (!customInterests.some((x) => x.toLowerCase() === clean.toLowerCase())) {
       customInterests.push(clean);
     }
-    if (customInterests.length >= 10) break;
+    if (customInterests.length >= MAX_TOTAL_INTERESTS) break;
   }
 
   const rawInterests = Array.isArray(req.body?.interests) ? req.body.interests : existing.interests;
-  const interests = rawInterests
-    .filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0)
-    .map((x: string) => x.trim().slice(0, 40))
-    .slice(0, 40);
+  const seenPreset = new Set<string>();
+  const dedupPreset: string[] = [];
+  for (const item of rawInterests) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim().slice(0, 40);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seenPreset.has(key) || customInterests.some((c) => c.toLowerCase() === key)) continue;
+    seenPreset.add(key);
+    dedupPreset.push(clean);
+  }
+  const remainingSlots = Math.max(0, MAX_TOTAL_INTERESTS - customInterests.length);
+  const interests = dedupPreset.slice(0, remainingSlots);
 
   const university = String(req.body?.university ?? existing.university).trim().slice(0, 120) || existing.university;
   const department = String(req.body?.department ?? existing.department).trim().slice(0, 100);
@@ -1503,10 +1513,9 @@ wss.on('connection', (ws, req) => {
       meta.university = profile?.university || '';
       meta.universityKey = meta.university.toLowerCase();
       meta.department = profile?.department || '';
-      const combinedInterests = [
-        ...(profile?.interests || []),
-        ...(profile?.customInterests || []),
-      ];
+      const combinedInterests = Array.from(
+        new Set([...(profile?.interests || []), ...(profile?.customInterests || [])])
+      ).slice(0, 8);
       meta.interests = combinedInterests;
       meta.interestsSet = new Set(combinedInterests.map((x) => x.toLowerCase()));
       meta.showUniversityInGlobal = Boolean(profile?.showUniversityInGlobal);

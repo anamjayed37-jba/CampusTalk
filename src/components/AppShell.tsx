@@ -420,7 +420,7 @@ export const AppShell: React.FC<AppShellProps> = ({
     icon: React.ReactNode;
     badge?: number;
   }> = [
-    { id: 'global', label: 'Global Chat', shortLabel: 'Global', icon: <Globe className="w-4 h-4" /> },
+    { id: 'global', label: 'Stranger Chat', shortLabel: 'Stranger', icon: <Globe className="w-4 h-4" /> },
     { id: 'interest', label: 'Interest Chat', shortLabel: 'Interest', icon: <Sparkles className="w-4 h-4" /> },
     {
       id: 'forums',
@@ -607,7 +607,7 @@ export const AppShell: React.FC<AppShellProps> = ({
       <main className="flex-1 min-w-0 px-3.5 sm:px-7 lg:px-10 py-4 sm:py-7 lg:py-9 pb-24 lg:pb-10 max-w-5xl w-full mx-auto">
         {section === 'global' && (
           <StrangerChatPanel
-            title="Global Chat"
+            title="Stranger Chat"
             subtitle="Meet any verified student across Bangladesh anonymously. Toggle university or interest visibility in Profile."
             mode="global"
             presence={presence}
@@ -626,7 +626,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             otherModeNotice={
               matchMode === 'interest' && (isSearching || partner)
                 ? isSearching
-                  ? 'You are currently searching in Interest Chat. Starting Global Chat will switch your search.'
+                  ? 'You are currently searching in Interest Chat. Starting Stranger Chat will switch your search.'
                   : 'You have an active Interest Chat conversation.'
                 : undefined
             }
@@ -659,8 +659,8 @@ export const AppShell: React.FC<AppShellProps> = ({
             otherModeNotice={
               matchMode === 'global' && (isSearching || partner)
                 ? isSearching
-                  ? 'You are currently searching in Global Chat. Starting Interest Chat will switch your search.'
-                  : 'You have an active Global Chat conversation.'
+                  ? 'You are currently searching in Stranger Chat. Starting Interest Chat will switch your search.'
+                  : 'You have an active Stranger Chat conversation.'
                 : undefined
             }
             onJumpToOtherMode={() => setSection('global')}
@@ -680,6 +680,32 @@ export const AppShell: React.FC<AppShellProps> = ({
             activeSlug={activeForumSlug}
             onSelectSlug={setActiveForumSlug}
             liveEvent={forumLiveEvent}
+            friendUids={friendUids}
+            blockedUids={blockedUids}
+            outgoingRequestUids={new Set(outgoingRequests.map((r) => r.toUid))}
+            onAddFriend={async (target) => {
+              if (!target.uid || target.uid === profile.uid) return;
+              if (friendUids.has(target.uid)) return;
+              if (blockedUids.has(target.uid)) {
+                throw new Error('Unblock this user first to send a friend request.');
+              }
+              await sendLiveFriendRequest(
+                profile,
+                {
+                  uid: target.uid,
+                  nickname: target.label.slice(0, 24),
+                  university: target.university || '',
+                  department: '',
+                  interests: [],
+                  showUniversity: false,
+                  showInterests: false,
+                },
+                ''
+              );
+            }}
+            onBlockUser={async (targetUid, targetLabel) => {
+              await blockUser(targetUid, targetLabel.slice(0, 24));
+            }}
           />
         )}
 

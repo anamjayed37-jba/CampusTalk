@@ -123,4 +123,5 @@ export const HERO_INTEREST_BUBBLES: string[] = [
   'Startups',
 ];
 
-export const MAX_CUSTOM_INTERESTS = 10;
+export const MAX_TOTAL_INTERESTS = 8;
+export const MAX_CUSTOM_INTERESTS = 8;

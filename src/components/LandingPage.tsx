@@ -506,7 +506,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-5">
               {[
                 {
-                  title: 'Global Chat',
+                  title: 'Stranger Chat',
                   desc: 'Meet a verified student from any university in Bangladesh anonymously.',
                   cta: 'Start chatting',
                   icon: <HeartHandshake className="w-6 h-6" />,
@@ -828,7 +828,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                     to <span className="ct-grad-text">“same here!”</span>
                   </h2>
                   <p className="text-[#a8b2ca] text-base mb-7">
-                    Pick preset hobbies or add up to 10 custom tagline interests inside your profile to find students who think like you.
+                    Pick up to 8 interests total — mix preset hobbies or add your own custom ones inside your profile to find students who think like you.
                   </p>
 
                   <div className="flex flex-wrap gap-2.5 mb-8">
@@ -960,7 +960,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             </div>
             {infoModal === 'about' && (
               <p className="text-sm text-[#c6d0e8] leading-relaxed">
-                CampusTalk connects verified university students across Bangladesh through anonymous Global Chat, same-university Interest Chat, University Discussion Forums (auto-reset every 24 hours with GIFs & emojis), customizable profiles, and permanent private Friends messaging.
+                CampusTalk connects verified university students across Bangladesh through anonymous Stranger Chat, same-university Interest Chat, University Discussion Forums (auto-reset every 24 hours with GIFs & emojis), customizable profiles, and permanent private Friends messaging.
               </p>
             )}
             {infoModal === 'privacy' && (

@@ -297,7 +297,7 @@ export async function liveSyncTick(input: LiveSyncInput): Promise<LiveSyncRespon
     university: input.university.slice(0, 120),
     universityKey: input.university.trim().toLowerCase(),
     department: input.department.slice(0, 100),
-    interests: input.interests.slice(0, 20),
+    interests: input.interests.slice(0, 8),
     showUniversityInGlobal: input.showUniversityInGlobal,
     showInterestsInGlobal: input.showInterestsInGlobal,
     friendUids: input.friendUids.slice(0, 100),

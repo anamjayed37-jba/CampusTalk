@@ -236,6 +236,31 @@
       },
       "required": ["universitySlug", "senderUid", "senderLabel", "isAnonymousAlias", "text", "createdAtMs", "expiresAtMs", "createdAt"]
     },
+    "LiveForumMessageReport": {
+      "title": "University Forum Message Report",
+      "description": "Distinct per-user report record attached to a forum message (1 document per reporter UID).",
+      "type": "object",
+      "properties": {
+        "messageId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reporterUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["messageId", "targetUid", "reporterUid", "createdAtMs", "createdAt"]
+    },
+    "LiveForumBan": {
+      "title": "University Forum Temporary Restriction",
+      "description": "Temporary 1-hour access restriction inside a single university forum for a browser UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "bannedUntilMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "slug", "bannedUntilMs", "createdAt"]
+    },
     "LiveFriendRequest": {
       "title": "Global Zero-Login Friend Request",
       "description": "Pending friend request between two browser-scoped anonymous student IDs.",
@@ -354,6 +379,14 @@
     "/liveForums/{slug}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/LiveForumMessage" },
       "description": "24-hour anonymous university forum messages (text, emojis, GIF-only)."
+    },
+    "/liveForums/{slug}/messages/{messageId}/reports/{reporterUid}": {
+      "schema": { "$ref": "#/entities/LiveForumMessageReport" },
+      "description": "Unique per-reporter moderation report records for a forum message."
+    },
+    "/liveForums/{slug}/bans/{userId}": {
+      "schema": { "$ref": "#/entities/LiveForumBan" },
+      "description": "Temporary 1-hour restriction for a specific university forum."
     },
     "/liveFriendRequests/{requestId}": {
       "schema": { "$ref": "#/entities/LiveFriendRequest" },
