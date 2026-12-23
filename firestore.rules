@@ -154,6 +154,104 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidLivePresence(data, userId) {
+      return data.keys().hasAll(['uid', 'nickname', 'status', 'queueMode', 'lastSeenAt'])
+        && data.keys().hasOnly(['uid', 'nickname', 'status', 'queueMode', 'lastSeenAt'])
+        && data.uid == userId
+        && isValidId(data.uid)
+        && isBoundedString(data.nickname, 1, 24)
+        && data.status in ['online', 'waiting', 'chatting']
+        && data.queueMode in ['global', 'interest', 'none']
+        && data.lastSeenAt is timestamp;
+    }
+
+    function isValidLiveQueue(data, userId) {
+      return data.keys().hasAll(['uid', 'nickname', 'university', 'universityKey', 'department', 'interests', 'showUniversityInGlobal', 'showInterestsInGlobal', 'mode', 'queueInterest', 'blockedUids', 'lastPartnerUid', 'status', 'matchedRoomId', 'partnerUid', 'sharedInterest', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'nickname', 'university', 'universityKey', 'department', 'interests', 'showUniversityInGlobal', 'showInterestsInGlobal', 'mode', 'queueInterest', 'blockedUids', 'lastPartnerUid', 'status', 'matchedRoomId', 'partnerUid', 'sharedInterest', 'updatedAt'])
+        && data.uid == userId
+        && isValidId(data.uid)
+        && data.status in ['waiting', 'matched']
+        && data.mode in ['global', 'interest']
+        && isBoundedString(data.nickname, 1, 24)
+        && isBoundedString(data.university, 0, 120)
+        && isBoundedString(data.universityKey, 0, 120)
+        && isBoundedString(data.department, 0, 100)
+        && isValidStringList(data.interests, 40)
+        && isValidStringList(data.blockedUids, 200)
+        && data.showUniversityInGlobal is bool
+        && data.showInterestsInGlobal is bool
+        && isBoundedString(data.queueInterest, 0, 60)
+        && isBoundedString(data.lastPartnerUid, 0, 128)
+        && isBoundedString(data.matchedRoomId, 0, 260)
+        && isBoundedString(data.partnerUid, 0, 128)
+        && isBoundedString(data.sharedInterest, 0, 60)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLiveRoom(data) {
+      return data.keys().hasAll(['participants', 'mode', 'sharedInterest', 'status', 'endedBy', 'endedReason', 'userAUid', 'userANick', 'userAUni', 'userADept', 'userAInterests', 'userAShowUni', 'userAShowInt', 'userBUid', 'userBNick', 'userBUni', 'userBDept', 'userBInterests', 'userBShowUni', 'userBShowInt', 'typingUid', 'typingUntil', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['participants', 'mode', 'sharedInterest', 'status', 'endedBy', 'endedReason', 'userAUid', 'userANick', 'userAUni', 'userADept', 'userAInterests', 'userAShowUni', 'userAShowInt', 'userBUid', 'userBNick', 'userBUni', 'userBDept', 'userBInterests', 'userBShowUni', 'userBShowInt', 'typingUid', 'typingUntil', 'createdAt', 'updatedAt'])
+        && data.participants is list
+        && data.participants.size() == 2
+        && isValidId(data.participants[0])
+        && isValidId(data.participants[1])
+        && data.participants[0] != data.participants[1]
+        && data.mode in ['global', 'interest']
+        && isBoundedString(data.sharedInterest, 0, 60)
+        && data.status in ['active', 'ended']
+        && isBoundedString(data.endedBy, 0, 128)
+        && isBoundedString(data.endedReason, 0, 32)
+        && isValidId(data.userAUid)
+        && isBoundedString(data.userANick, 1, 24)
+        && isBoundedString(data.userAUni, 0, 120)
+        && isBoundedString(data.userADept, 0, 100)
+        && isValidStringList(data.userAInterests, 12)
+        && data.userAShowUni is bool
+        && data.userAShowInt is bool
+        && isValidId(data.userBUid)
+        && isBoundedString(data.userBNick, 1, 24)
+        && isBoundedString(data.userBUni, 0, 120)
+        && isBoundedString(data.userBDept, 0, 100)
+        && isValidStringList(data.userBInterests, 12)
+        && data.userBShowUni is bool
+        && data.userBShowInt is bool
+        && isBoundedString(data.typingUid, 0, 128)
+        && data.typingUntil is int
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLiveRoomMessage(data) {
+      return data.keys().hasAll(['senderUid', 'senderNickname', 'text', 'createdAt'])
+        && data.keys().hasOnly(['senderUid', 'senderNickname', 'text', 'createdAt'])
+        && isValidId(data.senderUid)
+        && isBoundedString(data.senderNickname, 1, 24)
+        && isBoundedString(data.text, 1, 800)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidLiveForumMessage(data, slug) {
+      return data.keys().hasAll(['universitySlug', 'senderUid', 'senderLabel', 'isAnonymousAlias', 'text', 'createdAtMs', 'expiresAtMs', 'createdAt'])
+        && data.keys().hasOnly(['universitySlug', 'senderUid', 'senderLabel', 'isAnonymousAlias', 'text', 'mediaUrl', 'mediaMime', 'createdAtMs', 'expiresAtMs', 'createdAt'])
+        && data.universitySlug == slug
+        && isValidId(data.universitySlug)
+        && isValidId(data.senderUid)
+        && isBoundedString(data.senderLabel, 1, 32)
+        && data.isAnonymousAlias is bool
+        && isBoundedString(data.text, 0, 800)
+        && (
+          (!('mediaUrl' in data) && !('mediaMime' in data) && data.text.size() >= 1)
+          || ('mediaUrl' in data && 'mediaMime' in data
+              && data.mediaMime == 'image/gif'
+              && isBoundedString(data.mediaUrl, 24, 920000)
+              && data.mediaUrl[0:22] == 'data:image/gif;base64,')
+        )
+        && data.createdAtMs is int
+        && data.expiresAtMs is int
+        && data.expiresAtMs > data.createdAtMs
+        && data.createdAt is timestamp;
+    }
+
     // 1. Private User Account PII (strictly owner-only)
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);
@@ -315,102 +413,78 @@ service cloud.firestore {
         && resource.data.senderUid == request.auth.uid;
     }
 
-    // 7. Serverless Real-Time Presence (anonymous heartbeat only — no PII)
+    // 7. Global Zero-Login Live Presence (browser-scoped anonymous heartbeat — zero PII)
+    // Accessible without Google/password login so all Wi-Fi, cellular, and Messenger browsers share one global live pool.
     match /livePresence/{userId} {
-      allow get: if isSignedIn() && isValidId(userId);
-      allow list: if isSignedIn();
-      allow create, update: if isOwner(userId)
-        && isValidId(userId)
-        && incoming().keys().hasAll(['uid', 'nickname', 'status', 'queueMode', 'lastSeenAt'])
-        && incoming().keys().hasOnly(['uid', 'nickname', 'status', 'queueMode', 'lastSeenAt'])
-        && incoming().uid == userId
-        && isBoundedString(incoming().nickname, 1, 24)
-        && incoming().status in ['online', 'waiting', 'chatting']
-        && incoming().queueMode in ['global', 'interest', 'none']
+      allow get: if isValidId(userId);
+      allow list: if existing().status in ['online', 'waiting', 'chatting'];
+      allow create, update: if isValidId(userId)
+        && isValidLivePresence(incoming(), userId)
         && incoming().lastSeenAt == request.time;
-      allow delete: if isOwner(userId) && isValidId(userId);
+      allow delete: if isValidId(userId);
     }
 
-    // 8. Serverless Matching Queues (auto-privacy-masked in Global mode)
+    // 8. Global Zero-Login Matchmaking Queues (auto-privacy-masked in Global mode — zero PII)
     match /liveQueues/{userId} {
-      allow get, list: if isSignedIn();
-      allow create: if isOwner(userId)
-        && isValidId(userId)
-        && incoming().keys().hasAll(['uid', 'nickname', 'university', 'universityKey', 'department', 'interests', 'showUniversityInGlobal', 'showInterestsInGlobal', 'mode', 'queueInterest', 'blockedUids', 'lastPartnerUid', 'status', 'matchedRoomId', 'partnerUid', 'sharedInterest', 'updatedAt'])
-        && incoming().keys().hasOnly(['uid', 'nickname', 'university', 'universityKey', 'department', 'interests', 'showUniversityInGlobal', 'showInterestsInGlobal', 'mode', 'queueInterest', 'blockedUids', 'lastPartnerUid', 'status', 'matchedRoomId', 'partnerUid', 'sharedInterest', 'updatedAt'])
-        && incoming().uid == userId
+      allow get: if isValidId(userId);
+      allow list: if existing().mode in ['global', 'interest'];
+      allow create: if isValidId(userId)
+        && isValidLiveQueue(incoming(), userId)
         && incoming().status == 'waiting'
-        && incoming().mode in ['global', 'interest']
-        && isBoundedString(incoming().nickname, 1, 24)
-        && isBoundedString(incoming().university, 0, 120)
-        && isBoundedString(incoming().universityKey, 0, 120)
-        && isBoundedString(incoming().department, 0, 100)
-        && isValidStringList(incoming().interests, 40)
-        && isValidStringList(incoming().blockedUids, 200)
-        && incoming().showUniversityInGlobal is bool
-        && incoming().showInterestsInGlobal is bool
-        && isBoundedString(incoming().queueInterest, 0, 60)
-        && isBoundedString(incoming().lastPartnerUid, 0, 128)
-        && isBoundedString(incoming().matchedRoomId, 0, 260)
-        && isBoundedString(incoming().partnerUid, 0, 128)
-        && isBoundedString(incoming().sharedInterest, 0, 60)
         && incoming().updatedAt == request.time;
-      allow update: if isSignedIn()
-        && isValidId(userId)
+      allow update: if isValidId(userId)
+        && isValidLiveQueue(incoming(), userId)
         && incoming().uid == existing().uid
         && incoming().updatedAt == request.time
         && (
-          (isOwner(userId)
-            && incoming().status == 'waiting'
-            && incoming().mode in ['global', 'interest'])
+          (incoming().status == 'waiting'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'university', 'universityKey', 'department', 'interests', 'showUniversityInGlobal', 'showInterestsInGlobal', 'mode', 'queueInterest', 'blockedUids', 'lastPartnerUid', 'status', 'matchedRoomId', 'partnerUid', 'sharedInterest', 'updatedAt']))
           || (existing().status == 'waiting'
             && incoming().status == 'matched'
-            && incoming().partnerUid == request.auth.uid
+            && isValidId(incoming().partnerUid)
+            && incoming().partnerUid != existing().uid
             && isBoundedString(incoming().matchedRoomId, 3, 260)
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'matchedRoomId', 'partnerUid', 'sharedInterest', 'updatedAt']))
         );
-      allow delete: if isOwner(userId) && isValidId(userId);
+      allow delete: if isValidId(userId);
     }
 
-    // 9. Serverless 1-on-1 Stranger Chat Rooms (participant-only access)
+    // 9. Global Zero-Login 1-on-1 Stranger Chat Rooms (zero PII, strictly validated schema)
     match /liveRooms/{roomId} {
-      allow get: if isSignedIn()
-        && isValidId(roomId)
-        && request.auth.uid in resource.data.participants;
-      allow create: if isSignedIn()
-        && isValidId(roomId)
-        && incoming().participants is list
-        && incoming().participants.size() == 2
-        && request.auth.uid in incoming().participants
-        && incoming().mode in ['global', 'interest']
+      allow get: if isValidId(roomId);
+      allow create: if isValidId(roomId)
+        && isValidLiveRoom(incoming())
         && incoming().status == 'active'
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isSignedIn()
-        && isValidId(roomId)
-        && request.auth.uid in existing().participants
+      allow update: if isValidId(roomId)
+        && isValidLiveRoom(incoming())
+        && existing().status == 'active'
         && incoming().participants == existing().participants
+        && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'endedBy', 'endedReason', 'typingUid', 'typingUntil', 'updatedAt']);
 
       match /messages/{messageId} {
-        allow get: if isSignedIn()
-          && isValidId(roomId)
+        allow get: if isValidId(roomId) && isValidId(messageId);
+        allow list: if isValidId(roomId) && exists(/databases/$(database)/documents/liveRooms/$(roomId));
+        allow create: if isValidId(roomId)
           && isValidId(messageId)
-          && request.auth.uid in get(/databases/$(database)/documents/liveRooms/$(roomId)).data.participants;
-        allow list: if isSignedIn()
-          && request.auth.uid in get(/databases/$(database)/documents/liveRooms/$(roomId)).data.participants;
-        allow create: if isSignedIn()
-          && isValidId(roomId)
-          && isValidId(messageId)
-          && incoming().keys().hasAll(['senderUid', 'senderNickname', 'text', 'createdAt'])
-          && incoming().keys().hasOnly(['senderUid', 'senderNickname', 'text', 'createdAt'])
-          && incoming().senderUid == request.auth.uid
-          && isBoundedString(incoming().senderNickname, 1, 24)
-          && isBoundedString(incoming().text, 1, 800)
+          && isValidLiveRoomMessage(incoming())
           && incoming().createdAt == request.time
-          && request.auth.uid in get(/databases/$(database)/documents/liveRooms/$(roomId)).data.participants;
+          && incoming().senderUid in get(/databases/$(database)/documents/liveRooms/$(roomId)).data.participants;
       }
+    }
+
+    // 10. Global 24-Hour Anonymous University Forums (text, emoji, GIF-only — zero PII)
+    match /liveForums/{slug}/messages/{messageId} {
+      allow get: if isValidId(slug) && isValidId(messageId);
+      allow list: if isValidId(slug);
+      allow create: if isValidId(slug)
+        && isValidId(messageId)
+        && isValidLiveForumMessage(incoming(), slug)
+        && incoming().createdAt == request.time;
+      allow delete: if isValidId(slug) && isValidId(messageId);
     }
   }
 }

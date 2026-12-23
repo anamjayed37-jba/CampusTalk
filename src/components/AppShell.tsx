@@ -11,9 +11,9 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { api, getSessionToken } from '../lib/api';
+import { api } from '../lib/api';
 import { getLocalSocial, saveLocalSocial } from '../lib/browserStore';
-import { getWebSocketUrl } from '../lib/endpoints';
+import { FirestoreRealtimeClient } from '../lib/firestoreRealtime';
 import type {
   AppSection,
   BlockedEntry,
@@ -55,20 +55,15 @@ export const AppShell: React.FC<AppShellProps> = ({
   const [incomingRequests, setIncomingRequests] = useState<FriendRequest[]>([]);
   const [outgoingRequests, setOutgoingRequests] = useState<FriendRequest[]>([]);
 
-  // Active University Forum selection & live WS event stream
+  // Active University Forum selection & live event stream props
   const [activeForumSlug, setActiveForumSlug] = useState<string | null>(null);
-  const activeForumSlugRef = useRef<string | null>(null);
-  const [forumLiveEvent, setForumLiveEvent] = useState<ForumLiveEvent | null>(null);
-  const [dmLiveEvent, setDmLiveEvent] = useState<DmLiveEvent | null>(null);
-  const eventSeqRef = useRef(0);
+  const [forumLiveEvent] = useState<ForumLiveEvent | null>(null);
+  const [dmLiveEvent] = useState<DmLiveEvent | null>(null);
 
-  // Live WebSocket presence & automatic HTTP Live Sync fallback (for Cloudflare Pages)
-  const wsRef = useRef<WebSocket | null>(null);
-  const wsAuthedRef = useRef(false);
-  const transportModeRef = useRef<'connecting' | 'ws' | 'http'>('connecting');
-  const httpSyncTimerRef = useRef<number | null>(null);
-  const httpSyncBusyRef = useRef(false);
-  const [wsConnected, setWsConnected] = useState(false);
+  // Global real-time presence, matchmaking & 1-on-1 stranger chat via Firebase Firestore
+  // Works identically across all Wi-Fi networks, cellular ISPs, browsers, and Messenger/WhatsApp WebViews.
+  const rtRef = useRef<FirestoreRealtimeClient | null>(null);
+  const [wsConnected, setWsConnected] = useState(true);
   const [actionError, setActionError] = useState('');
   const [presence, setPresence] = useState<LivePresence>({
     onlineCount: 1,
@@ -87,17 +82,11 @@ export const AppShell: React.FC<AppShellProps> = ({
   const [endedMode, setEndedMode] = useState<'global' | 'interest' | null>(null);
   const [slangWarning, setSlangWarning] = useState('');
   const [sentFriendUids, setSentFriendUids] = useState<Set<string>>(new Set());
-  const lastQueueRef = useRef<{ mode: 'global' | 'interest'; interest: string } | null>(null);
-  const isSearchingRef = useRef(false);
   const partnerRef = useRef<StrangerPartner | null>(null);
   const sendingFriendReqRef = useRef(false);
 
   const blockedUids = useMemo(() => new Set(blockedUsers.map((b) => b.uid)), [blockedUsers]);
   const friendUids = useMemo(() => new Set(friends.map((f) => f.uid)), [friends]);
-
-  useEffect(() => {
-    isSearchingRef.current = isSearching;
-  }, [isSearching]);
 
   useEffect(() => {
     partnerRef.current = partner;
@@ -127,96 +116,57 @@ export const AppShell: React.FC<AppShellProps> = ({
     void refreshSocial();
   }, [refreshSocial]);
 
-  const sendWs = useCallback((payload: Record<string, unknown>) => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload));
-    }
-  }, []);
-
-  const pushHello = useCallback((ws: WebSocket) => {
-    if (ws.readyState !== WebSocket.OPEN) return;
-    const { profile: p, friendUids: f, blockedUids: b } = metaRef.current;
-    ws.send(
-      JSON.stringify({
-        type: 'presence:hello',
-        sessionToken: getSessionToken() || '',
-        nickname: p.nickname,
-        university: p.university,
-        department: p.department,
-        interests: [...p.interests, ...p.customInterests],
-        showUniversityInGlobal: Boolean(p.showUniversityInGlobal),
-        showInterestsInGlobal: Boolean(p.showInterestsInGlobal),
-        friendUids: Array.from(f),
-        blockedUids: Array.from(b),
-      })
-    );
-  }, []);
-
   const metaRef = useRef({ profile, friendUids, blockedUids });
   useEffect(() => {
     metaRef.current = { profile, friendUids, blockedUids };
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN && wsAuthedRef.current) {
-      pushHello(ws);
-    }
-  }, [profile, friendUids, blockedUids, pushHello]);
+    rtRef.current?.updateMeta(profile, friendUids, blockedUids);
+  }, [profile, friendUids, blockedUids]);
 
-  // Sync joined forum room over WebSocket
+  // Connect global Firestore real-time presence, matchmaking & 1-on-1 chat (single instance per browser UID)
   useEffect(() => {
-    const prev = activeForumSlugRef.current;
-    activeForumSlugRef.current = activeForumSlug;
-    if (!wsAuthedRef.current) return;
-    if (prev && prev !== activeForumSlug) {
-      sendWs({ type: 'forum:leave', slug: prev });
-    }
-    if (activeForumSlug) {
-      sendWs({ type: 'forum:join', slug: activeForumSlug });
-    }
-  }, [activeForumSlug, sendWs]);
-
-  const runHttpSyncRef = useRef<
-    (action?: {
-      type: 'heartbeat' | 'queue:join' | 'queue:leave' | 'match:leave' | 'chat:message' | 'chat:typing';
-      mode?: 'global' | 'interest';
-      interest?: string;
-      text?: string;
-      isTyping?: boolean;
-      reason?: 'left' | 'blocked';
-    }) => Promise<void>
-  >(async () => {});
-
-  useEffect(() => {
-    runHttpSyncRef.current = async (action) => {
-      if (transportModeRef.current !== 'http') return;
-      if (!action && httpSyncBusyRef.current) return;
-      httpSyncBusyRef.current = true;
-      try {
-        const { profile: p, friendUids: f, blockedUids: b } = metaRef.current;
-        const res = await api.liveSync({
-          interests: [...p.interests, ...p.customInterests],
-          friendUids: Array.from(f),
-          blockedUids: Array.from(b),
-          action,
-        });
-        setWsConnected(true);
-        setActionError('');
-        setPresence(res.presence);
-        setOnlineFriendUids(new Set(res.onlineFriendUids));
-        if (res.blockedReason) {
-          setSlangWarning(res.blockedReason);
-        }
-        if (res.match) {
-          setIsSearching(false);
-          setMatchMode(res.match.mode);
-          setPartner(res.match.partner);
-          setSharedInterest(res.match.sharedInterest);
-          setStrangerMessages(res.match.messages);
-          setPartnerTyping(res.match.partnerTyping);
+    const client = new FirestoreRealtimeClient(
+      metaRef.current.profile,
+      metaRef.current.friendUids,
+      metaRef.current.blockedUids,
+      {
+        onConnectionState: (connected, error) => {
+          setWsConnected(connected);
+          if (connected) {
+            setActionError('');
+          } else if (error) {
+            setActionError(error);
+          }
+        },
+        onPresence: (nextPresence) => {
+          setPresence(nextPresence);
+        },
+        onOnlineFriends: (uids) => {
+          setOnlineFriendUids(uids);
+        },
+        onQueueJoined: (joinedMode) => {
+          setMatchMode(joinedMode);
+          setIsSearching(true);
           setEndedNotice('');
           setEndedMode(null);
-          setSection((curr) => (curr === 'global' || curr === 'interest' ? res.match!.mode : curr));
-        } else if (res.endedNotice) {
+        },
+        onQueueLeft: () => {
+          setIsSearching(false);
+          if (!partnerRef.current) setMatchMode(null);
+        },
+        onMatchFound: (_roomId, foundMode, foundPartner, shared) => {
+          setIsSearching(false);
+          setMatchMode(foundMode);
+          setPartner(foundPartner);
+          setSharedInterest(shared || '');
+          setStrangerMessages([]);
+          setPartnerTyping(false);
+          setEndedNotice('');
+          setEndedMode(null);
+          setSlangWarning('');
+          setActionError('');
+          setSection((curr) => (curr === 'global' || curr === 'interest' ? foundMode : curr));
+        },
+        onMatchEnded: (reason) => {
           setPartner(null);
           setIsSearching(false);
           setPartnerTyping(false);
@@ -224,336 +174,76 @@ export const AppShell: React.FC<AppShellProps> = ({
             setEndedMode(currMode);
             return null;
           });
-          setEndedNotice(res.endedNotice);
-        } else if (res.queueMode) {
-          setIsSearching(true);
-          setMatchMode(res.queueMode);
-        }
-      } catch (err) {
-        console.error('Live sync error:', err);
-      } finally {
-        httpSyncBusyRef.current = false;
-      }
-    };
-  }, []);
-
-  // Connect real-time WebSocket (Express / custom WS URL), with instant automatic HTTP Live Sync fallback on Cloudflare Pages
-  useEffect(() => {
-    let closed = false;
-    let reconnectTimer: number | null = null;
-    let connectTimeout: number | null = null;
-    let attempt = 0;
-    let wsEverOpened = false;
-
-    const startHttpFallback = () => {
-      if (closed || transportModeRef.current === 'http') return;
-      transportModeRef.current = 'http';
-      setWsConnected(true);
-      setActionError('');
-      // Immediately flush any search the user already clicked
-      if (isSearchingRef.current && lastQueueRef.current) {
-        void runHttpSyncRef.current({
-          type: 'queue:join',
-          mode: lastQueueRef.current.mode,
-          interest: lastQueueRef.current.interest,
-        });
-      } else {
-        void runHttpSyncRef.current({ type: 'heartbeat' });
-      }
-      const tick = () => {
-        if (closed || transportModeRef.current !== 'http') return;
-        const fast = isSearchingRef.current || Boolean(partnerRef.current);
-        httpSyncTimerRef.current = window.setTimeout(() => {
-          if (closed || transportModeRef.current !== 'http') return;
-          void runHttpSyncRef.current().finally(tick);
-        }, fast ? 1800 : 6000);
-      };
-      tick();
-    };
-
-    const connect = () => {
-      if (closed) return;
-      let ws: WebSocket;
-      try {
-        ws = new WebSocket(getWebSocketUrl());
-      } catch {
-        startHttpFallback();
-        return;
-      }
-      wsRef.current = ws;
-      wsAuthedRef.current = false;
-
-      if (!wsEverOpened) {
-        connectTimeout = window.setTimeout(() => {
-          if (!closed && !wsEverOpened) {
-            try {
-              ws.close();
-            } catch {
-              // ignore
-            }
-            startHttpFallback();
-          }
-        }, 2800);
-      }
-
-      ws.onopen = () => {
-        if (connectTimeout) {
-          window.clearTimeout(connectTimeout);
-          connectTimeout = null;
-        }
-        wsEverOpened = true;
-        attempt = 0;
-        transportModeRef.current = 'ws';
-        if (httpSyncTimerRef.current) {
-          window.clearTimeout(httpSyncTimerRef.current);
-          httpSyncTimerRef.current = null;
-        }
-        setWsConnected(true);
-        pushHello(ws);
-      };
-
-      ws.onmessage = (event) => {
-        try {
-          const data = JSON.parse(event.data);
-          if (data.type === 'auth:ready') {
-            wsAuthedRef.current = true;
-            setActionError('');
-            if (activeForumSlugRef.current) {
-              ws.send(JSON.stringify({ type: 'forum:join', slug: activeForumSlugRef.current }));
-            }
-            if (isSearchingRef.current && lastQueueRef.current) {
-              ws.send(
-                JSON.stringify({
-                  type: 'queue:join',
-                  mode: lastQueueRef.current.mode,
-                  interest: lastQueueRef.current.interest,
-                })
-              );
-            }
-          } else if (data.type === 'auth:error') {
-            wsAuthedRef.current = false;
-            setActionError(data.reason || 'Live session expired. Please scan your Student ID again.');
-          } else if (data.type === 'presence:update') {
-            setPresence({
-              onlineCount: Number(data.onlineCount) || 0,
-              waitingCount: Number(data.waitingCount) || 0,
-              globalWaiting: Number(data.globalWaiting) || 0,
-              interestWaiting: Number(data.interestWaiting) || 0,
-            });
-          } else if (data.type === 'friends:status') {
-            setOnlineFriendUids(new Set(Array.isArray(data.onlineFriendUids) ? data.onlineFriendUids : []));
-          } else if (data.type === 'social:updated') {
-            void refreshSocial();
-          } else if (
-            data.type === 'forum:message' ||
-            data.type === 'forum:deleted' ||
-            data.type === 'forum:presence'
-          ) {
-            eventSeqRef.current += 1;
-            setForumLiveEvent({
-              type: data.type,
-              slug: String(data.slug || ''),
-              message: data.message,
-              messageId: data.messageId,
-              activeCount: typeof data.activeCount === 'number' ? data.activeCount : undefined,
-              seq: eventSeqRef.current,
-            });
-          } else if (
-            data.type === 'dm:message' ||
-            data.type === 'dm:deleted' ||
-            data.type === 'dm:cleared'
-          ) {
-            eventSeqRef.current += 1;
-            setDmLiveEvent({
-              type: data.type,
-              roomId: String(data.roomId || ''),
-              message: data.message,
-              messageId: data.messageId,
-              seq: eventSeqRef.current,
-            });
-          } else if (data.type === 'queue:joined') {
-            const joinedMode: 'global' | 'interest' = data.mode === 'interest' ? 'interest' : 'global';
-            setMatchMode(joinedMode);
-            setIsSearching(true);
-            setEndedNotice('');
-            setEndedMode(null);
-          } else if (data.type === 'queue:left') {
-            setIsSearching(false);
-            if (!partnerRef.current) setMatchMode(null);
-          } else if (data.type === 'match:found') {
-            const foundMode: 'global' | 'interest' = data.mode === 'interest' ? 'interest' : 'global';
-            setIsSearching(false);
-            setMatchMode(foundMode);
-            setPartner(data.partner);
-            setSharedInterest(data.sharedInterest || '');
-            setStrangerMessages([]);
-            setPartnerTyping(false);
-            setEndedNotice('');
-            setEndedMode(null);
-            setSlangWarning('');
-            setActionError('');
-            setSection((curr) => (curr === 'global' || curr === 'interest' ? foundMode : curr));
-          } else if (data.type === 'match:ended') {
-            setPartner(null);
-            setIsSearching(false);
-            setPartnerTyping(false);
-            setMatchMode((currMode) => {
-              setEndedMode(currMode);
-              return null;
-            });
-            setEndedNotice(
-              data.reason === 'disconnected'
-                ? 'The other student disconnected.'
-                : 'Conversation ended. Click Find a stranger to meet someone new.'
-            );
-          } else if (data.type === 'chat:message') {
-            setSlangWarning('');
-            setStrangerMessages((prev) => {
-              if (prev.some((m) => m.id === data.id)) return prev;
-              const next = [
-                ...prev,
-                {
-                  id: data.id,
-                  roomId: data.roomId,
-                  senderUid: data.senderUid,
-                  senderNickname: data.senderNickname,
-                  text: data.text,
-                  timestamp: data.timestamp,
-                },
-              ];
-              return next.length > 300 ? next.slice(next.length - 300) : next;
-            });
-          } else if (data.type === 'chat:blocked') {
-            setSlangWarning(data.reason || 'This message contains restricted language.');
-          } else if (data.type === 'chat:typing') {
-            setPartnerTyping(Boolean(data.isTyping));
-          }
-        } catch {
-          // ignore malformed frames
-        }
-      };
-
-      ws.onerror = () => {};
-
-      ws.onclose = () => {
-        if (connectTimeout) {
-          window.clearTimeout(connectTimeout);
-          connectTimeout = null;
-        }
-        wsAuthedRef.current = false;
-        if (closed) return;
-
-        // If /ws never opened on this host (e.g. Cloudflare Pages), switch immediately to real HTTP Live Sync
-        if (!wsEverOpened) {
-          startHttpFallback();
-          return;
-        }
-
-        setWsConnected(false);
-        if (partnerRef.current) {
-          setPartner(null);
-          setPartnerTyping(false);
-          setMatchMode((currMode) => {
-            setEndedMode(currMode);
-            return null;
+          setEndedNotice(
+            reason === 'disconnected'
+              ? 'The other student disconnected.'
+              : 'Conversation ended. Click Find a stranger to meet someone new.'
+          );
+        },
+        onMessage: (msg) => {
+          setSlangWarning('');
+          setStrangerMessages((prev) => {
+            if (prev.some((m) => m.id === msg.id)) return prev;
+            const next = [...prev, msg];
+            return next.length > 300 ? next.slice(next.length - 300) : next;
           });
-          setEndedNotice('Connection dropped. Please click Find a stranger once reconnected.');
-        }
-        attempt = Math.min(attempt + 1, 6);
-        const base = Math.min(1500 * Math.pow(1.6, attempt - 1), 12_000);
-        const jitter = Math.floor(Math.random() * 600);
-        reconnectTimer = window.setTimeout(connect, base + jitter);
-      };
-    };
+        },
+        onTyping: (isTyping) => {
+          setPartnerTyping(isTyping);
+        },
+        onSlangBlocked: (reason) => {
+          setSlangWarning(reason || 'This message contains restricted language.');
+        },
+      }
+    );
 
-    connect();
+    rtRef.current = client;
+    client.start();
 
     return () => {
-      closed = true;
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
-      if (connectTimeout) window.clearTimeout(connectTimeout);
-      if (httpSyncTimerRef.current) window.clearTimeout(httpSyncTimerRef.current);
-      wsRef.current?.close();
-    };
-  }, [pushHello, refreshSocial]);
-
-  const startQueue = useCallback(
-    (mode: 'global' | 'interest', interest?: string) => {
-      setActionError('');
-      setPartner(null);
-      setStrangerMessages([]);
-      setSlangWarning('');
-      setEndedNotice('');
-      setEndedMode(null);
-      setMatchMode(mode);
-      setIsSearching(true);
-      const cleanInterest = interest || '';
-      lastQueueRef.current = { mode, interest: cleanInterest };
-      if (transportModeRef.current === 'http') {
-        void runHttpSyncRef.current({
-          type: 'queue:join',
-          mode,
-          interest: cleanInterest,
-        });
-      } else if (wsAuthedRef.current) {
-        sendWs({
-          type: 'queue:join',
-          mode,
-          interest: cleanInterest,
-        });
+      client.stop();
+      if (rtRef.current === client) {
+        rtRef.current = null;
       }
-    },
-    [sendWs]
-  );
+    };
+  }, [profile.uid]);
+
+  const startQueue = useCallback((mode: 'global' | 'interest', interest?: string) => {
+    setActionError('');
+    setPartner(null);
+    setStrangerMessages([]);
+    setSlangWarning('');
+    setEndedNotice('');
+    setEndedMode(null);
+    setMatchMode(mode);
+    setIsSearching(true);
+    void rtRef.current?.joinQueue(mode, interest || '');
+  }, []);
 
   const cancelQueue = useCallback(() => {
     setIsSearching(false);
-    lastQueueRef.current = null;
     if (!partnerRef.current) setMatchMode(null);
-    if (transportModeRef.current === 'http') {
-      void runHttpSyncRef.current({ type: 'queue:leave' });
-    } else {
-      sendWs({ type: 'queue:leave' });
-    }
-  }, [sendWs]);
+    void rtRef.current?.cancelQueue();
+  }, []);
 
-  const sendStrangerMessage = useCallback(
-    (text: string) => {
-      if (transportModeRef.current === 'http') {
-        void runHttpSyncRef.current({ type: 'chat:message', text });
-      } else {
-        sendWs({ type: 'chat:message', text });
-      }
-    },
-    [sendWs]
-  );
+  const sendStrangerMessage = useCallback((text: string) => {
+    void rtRef.current?.sendMessage(text);
+  }, []);
 
-  const sendTyping = useCallback(
-    (isTyping: boolean) => {
-      if (transportModeRef.current === 'http') {
-        void runHttpSyncRef.current({ type: 'chat:typing', isTyping });
-      } else {
-        sendWs({ type: 'chat:typing', isTyping });
-      }
-    },
-    [sendWs]
-  );
+  const sendTyping = useCallback((isTyping: boolean) => {
+    void rtRef.current?.sendTyping(isTyping);
+  }, []);
 
   const leaveStrangerChat = useCallback(() => {
     const prevMode = matchMode;
-    if (transportModeRef.current === 'http') {
-      void runHttpSyncRef.current({ type: 'match:leave', reason: 'left' });
-    } else {
-      sendWs({ type: 'match:leave', reason: 'left' });
-    }
+    void rtRef.current?.leaveRoom('left', false);
     setPartner(null);
     setIsSearching(false);
     setPartnerTyping(false);
-    lastQueueRef.current = null;
     setMatchMode(null);
     setEndedMode(prevMode);
     setEndedNotice('You ended the conversation.');
-  }, [sendWs, matchMode]);
+  }, [matchMode]);
 
   const sendFriendRequest = useCallback(async () => {
     if (!partner || sendingFriendReqRef.current) return;
@@ -605,11 +295,7 @@ export const AppShell: React.FC<AppShellProps> = ({
         await refreshSocial();
         if (partner?.uid === targetUid) {
           const prevMode = matchMode;
-          if (transportModeRef.current === 'http') {
-            void runHttpSyncRef.current({ type: 'match:leave', reason: 'blocked' });
-          } else {
-            sendWs({ type: 'match:leave', reason: 'blocked' });
-          }
+          void rtRef.current?.leaveRoom('blocked', false);
           setPartner(null);
           setMatchMode(null);
           setEndedMode(prevMode);
@@ -619,7 +305,7 @@ export const AppShell: React.FC<AppShellProps> = ({
         setActionError((err as Error)?.message || 'Could not block this user right now.');
       }
     },
-    [partner, sendWs, matchMode, refreshSocial]
+    [partner, matchMode, refreshSocial]
   );
 
   const reportPartner = useCallback(
@@ -665,7 +351,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   );
 
   const handleReset = async () => {
-    wsRef.current?.close();
+    rtRef.current?.stop();
     await onResetSession();
   };
 

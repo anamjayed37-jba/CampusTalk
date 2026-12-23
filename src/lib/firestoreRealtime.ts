@@ -67,8 +67,8 @@ export interface LiveRoomDoc {
   typingUntil: number;
 }
 
-const PRESENCE_STALE_MS = 75_000;
-const HEARTBEAT_MS = 25_000;
+const PRESENCE_STALE_MS = 65_000;
+const HEARTBEAT_MS = 20_000;
 
 function toMs(val: unknown): number {
   if (!val) return 0;
@@ -145,6 +145,7 @@ function extractPartnerFromRoom(room: LiveRoomDoc, myUid: string): StrangerPartn
 }
 
 export interface FirestoreRealtimeCallbacks {
+  onConnectionState?: (connected: boolean, error?: string) => void;
   onPresence: (presence: LivePresence) => void;
   onOnlineFriends: (uids: Set<string>) => void;
   onQueueJoined: (mode: RealtimeMode) => void;
@@ -198,10 +199,22 @@ export class FirestoreRealtimeClient {
       void this.writePresence();
     }, HEARTBEAT_MS);
 
-    const q = query(collection(db, 'livePresence'), limit(300));
+    const handlePageHide = () => {
+      void deleteDoc(doc(db, 'liveQueues', this.profile.uid)).catch(() => {});
+      void deleteDoc(doc(db, 'livePresence', this.profile.uid)).catch(() => {});
+    };
+    window.addEventListener('pagehide', handlePageHide);
+    this.cleanupUnload = () => window.removeEventListener('pagehide', handlePageHide);
+
+    const q = query(
+      collection(db, 'livePresence'),
+      where('status', 'in', ['online', 'waiting', 'chatting']),
+      limit(300)
+    );
     this.unsubPresence = onSnapshot(
       q,
       (snap) => {
+        this.cb.onConnectionState?.(true);
         const now = Date.now();
         let online = 0;
         let globalWaiting = 0;
@@ -237,9 +250,12 @@ export class FirestoreRealtimeClient {
       },
       (err) => {
         console.error('Firestore presence error:', err);
+        this.cb.onConnectionState?.(false, 'Could not connect to live server. Retrying…');
       }
     );
   }
+
+  private cleanupUnload: (() => void) | null = null;
 
   updateMeta(profile: PublicProfile, friendUids: Set<string>, blockedUids: Set<string>) {
     this.profile = profile;
@@ -325,7 +341,7 @@ export class FirestoreRealtimeClient {
     void this.tryPair();
     this.matchPollTimer = window.setInterval(() => {
       void this.tryPair();
-    }, 3500);
+    }, 2500);
   }
 
   private async tryPair() {
@@ -459,48 +475,61 @@ export class FirestoreRealtimeClient {
       return;
     }
 
-    this.unsubRoom = onSnapshot(doc(db, 'liveRooms', roomId), (snap) => {
-      if (!snap.exists()) return;
-      const room = snap.data() as LiveRoomDoc;
-      if (room.status === 'ended' && room.endedBy !== this.profile.uid) {
-        this.stopRoomWatch();
-        this.currentRoomId = null;
-        this.cb.onMatchEnded(room.endedReason === 'disconnected' ? 'disconnected' : 'left');
-        void this.writePresence();
-        return;
+    this.unsubRoom = onSnapshot(
+      doc(db, 'liveRooms', roomId),
+      (snap) => {
+        if (!snap.exists()) return;
+        const room = snap.data() as LiveRoomDoc;
+        if (room.status === 'ended' && room.endedBy !== this.profile.uid) {
+          this.stopRoomWatch();
+          this.currentRoomId = null;
+          this.cb.onMatchEnded(room.endedReason === 'disconnected' ? 'disconnected' : 'left');
+          void this.writePresence();
+          return;
+        }
+        const isPartnerTyping =
+          Boolean(room.typingUid) &&
+          room.typingUid !== this.profile.uid &&
+          Number(room.typingUntil) > Date.now();
+        this.cb.onTyping(isPartnerTyping);
+      },
+      (err) => {
+        console.error('Live room snapshot error:', err);
+        this.cb.onConnectionState?.(false, 'Connection interrupted. Retrying…');
       }
-      const isPartnerTyping =
-        Boolean(room.typingUid) &&
-        room.typingUid !== this.profile.uid &&
-        Number(room.typingUntil) > Date.now();
-      this.cb.onTyping(isPartnerTyping);
-    });
+    );
 
     const msgQ = query(
       collection(db, `liveRooms/${roomId}/messages`),
       orderBy('createdAt', 'asc'),
       limit(120)
     );
-    this.unsubRoomMsgs = onSnapshot(msgQ, (snap) => {
-      snap.docs.forEach((d) => {
-        if (this.seenMsgIds.has(d.id)) return;
-        this.seenMsgIds.add(d.id);
-        const data = d.data() as {
-          senderUid: string;
-          senderNickname: string;
-          text: string;
-          createdAt?: unknown;
-        };
-        this.cb.onMessage({
-          id: d.id,
-          roomId,
-          senderUid: data.senderUid,
-          senderNickname: data.senderNickname,
-          text: data.text,
-          timestamp: toMs(data.createdAt) || Date.now(),
+    this.unsubRoomMsgs = onSnapshot(
+      msgQ,
+      (snap) => {
+        snap.docs.forEach((d) => {
+          if (this.seenMsgIds.has(d.id)) return;
+          this.seenMsgIds.add(d.id);
+          const data = d.data() as {
+            senderUid: string;
+            senderNickname: string;
+            text: string;
+            createdAt?: unknown;
+          };
+          this.cb.onMessage({
+            id: d.id,
+            roomId,
+            senderUid: data.senderUid,
+            senderNickname: data.senderNickname,
+            text: data.text,
+            timestamp: toMs(data.createdAt) || Date.now(),
+          });
         });
-      });
-    });
+      },
+      (err) => {
+        console.error('Live room messages error:', err);
+      }
+    );
   }
 
   async sendMessage(text: string) {
@@ -587,6 +616,10 @@ export class FirestoreRealtimeClient {
 
   stop() {
     this.active = false;
+    if (this.cleanupUnload) {
+      this.cleanupUnload();
+      this.cleanupUnload = null;
+    }
     if (this.heartbeatTimer) {
       window.clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;

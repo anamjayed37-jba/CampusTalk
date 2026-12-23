@@ -15,14 +15,38 @@ import type {
   VerificationResult,
 } from '../types';
 
-// Keep session token strictly in JS memory; the browser holds the HttpOnly session cookie.
-let inMemorySessionToken: string | null = null;
+const SESSION_TOKEN_KEY = 'campustalk_local_v1_session_token';
+
+function readStoredSessionToken(): string | null {
+  try {
+    const val = window.localStorage.getItem(SESSION_TOKEN_KEY);
+    return val && val.includes('.') ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+// Keep session token in memory + localStorage (strictly per-browser, wiped on reset/clear history)
+// so in-app browsers like Messenger/Instagram/WhatsApp never drop sessions if cookies are restricted.
+let inMemorySessionToken: string | null = readStoredSessionToken();
 
 export function setSessionToken(token: string | null) {
   inMemorySessionToken = token;
+  try {
+    if (token) {
+      window.localStorage.setItem(SESSION_TOKEN_KEY, token);
+    } else {
+      window.localStorage.removeItem(SESSION_TOKEN_KEY);
+    }
+  } catch {
+    // ignore storage errors gracefully
+  }
 }
 
 export function getSessionToken(): string | null {
+  if (!inMemorySessionToken) {
+    inMemorySessionToken = readStoredSessionToken();
+  }
   return inMemorySessionToken;
 }
 
@@ -419,8 +443,8 @@ export async function prepareStickerMedia(
   file: File,
   options?: { gifOnly?: boolean }
 ): Promise<string> {
-  const MAX_BYTES = 2 * 1024 * 1024;
   const gifOnly = Boolean(options?.gifOnly);
+  const MAX_BYTES = gifOnly ? 650 * 1024 : 2 * 1024 * 1024;
   const lowerName = (file.name || '').toLowerCase();
   const isGifType = file.type === 'image/gif' || lowerName.endsWith('.gif');
 
@@ -434,7 +458,7 @@ export async function prepareStickerMedia(
     if (file.size > MAX_BYTES) {
       throw new Error(
         gifOnly
-          ? 'This GIF is over 2 MB. Please choose a smaller GIF.'
+          ? 'This GIF is over 650 KB. Please choose a smaller GIF for global sharing.'
           : 'This GIF or sticker is over 2 MB. Please choose a smaller GIF or sticker.'
       );
     }

@@ -16,6 +16,12 @@ import {
 } from 'lucide-react';
 import { api, prepareStickerMedia } from '../lib/api';
 import {
+  deleteGlobalForumMessage,
+  fetchGlobalForumRecentCount,
+  postGlobalForumMessage,
+  subscribeGlobalForumMessages,
+} from '../lib/firestoreForums';
+import {
   FEATURED_UNIVERSITIES,
   UNIVERSITY_DIRECTORY,
   type UniversityEntry,
@@ -113,13 +119,6 @@ function saveCachedForumMessages(slug: string, list: ForumMessage[]) {
   }
 }
 
-function mergeForumMessages(a: ForumMessage[], b: ForumMessage[]): ForumMessage[] {
-  const byId = new Map<string, ForumMessage>();
-  for (const m of a) if (m?.id) byId.set(m.id, m);
-  for (const m of b) if (m?.id) byId.set(m.id, m);
-  return Array.from(byId.values()).sort((x, y) => x.createdAt - y.createdAt);
-}
-
 export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
   profile,
   activeSlug,
@@ -171,22 +170,40 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
         for (const s of data.summaries) {
           map[s.slug] = s;
         }
-        setSummaries(map);
-      } catch (err) {
-        console.error('Could not load forum summaries:', err);
+        setSummaries((prev) => ({ ...prev, ...map }));
+      } catch {
+        // Fallback silently; active and home campus counts load directly from global Firestore
       } finally {
         if (mounted) setLoadingSummaries(false);
       }
+
+      if (myUniversity?.slug && mounted) {
+        try {
+          const globalMine = await fetchGlobalForumRecentCount(myUniversity.slug);
+          if (!mounted) return;
+          setSummaries((prev) => ({
+            ...prev,
+            [myUniversity.slug]: {
+              slug: myUniversity.slug,
+              messageCount: globalMine.count,
+              activeCount: prev[myUniversity.slug]?.activeCount || 0,
+              lastActivityAt: globalMine.lastActivityAt,
+            },
+          }));
+        } catch {
+          // non-fatal
+        }
+      }
     };
     void load();
-    const timer = window.setInterval(load, 30_000);
+    const timer = window.setInterval(load, 45_000);
     return () => {
       mounted = false;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [myUniversity?.slug]);
 
-  // Load messages for selected university forum
+  // Subscribe to real-time global messages for selected university forum
   useEffect(() => {
     if (!activeSlug) {
       setMessages([]);
@@ -195,7 +212,6 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
       setShowStickers(false);
       return;
     }
-    let cancelled = false;
     const cached = loadCachedForumMessages(activeSlug);
     if (cached.length > 0) {
       setMessages(cached);
@@ -205,35 +221,36 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
     setLoadingMsgs(cached.length === 0);
     setErrorMsg('');
     setWarning('');
-    api
-      .getForumMessages(activeSlug)
-      .then((data) => {
-        if (cancelled) return;
-        const merged = mergeForumMessages(cached, data.messages);
-        setMessages(merged);
-        saveCachedForumMessages(activeSlug, merged);
-        setActiveCount(Math.max(1, data.activeCount));
+
+    const unsubscribe = subscribeGlobalForumMessages(
+      activeSlug,
+      (liveMsgs) => {
+        setMessages(liveMsgs);
+        saveCachedForumMessages(activeSlug, liveMsgs);
+        const uniqueSenders = new Set(liveMsgs.map((m) => m.senderUid).filter(Boolean)).size;
+        setActiveCount(Math.max(1, uniqueSenders));
         setSummaries((prev) => ({
           ...prev,
           [activeSlug]: {
             slug: activeSlug,
-            messageCount: merged.length,
-            activeCount: data.activeCount,
-            lastActivityAt:
-              merged.length > 0 ? merged[merged.length - 1].createdAt : 0,
+            messageCount: liveMsgs.length,
+            activeCount: uniqueSenders,
+            lastActivityAt: liveMsgs.length > 0 ? liveMsgs[liveMsgs.length - 1].createdAt : 0,
           },
         }));
-      })
-      .catch((err) => {
-        if (!cancelled && cached.length === 0) {
-          setErrorMsg((err as Error)?.message || 'Could not load this discussion forum right now.');
+        setLoadingMsgs(false);
+      },
+      (err) => {
+        console.error('Global forum stream error:', err);
+        setLoadingMsgs(false);
+        if (cached.length === 0) {
+          setErrorMsg('Could not connect to this forum right now. Please try again.');
         }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingMsgs(false);
-      });
+      }
+    );
+
     return () => {
-      cancelled = true;
+      unsubscribe();
     };
   }, [activeSlug]);
 
@@ -367,13 +384,16 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
     setErrorMsg('');
     setSending(true);
     try {
-      const data = await api.postForumMessage(activeSlug, {
+      const posted = await postGlobalForumMessage({
+        slug: activeSlug,
+        senderUid: profile.uid,
+        nickname: profile.nickname,
+        hideNickname,
         text: text.slice(0, 800),
         mediaBase64: media,
-        hideNickname,
       });
       setMessages((prev) => {
-        const next = prev.some((m) => m.id === data.message.id) ? prev : [...prev, data.message];
+        const next = prev.some((m) => m.id === posted.id) ? prev : [...prev, posted];
         saveCachedForumMessages(activeSlug, next);
         return next;
       });
@@ -393,7 +413,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
     if (!activeSlug) return;
     setErrorMsg('');
     try {
-      await api.deleteForumMessage(activeSlug, msgId);
+      await deleteGlobalForumMessage(activeSlug, msgId);
       setMessages((prev) => {
         const next = prev.filter((m) => m.id !== msgId);
         saveCachedForumMessages(activeSlug, next);
@@ -428,7 +448,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
                 <div className="flex items-center gap-2.5 text-xs text-[#a8b2ca] mt-0.5">
                   <span className="inline-flex items-center gap-1 text-[#6ee7c2] font-semibold tabular-nums">
                     <Users className="w-3.5 h-3.5" />
-                    {activeCount} viewing
+                    {activeCount} active
                   </span>
                   <span>·</span>
                   <span>{activeUni.type}</span>
@@ -600,8 +620,8 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
               type="button"
               onClick={() => fileInputRef.current?.click()}
               disabled={mediaBusy || sending}
-              title="Upload GIF only (no images)"
-              aria-label="Upload GIF only from your device"
+              title="Upload GIF only (max 650 KB, no images)"
+              aria-label="Upload GIF only from your device (max 650 KB)"
               className="h-11 px-3 rounded-xl bg-white/[0.06] border border-white/12 text-[#d7cbff] hover:bg-[#9278ff]/20 hover:border-[#9278ff]/45 flex items-center gap-1.5 text-xs font-bold transition-colors cursor-pointer shrink-0"
             >
               {mediaBusy ? (

@@ -134,6 +134,106 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["roomId", "senderUid", "senderNickname", "university", "topic", "text", "createdAt"]
+    },
+    "LivePresence": {
+      "title": "Global Live Browser Presence",
+      "description": "Anonymous heartbeat for browser-scoped student sessions (zero PII). Synced globally across all Wi-Fi, cellular, and in-app browsers.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "nickname": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "status": { "type": "string", "enum": ["online", "waiting", "chatting"] },
+        "queueMode": { "type": "string", "enum": ["global", "interest", "none"] },
+        "lastSeenAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "nickname", "status", "queueMode", "lastSeenAt"]
+    },
+    "LiveQueue": {
+      "title": "Global Live Matchmaking Queue",
+      "description": "Anonymous matchmaking entry for Global or same-university Interest Chat (zero PII).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "nickname": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "university": { "type": "string", "maxLength": 120 },
+        "universityKey": { "type": "string", "maxLength": 120 },
+        "department": { "type": "string", "maxLength": 100 },
+        "interests": { "type": "array", "description": "Visible interests (max 40)." },
+        "showUniversityInGlobal": { "type": "boolean" },
+        "showInterestsInGlobal": { "type": "boolean" },
+        "mode": { "type": "string", "enum": ["global", "interest"] },
+        "queueInterest": { "type": "string", "maxLength": 60 },
+        "blockedUids": { "type": "array", "description": "Blocked UIDs (max 200)." },
+        "lastPartnerUid": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["waiting", "matched"] },
+        "matchedRoomId": { "type": "string", "maxLength": 260 },
+        "partnerUid": { "type": "string", "maxLength": 128 },
+        "sharedInterest": { "type": "string", "maxLength": 60 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "nickname", "university", "universityKey", "department", "interests", "showUniversityInGlobal", "showInterestsInGlobal", "mode", "queueInterest", "blockedUids", "lastPartnerUid", "status", "matchedRoomId", "partnerUid", "sharedInterest", "updatedAt"]
+    },
+    "LiveRoom": {
+      "title": "Global Live Stranger Chat Room",
+      "description": "Real-time 1-on-1 anonymous stranger chat room shared across all networks.",
+      "type": "object",
+      "properties": {
+        "participants": { "type": "array", "description": "Exactly 2 distinct browser UIDs." },
+        "mode": { "type": "string", "enum": ["global", "interest"] },
+        "sharedInterest": { "type": "string", "maxLength": 60 },
+        "status": { "type": "string", "enum": ["active", "ended"] },
+        "endedBy": { "type": "string", "maxLength": 128 },
+        "endedReason": { "type": "string", "maxLength": 32 },
+        "userAUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userANick": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "userAUni": { "type": "string", "maxLength": 120 },
+        "userADept": { "type": "string", "maxLength": 100 },
+        "userAInterests": { "type": "array" },
+        "userAShowUni": { "type": "boolean" },
+        "userAShowInt": { "type": "boolean" },
+        "userBUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userBNick": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "userBUni": { "type": "string", "maxLength": 120 },
+        "userBDept": { "type": "string", "maxLength": 100 },
+        "userBInterests": { "type": "array" },
+        "userBShowUni": { "type": "boolean" },
+        "userBShowInt": { "type": "boolean" },
+        "typingUid": { "type": "string", "maxLength": 128 },
+        "typingUntil": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["participants", "mode", "sharedInterest", "status", "endedBy", "endedReason", "userAUid", "userANick", "userAUni", "userADept", "userAInterests", "userAShowUni", "userAShowInt", "userBUid", "userBNick", "userBUni", "userBDept", "userBInterests", "userBShowUni", "userBShowInt", "typingUid", "typingUntil", "createdAt", "updatedAt"]
+    },
+    "LiveRoomMessage": {
+      "title": "Global Live Stranger Message",
+      "description": "Single text message inside a live 1-on-1 stranger room.",
+      "type": "object",
+      "properties": {
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderNickname": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 800 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["senderUid", "senderNickname", "text", "createdAt"]
+    },
+    "LiveForumMessage": {
+      "title": "Global 24-Hour University Forum Message",
+      "description": "Anonymous university forum message (text, emoji, or GIF-only) visible across all networks and auto-expired after 24 hours.",
+      "type": "object",
+      "properties": {
+        "universitySlug": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderLabel": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "isAnonymousAlias": { "type": "boolean" },
+        "text": { "type": "string", "maxLength": 800 },
+        "mediaUrl": { "type": "string", "maxLength": 920000 },
+        "mediaMime": { "type": "string", "enum": ["image/gif"] },
+        "createdAtMs": { "type": "integer" },
+        "expiresAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["universitySlug", "senderUid", "senderLabel", "isAnonymousAlias", "text", "createdAtMs", "expiresAtMs", "createdAt"]
     }
   },
   "firestore": {
@@ -172,6 +272,26 @@
     "/campusRooms/{roomId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/CampusMessage" },
       "description": "Group messages inside Campus Commons channels."
+    },
+    "/livePresence/{userId}": {
+      "schema": { "$ref": "#/entities/LivePresence" },
+      "description": "Global anonymous live presence across all Wi-Fi, cellular, and in-app browsers."
+    },
+    "/liveQueues/{userId}": {
+      "schema": { "$ref": "#/entities/LiveQueue" },
+      "description": "Global matchmaking queue entries for Two Strangers chat."
+    },
+    "/liveRooms/{roomId}": {
+      "schema": { "$ref": "#/entities/LiveRoom" },
+      "description": "Global 1-on-1 anonymous stranger chat rooms."
+    },
+    "/liveRooms/{roomId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/LiveRoomMessage" },
+      "description": "Messages inside a live 1-on-1 stranger chat room."
+    },
+    "/liveForums/{slug}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/LiveForumMessage" },
+      "description": "24-hour anonymous university forum messages (text, emojis, GIF-only)."
     }
   }
 }

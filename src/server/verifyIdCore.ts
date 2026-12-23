@@ -495,7 +495,7 @@ export function isOriginAllowed(
   forwardedHostHeader?: string | undefined,
   extra?: { appUrl?: string; allowedOrigins?: string }
 ): boolean {
-  if (!originHeader) return true; // non-browser calls / health checks
+  if (!originHeader || originHeader === 'null') return true; // non-browser calls / in-app WebView sandbox origins
   try {
     const parsedOrigin = new URL(originHeader);
     const originHost = parsedOrigin.host.toLowerCase();
