@@ -47,8 +47,21 @@ function CampusTalkApp() {
           }
         }
       });
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      const latestProfile = getLocalProfile();
+      const latestSession = getLocalSessionInfo();
+      setProfile(latestProfile);
+      setSessionInfo(latestSession);
+      if (!latestProfile || !latestSession) {
+        setRoute((curr) => (curr === 'app' ? 'landing' : curr));
+      }
+    };
+    window.addEventListener('pageshow', handlePageShow);
+
     return () => {
       active = false;
+      window.removeEventListener('pageshow', handlePageShow);
     };
   }, []);
 

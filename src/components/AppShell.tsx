@@ -163,6 +163,10 @@ export const AppShell: React.FC<AppShellProps> = ({
   }, [profile.uid]);
 
   const metaRef = useRef({ profile, friendUids, blockedUids });
+  const onResetSessionRef = useRef(onResetSession);
+  useEffect(() => {
+    onResetSessionRef.current = onResetSession;
+  }, [onResetSession]);
   useEffect(() => {
     metaRef.current = { profile, friendUids, blockedUids };
     rtRef.current?.updateMeta(profile, friendUids, blockedUids);
@@ -214,6 +218,7 @@ export const AppShell: React.FC<AppShellProps> = ({
         },
         onMatchEnded: (reason) => {
           setPartner(null);
+          setStrangerMessages([]);
           setIsSearching(false);
           setPartnerTyping(false);
           setMatchMode((currMode) => {
@@ -242,6 +247,9 @@ export const AppShell: React.FC<AppShellProps> = ({
         onSlangBlocked: (reason) => {
           setSlangWarning(reason || 'This message contains restricted language.');
         },
+        onSessionCleared: () => {
+          void onResetSessionRef.current();
+        },
       }
     );
 
@@ -255,6 +263,13 @@ export const AppShell: React.FC<AppShellProps> = ({
       }
     };
   }, [profile.uid]);
+
+  // Verify any open room is still live when switching back into Global or Interest Chat
+  useEffect(() => {
+    if (section === 'global' || section === 'interest') {
+      void rtRef.current?.syncRoomHealth();
+    }
+  }, [section]);
 
   const startQueue = useCallback((mode: 'global' | 'interest', interest?: string) => {
     if (!wsConnected || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
@@ -290,6 +305,7 @@ export const AppShell: React.FC<AppShellProps> = ({
     const prevMode = matchMode;
     void rtRef.current?.leaveRoom('left', false);
     setPartner(null);
+    setStrangerMessages([]);
     setIsSearching(false);
     setPartnerTyping(false);
     setMatchMode(null);
@@ -390,6 +406,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   );
 
   const handleReset = async () => {
+    rtRef.current?.notifySessionReset();
     rtRef.current?.stop();
     clearLocalSocial();
     await onResetSession();
