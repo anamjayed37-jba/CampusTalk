@@ -88,6 +88,29 @@ async function hmacSha256Base64Url(message: string, secret: string): Promise<str
   return bytesToBase64Url(new Uint8Array(signature));
 }
 
+export async function resolveSigningSecret(
+  explicitSecret?: string,
+  fallbackKeyMaterial?: string
+): Promise<string> {
+  const fromArg = explicitSecret?.trim();
+  if (fromArg) return fromArg;
+  const fromEnv = getEnvVar('SESSION_SECRET')?.trim();
+  if (fromEnv) return fromEnv;
+
+  // Deterministic across all serverless/Cloudflare Workers isolates when GEMINI_API_KEY is set
+  const keyMat = (fallbackKeyMaterial || getEnvVar('GEMINI_API_KEY') || '').trim();
+  if (keyMat) {
+    const encoder = new TextEncoder();
+    const digest = await globalThis.crypto.subtle.digest(
+      'SHA-256',
+      encoder.encode(`campustalk-signing-v1:${keyMat}`)
+    );
+    return bytesToHex(new Uint8Array(digest));
+  }
+
+  return getSigningSecret();
+}
+
 export function getSigningSecret(explicitSecret?: string): string {
   const fromArg = explicitSecret?.trim();
   if (fromArg) return fromArg;
@@ -99,6 +122,76 @@ export function getSigningSecret(explicitSecret?: string): string {
     cachedSigningSecret = bytesToHex(bytes);
   }
   return cachedSigningSecret;
+}
+
+export function parseCookieHeader(cookieHeader: string | null | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        result[key] = decodeURIComponent(val);
+      } catch {
+        result[key] = val;
+      }
+    }
+  }
+  return result;
+}
+
+export interface EdgeSessionPayload {
+  uid: string;
+  profile: Record<string, unknown>;
+  sessionInfo: {
+    studyPeriod: string;
+    graduationYear: number;
+    verifiedAt: number;
+  };
+  iat: number;
+  exp: number;
+}
+
+export async function signEdgeSessionToken(
+  payload: EdgeSessionPayload,
+  explicitSecret?: string,
+  fallbackKeyMaterial?: string
+): Promise<string> {
+  const secret = await resolveSigningSecret(explicitSecret, fallbackKeyMaterial);
+  const encoded = bytesToBase64Url(new TextEncoder().encode(JSON.stringify(payload)));
+  const sig = await hmacSha256Base64Url(`esess:${encoded}`, secret);
+  return `${encoded}.${sig}`;
+}
+
+export async function verifyEdgeSessionToken(
+  token: string | null | undefined,
+  explicitSecret?: string,
+  fallbackKeyMaterial?: string
+): Promise<EdgeSessionPayload | null> {
+  if (!token || typeof token !== 'string') return null;
+  const dotIdx = token.indexOf('.');
+  if (dotIdx <= 0) return null;
+  const encoded = token.slice(0, dotIdx);
+  const sig = token.slice(dotIdx + 1);
+  if (!encoded || !sig || sig.includes('.')) return null;
+
+  const secret = await resolveSigningSecret(explicitSecret, fallbackKeyMaterial);
+  const expectedSig = await hmacSha256Base64Url(`esess:${encoded}`, secret);
+  if (!timingSafeEqualStrings(sig, expectedSig)) return null;
+
+  try {
+    const decodedJson = new TextDecoder().decode(base64UrlToBytes(encoded));
+    const parsed = JSON.parse(decodedJson) as EdgeSessionPayload;
+    if (!parsed.uid || !parsed.profile || typeof parsed.exp !== 'number' || Date.now() > parsed.exp) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 interface BucketEntry {
@@ -280,24 +373,25 @@ export interface VerificationTokenPayload {
 
 export async function signVerificationToken(
   payload: VerificationTokenPayload,
-  explicitSecret?: string
+  explicitSecret?: string,
+  fallbackKeyMaterial?: string
 ): Promise<string> {
+  const secret = await resolveSigningSecret(explicitSecret, fallbackKeyMaterial);
   const encoded = bytesToBase64Url(new TextEncoder().encode(JSON.stringify(payload)));
-  const sig = await hmacSha256Base64Url(`vid:${encoded}`, getSigningSecret(explicitSecret));
+  const sig = await hmacSha256Base64Url(`vid:${encoded}`, secret);
   return `${encoded}.${sig}`;
 }
 
 export async function verifyVerificationToken(
   token: string,
-  explicitSecret?: string
+  explicitSecret?: string,
+  fallbackKeyMaterial?: string
 ): Promise<VerificationTokenPayload | null> {
   if (typeof token !== 'string' || !token.includes('.')) return null;
   const [encoded, sig] = token.split('.');
   if (!encoded || !sig) return null;
-  const expectedSig = await hmacSha256Base64Url(
-    `vid:${encoded}`,
-    getSigningSecret(explicitSecret)
-  );
+  const secret = await resolveSigningSecret(explicitSecret, fallbackKeyMaterial);
+  const expectedSig = await hmacSha256Base64Url(`vid:${encoded}`, secret);
   if (!timingSafeEqualStrings(sig, expectedSig)) return null;
   try {
     const decodedJson = new TextDecoder().decode(base64UrlToBytes(encoded));
@@ -603,7 +697,8 @@ Current year: ${currentYear}. Be fast and forgiving of angles/lighting.`;
               verified: true,
               exp: Date.now() + 30 * 60_000, // 30 min window to enter
             },
-            sessionSecret
+            sessionSecret,
+            resolvedApiKey
           )
         : undefined;
 

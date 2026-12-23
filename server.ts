@@ -158,8 +158,8 @@ app.use(express.json({ limit: '14mb' }));
 
 app.use(
   (
-    err: { type?: string; status?: number },
-    _req: express.Request,
+    err: { type?: string; status?: number; message?: string },
+    req: express.Request,
     res: express.Response,
     next: express.NextFunction
   ) => {
@@ -168,6 +168,12 @@ app.use(
     }
     if (err?.type === 'entity.parse.failed') {
       return res.status(400).json({ error: 'Invalid JSON request body.' });
+    }
+    if (req.path.startsWith('/api')) {
+      console.error('[api] Unhandled error:', err?.message || err);
+      return res.status(err?.status && err.status >= 400 ? err.status : 500).json({
+        error: 'Something went wrong on the server. Please try again.',
+      });
     }
     next(err);
   }
