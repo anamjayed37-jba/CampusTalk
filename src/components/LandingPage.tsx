@@ -875,9 +875,9 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   Your next conversation starts here
                 </p>
                 <h2 className="font-display font-extrabold text-3xl sm:text-[42px] leading-[1.1] text-[#0e152b]">
-                  Find a new perspective.
+                  No names. Just strangers.
                   <br />
-                  <span className="ct-grad-text-dark">Or a new favourite person.</span>
+                  <span className="ct-grad-text-dark">And real campus talk.</span>
                 </h2>
               </div>
 
