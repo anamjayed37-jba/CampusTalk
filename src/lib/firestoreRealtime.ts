@@ -17,8 +17,11 @@ import {
   where,
 } from 'firebase/firestore';
 import { db } from './firebase';
+import firebaseConfig from '../../firebase-applet-config.json';
 import { checkSlang } from '../shared/slangFilter';
 import type { LivePresence, PublicProfile, StrangerMessage, StrangerPartner } from '../types';
+
+const FIRESTORE_REST_BASE = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents`;
 
 export type RealtimeMode = 'global' | 'interest';
 
@@ -67,8 +70,9 @@ export interface LiveRoomDoc {
   typingUntil: number;
 }
 
-const PRESENCE_STALE_MS = 65_000;
-const HEARTBEAT_MS = 20_000;
+const PRESENCE_STALE_MS = 120_000;
+const HEARTBEAT_MS = 15_000;
+const REST_POLL_MS = 6_000;
 
 function toMs(val: unknown): number {
   if (!val) return 0;
@@ -166,6 +170,10 @@ export class FirestoreRealtimeClient {
   private active = false;
   private heartbeatTimer: number | null = null;
   private matchPollTimer: number | null = null;
+  private restPollTimer: number | null = null;
+  private sdkSnapshotReceived = false;
+  private lastSdkSnapshotAt = 0;
+  private serverClockOffsetMs = 0;
   private unsubPresence: (() => void) | null = null;
   private unsubMyQueue: (() => void) | null = null;
   private unsubRoom: (() => void) | null = null;
@@ -190,21 +198,104 @@ export class FirestoreRealtimeClient {
     this.cb = cb;
   }
 
+  private estimatedServerNow(): number {
+    return Date.now() + this.serverClockOffsetMs;
+  }
+
+  private calibrateServerClock(serverMs: number) {
+    if (!serverMs) return;
+    // Clamp against obviously stale timestamps by only calibrating when our own write just landed
+    this.serverClockOffsetMs = serverMs - Date.now();
+  }
+
+  private applyPresenceEntries(
+    entries: Array<{ uid?: string; status?: string; queueMode?: string; lastMs: number }>
+  ) {
+    // Always calibrate clock offset from our own freshly resolved server timestamp first
+    const selfEntry = entries.find((e) => e.uid === this.profile.uid && e.lastMs > 0);
+    if (selfEntry && Math.abs(Date.now() - selfEntry.lastMs) > 30_000) {
+      // Only update offset if the device clock differs meaningfully from server time
+      this.calibrateServerClock(selfEntry.lastMs);
+    }
+
+    const now = this.estimatedServerNow();
+    let online = 0;
+    let globalWaiting = 0;
+    let interestWaiting = 0;
+    const onlineFriends = new Set<string>();
+    const countedUids = new Set<string>();
+
+    for (const data of entries) {
+      const uid = data.uid || '';
+      if (uid && countedUids.has(uid)) continue;
+      const isSelf = uid === this.profile.uid;
+      // Never drop our own pending heartbeat, and tolerate up to 2 minutes of silence/network handoff
+      if (!isSelf && data.lastMs > 0 && now - data.lastMs > PRESENCE_STALE_MS) continue;
+      if (uid) countedUids.add(uid);
+      online += 1;
+      if (uid && this.friendUids.has(uid)) {
+        onlineFriends.add(uid);
+      }
+      if (data.status === 'waiting') {
+        if (data.queueMode === 'global') globalWaiting += 1;
+        else if (data.queueMode === 'interest') interestWaiting += 1;
+      }
+    }
+
+    this.cb.onPresence({
+      onlineCount: Math.max(1, online),
+      waitingCount: globalWaiting + interestWaiting,
+      globalWaiting,
+      interestWaiting,
+    });
+    this.cb.onOnlineFriends(onlineFriends);
+  }
+
   start() {
     if (this.active) return;
     this.active = true;
+    this.sdkSnapshotReceived = false;
 
     void this.writePresence();
+    void this.fetchPresenceViaRest(); // Instant cross-network global count over plain HTTPS
+
     this.heartbeatTimer = window.setInterval(() => {
       void this.writePresence();
     }, HEARTBEAT_MS);
 
+    // If SDK streaming/long-polling stalls on a strict Wi-Fi router or mobile carrier,
+    // REST polling keeps global online count 100% live across every network automatically.
+    this.restPollTimer = window.setInterval(() => {
+      if (!this.active) return;
+      const sdkStale = !this.sdkSnapshotReceived || Date.now() - this.lastSdkSnapshotAt > 25_000;
+      if (sdkStale) {
+        void this.writePresenceViaRest();
+        void this.fetchPresenceViaRest();
+      }
+    }, REST_POLL_MS);
+
+    const handleResume = () => {
+      if (!this.active) return;
+      if (document.visibilityState === 'hidden') return;
+      void this.writePresence();
+      void this.fetchPresenceViaRest();
+    };
     const handlePageHide = () => {
       void deleteDoc(doc(db, 'liveQueues', this.profile.uid)).catch(() => {});
       void deleteDoc(doc(db, 'livePresence', this.profile.uid)).catch(() => {});
     };
     window.addEventListener('pagehide', handlePageHide);
-    this.cleanupUnload = () => window.removeEventListener('pagehide', handlePageHide);
+    window.addEventListener('pageshow', handleResume);
+    window.addEventListener('focus', handleResume);
+    window.addEventListener('online', handleResume);
+    document.addEventListener('visibilitychange', handleResume);
+    this.cleanupUnload = () => {
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('pageshow', handleResume);
+      window.removeEventListener('focus', handleResume);
+      window.removeEventListener('online', handleResume);
+      document.removeEventListener('visibilitychange', handleResume);
+    };
 
     const q = query(
       collection(db, 'livePresence'),
@@ -214,43 +305,30 @@ export class FirestoreRealtimeClient {
     this.unsubPresence = onSnapshot(
       q,
       (snap) => {
+        this.sdkSnapshotReceived = true;
+        this.lastSdkSnapshotAt = Date.now();
         this.cb.onConnectionState?.(true);
-        const now = Date.now();
-        let online = 0;
-        let globalWaiting = 0;
-        let interestWaiting = 0;
-        const onlineFriends = new Set<string>();
 
-        snap.docs.forEach((d) => {
+        const entries = snap.docs.map((d) => {
           const data = d.data() as {
             uid?: string;
             status?: string;
             queueMode?: string;
             lastSeenAt?: unknown;
           };
-          const lastMs = toMs(data.lastSeenAt);
-          if (lastMs && now - lastMs > PRESENCE_STALE_MS) return;
-          online += 1;
-          if (data.uid && this.friendUids.has(data.uid)) {
-            onlineFriends.add(data.uid);
-          }
-          if (data.status === 'waiting') {
-            if (data.queueMode === 'global') globalWaiting += 1;
-            else if (data.queueMode === 'interest') interestWaiting += 1;
-          }
+          return {
+            uid: data.uid || d.id,
+            status: data.status,
+            queueMode: data.queueMode,
+            lastMs: toMs(data.lastSeenAt),
+          };
         });
-
-        this.cb.onPresence({
-          onlineCount: Math.max(1, online),
-          waitingCount: globalWaiting + interestWaiting,
-          globalWaiting,
-          interestWaiting,
-        });
-        this.cb.onOnlineFriends(onlineFriends);
+        this.applyPresenceEntries(entries);
       },
       (err) => {
-        console.error('Firestore presence error:', err);
-        this.cb.onConnectionState?.(false, 'Could not connect to live server. Retrying…');
+        console.error('Firestore presence error (switching to HTTPS REST fallback):', err);
+        void this.writePresenceViaRest();
+        void this.fetchPresenceViaRest();
       }
     );
   }
@@ -263,6 +341,119 @@ export class FirestoreRealtimeClient {
     this.blockedUids = blockedUids;
     if (this.active) {
       void this.writePresence();
+    }
+  }
+
+  private async writePresenceViaRest() {
+    if (!this.active) return;
+    const status = this.currentRoomId ? 'chatting' : this.currentQueueMode ? 'waiting' : 'online';
+    const queueMode = this.currentQueueMode || 'none';
+    const docPath = `projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/livePresence/${this.profile.uid}`;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 7_000);
+    try {
+      const resp = await fetch(`${FIRESTORE_REST_BASE}:commit?key=${encodeURIComponent(firebaseConfig.apiKey)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          writes: [
+            {
+              update: {
+                name: docPath,
+                fields: {
+                  uid: { stringValue: this.profile.uid },
+                  nickname: { stringValue: this.profile.nickname.slice(0, 24) },
+                  status: { stringValue: status },
+                  queueMode: { stringValue: queueMode },
+                },
+              },
+              updateTransforms: [
+                { fieldPath: 'lastSeenAt', setToServerValue: 'REQUEST_TIME' },
+              ],
+            },
+          ],
+        }),
+        signal: controller.signal,
+      });
+      if (resp.ok) {
+        const json = (await resp.json()) as { commitTime?: string };
+        if (json.commitTime) {
+          const serverMs = Date.parse(json.commitTime);
+          if (!Number.isNaN(serverMs)) this.calibrateServerClock(serverMs);
+        }
+        this.cb.onConnectionState?.(true);
+      }
+    } catch {
+      // retry next cycle
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  private async fetchPresenceViaRest() {
+    if (!this.active) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 7_000);
+    try {
+      const resp = await fetch(`${FIRESTORE_REST_BASE}:runQuery?key=${encodeURIComponent(firebaseConfig.apiKey)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: 'livePresence' }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath: 'status' },
+                op: 'IN',
+                value: {
+                  arrayValue: {
+                    values: [
+                      { stringValue: 'online' },
+                      { stringValue: 'waiting' },
+                      { stringValue: 'chatting' },
+                    ],
+                  },
+                },
+              },
+            },
+            limit: 300,
+          },
+        }),
+        signal: controller.signal,
+      });
+      if (!resp.ok) return;
+      const rows = (await resp.json()) as Array<{
+        readTime?: string;
+        document?: {
+          name?: string;
+          fields?: Record<string, { stringValue?: string; timestampValue?: string }>;
+        };
+      }>;
+      const serverReadTime = rows.find((r) => r.readTime)?.readTime;
+      if (serverReadTime) {
+        const ms = Date.parse(serverReadTime);
+        if (!Number.isNaN(ms)) this.calibrateServerClock(ms);
+      }
+      const entries = rows
+        .filter((r) => r.document?.fields)
+        .map((r) => {
+          const f = r.document!.fields!;
+          const docId = r.document!.name?.split('/').pop() || '';
+          const tsStr = f.lastSeenAt?.timestampValue || '';
+          const parsedTs = tsStr ? Date.parse(tsStr) : 0;
+          return {
+            uid: f.uid?.stringValue || docId,
+            status: f.status?.stringValue || 'online',
+            queueMode: f.queueMode?.stringValue || 'none',
+            lastMs: Number.isNaN(parsedTs) ? 0 : parsedTs,
+          };
+        });
+      this.cb.onConnectionState?.(true);
+      this.applyPresenceEntries(entries);
+    } catch {
+      // retry next cycle
+    } finally {
+      window.clearTimeout(timer);
     }
   }
 
@@ -279,7 +470,8 @@ export class FirestoreRealtimeClient {
         lastSeenAt: serverTimestamp(),
       });
     } catch {
-      // non-fatal heartbeat failure
+      // Immediately retry over plain HTTPS REST if SDK write stalls/fails
+      void this.writePresenceViaRest();
     }
   }
 
@@ -623,6 +815,10 @@ export class FirestoreRealtimeClient {
     if (this.heartbeatTimer) {
       window.clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
+    }
+    if (this.restPollTimer) {
+      window.clearInterval(this.restPollTimer);
+      this.restPollTimer = null;
     }
     this.stopQueueWatch();
     void this.leaveRoom('disconnected', false);

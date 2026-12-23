@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Loader2 } from 'lucide-react';
-import { api } from './lib/api';
+import { api, ApiError, getSessionToken } from './lib/api';
 import {
   clearAllBrowserData,
   getLocalProfile,
@@ -16,19 +15,15 @@ import type { PublicProfile, SessionInfo, ViewRoute } from './types';
 
 function CampusTalkApp() {
   const [route, setRoute] = useState<ViewRoute>('landing');
-  const [authReady, setAuthReady] = useState(false);
-  const [profile, setProfile] = useState<PublicProfile | null>(null);
-  const [sessionInfo, setSessionInfo] = useState<SessionInfo | null>(null);
+  const [profile, setProfile] = useState<PublicProfile | null>(() => getLocalProfile());
+  const [sessionInfo, setSessionInfo] = useState<SessionInfo | null>(() => getLocalSessionInfo());
 
   useEffect(() => {
     let active = true;
-    // Optimistically show cached browser identity only while confirming cookie is still intact
-    const cachedProfile = getLocalProfile();
-    const cachedSession = getLocalSessionInfo();
-    if (cachedProfile && cachedSession) {
-      setProfile(cachedProfile);
-      setSessionInfo(cachedSession);
-    }
+    // Never block first paint on slow mobile/neighbor Wi-Fi.
+    // Validate existing session in the background (or silently check cookie for returning users).
+    const hadCached = Boolean(getLocalProfile() && getLocalSessionInfo());
+    const hadToken = Boolean(getSessionToken());
 
     api
       .getMe()
@@ -38,16 +33,19 @@ function CampusTalkApp() {
         setSessionInfo(data.sessionInfo);
         saveLocalIdentity(data.profile, data.sessionInfo);
       })
-      .catch(() => {
+      .catch((err) => {
         if (!active) return;
-        // Cookie was cleared or missing — wipe ALL local browser data so everything starts fresh!
-        clearAllBrowserData();
-        setProfile(null);
-        setSessionInfo(null);
-        setRoute((curr) => (curr === 'app' ? 'verify' : curr));
-      })
-      .finally(() => {
-        if (active) setAuthReady(true);
+        const status = err instanceof ApiError ? err.status : 0;
+        // Only wipe local identity when the server explicitly says the session is missing/expired (401).
+        // Never wipe a user's session just because neighbor's Wi-Fi timed out temporarily!
+        if (status === 401) {
+          if (hadCached || hadToken) {
+            clearAllBrowserData();
+            setProfile(null);
+            setSessionInfo(null);
+            setRoute((curr) => (curr === 'app' ? 'verify' : curr));
+          }
+        }
       });
     return () => {
       active = false;
@@ -61,18 +59,6 @@ function CampusTalkApp() {
     setSessionInfo(null);
     setRoute('landing');
   };
-
-  if (!authReady) {
-    return (
-      <div className="min-h-[100dvh] flex items-center justify-center">
-        <div className="ct-ambient" />
-        <div className="flex flex-col items-center gap-3 text-[#c6d0e8]">
-          <Loader2 className="w-7 h-7 text-[#9278ff] animate-spin" />
-          <span className="text-sm font-medium">Loading CampusTalk…</span>
-        </div>
-      </div>
-    );
-  }
 
   return (
     <div className="min-h-[100dvh] relative">

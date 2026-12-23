@@ -60,21 +60,36 @@ export class ApiError extends Error {
 
 async function apiRequest<T>(
   path: string,
-  options: RequestInit = {}
+  options: RequestInit = {},
+  timeoutMs = 15_000
 ): Promise<T> {
   const headers = new Headers(options.headers);
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
   }
-  if (inMemorySessionToken && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${inMemorySessionToken}`);
+  const token = getSessionToken();
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
   }
 
-  const resp = await fetch(getApiUrl(path), {
-    ...options,
-    headers,
-    credentials: 'include',
-  });
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  let resp: Response;
+  try {
+    resp = await fetch(getApiUrl(path), {
+      ...options,
+      headers,
+      credentials: 'include',
+      signal: options.signal || controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiError('Connection timed out. Please check your internet and try again.', 408);
+    }
+    throw new ApiError('Network error. Please check your internet connection.', 0);
+  } finally {
+    window.clearTimeout(timer);
+  }
 
   const contentType = resp.headers.get('content-type') || '';
   if (!contentType.includes('application/json')) {
@@ -103,13 +118,17 @@ export interface SocialSnapshot {
 export const api = {
   // Passwordless Student ID entry & browser-scoped session
   async verifyStudentId(imageBase64: string, mimeType: string): Promise<VerificationResult> {
-    return apiRequest<VerificationResult>('/api/verify-id', {
-      method: 'POST',
-      body: JSON.stringify({ imageBase64, mimeType }),
-    });
+    return apiRequest<VerificationResult>(
+      '/api/verify-id',
+      {
+        method: 'POST',
+        body: JSON.stringify({ imageBase64, mimeType }),
+      },
+      35_000
+    );
   },
   async getMe(): Promise<SessionResponse> {
-    const data = await apiRequest<SessionResponse>('/api/auth/me');
+    const data = await apiRequest<SessionResponse>('/api/auth/me', {}, 6_000);
     setSessionToken(data.sessionToken);
     return data;
   },
