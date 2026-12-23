@@ -492,7 +492,7 @@ export class FirestoreRealtimeClient {
       }
     }, REST_POLL_MS);
 
-    this.isBackground = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    this.isBackground = false;
     this.closeBeaconSent = false;
 
     const handleOffline = () => {
