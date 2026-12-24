@@ -125,6 +125,9 @@ function loadStore(): StoreData {
 export const store: StoreData = loadStore();
 
 let saveTimer: NodeJS.Timeout | null = null;
+let saveInFlight = false;
+let saveDirty = false;
+
 function writeStoreSync() {
   try {
     ensureDirs();
@@ -136,12 +139,35 @@ function writeStoreSync() {
   }
 }
 
+async function writeStoreAsync() {
+  if (saveInFlight) {
+    saveDirty = true;
+    return;
+  }
+  saveInFlight = true;
+  try {
+    ensureDirs();
+    const tmp = `${STORE_PATH}.${process.pid}.tmp`;
+    const serialized = JSON.stringify(store);
+    await fs.promises.writeFile(tmp, serialized, 'utf8');
+    await fs.promises.rename(tmp, STORE_PATH);
+  } catch (err) {
+    console.error('[store] Failed to save store asynchronously:', err);
+  } finally {
+    saveInFlight = false;
+    if (saveDirty) {
+      saveDirty = false;
+      scheduleSave();
+    }
+  }
+}
+
 export function scheduleSave() {
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    writeStoreSync();
-  }, 150);
+    void writeStoreAsync();
+  }, 1000);
 }
 
 export function flushSave() {
@@ -150,6 +176,12 @@ export function flushSave() {
     saveTimer = null;
   }
   writeStoreSync();
+}
+
+export function isSafeObjectKey(val: unknown): val is string {
+  if (typeof val !== 'string') return false;
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(val)) return false;
+  return val !== '__proto__' && val !== 'constructor' && val !== 'prototype';
 }
 
 // ---------------------------------------------------------------------------
@@ -212,14 +244,20 @@ export function verifySessionToken(token: string | undefined | null): SessionPay
 }
 
 export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
-  const result: Record<string, string> = {};
+  const result: Record<string, string> = Object.create(null);
   if (!cookieHeader) return result;
   for (const part of cookieHeader.split(';')) {
     const idx = part.indexOf('=');
     if (idx <= 0) continue;
     const key = part.slice(0, idx).trim();
     const val = part.slice(idx + 1).trim();
-    if (key) result[key] = decodeURIComponent(val);
+    if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+    try {
+      result[key] = decodeURIComponent(val);
+    } catch {
+      // Ignore malformed percent-encoding instead of throwing URIError
+      result[key] = val;
+    }
   }
   return result;
 }
@@ -421,6 +459,19 @@ export function pruneExpiredForumMessages(): number {
     if (meta.expiresAt > 0 && now >= meta.expiresAt) {
       deleteMediaById(mid);
     }
+  }
+
+  const reqCutoff = now - 7 * 24 * 60 * 60 * 1000;
+  for (const [reqId, fReq] of Object.entries(store.friendRequests)) {
+    if (!fReq || (fReq.status !== 'pending' && (fReq.updatedAt || 0) < reqCutoff)) {
+      delete store.friendRequests[reqId];
+      removed += 1;
+    }
+  }
+
+  if (store.reports.length > 5000) {
+    store.reports = store.reports.slice(-5000);
+    removed += 1;
   }
 
   if (removed > 0) {

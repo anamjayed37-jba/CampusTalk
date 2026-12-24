@@ -29,6 +29,7 @@ import {
   type FeaturedUniversity,
 } from '../shared/universities';
 import { HERO_INTEREST_BUBBLES } from '../shared/interests';
+import { useBodyScrollLock } from '../lib/useBodyScrollLock';
 import { DirectoryModal, UniversityDetailModal } from './UniversityModal';
 import campusConnectImg from '../assets/images/campus_connect_illustration_1798040769273.jpg';
 import studentIdImg from '../assets/images/student_id_illustration_1798040768703.jpg';
@@ -136,16 +137,15 @@ export const LandingPage: React.FC<LandingPageProps> = ({
   // Expandable FAQ accordion state
   const [openFaqIdx, setOpenFaqIdx] = useState<number | null>(0);
 
+  useBodyScrollLock(Boolean(infoModal));
+
   useEffect(() => {
     if (!infoModal) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setInfoModal(null);
     };
     document.addEventListener('keydown', onKey);
     return () => {
-      document.body.style.overflow = prevOverflow;
       document.removeEventListener('keydown', onKey);
     };
   }, [infoModal]);
@@ -1531,7 +1531,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             role="dialog"
             aria-modal="true"
             aria-label={infoModal === 'guidelines' ? 'Community guidelines' : infoModal}
-            className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-[#050914]/84 ct-backdrop-fade"
+            className="fixed inset-0 z-[200] h-[100dvh] w-full max-h-[100dvh] overscroll-contain flex items-center justify-center p-4 bg-[#050914]/84 ct-backdrop-fade"
             onClick={() => setInfoModal(null)}
           >
             <div

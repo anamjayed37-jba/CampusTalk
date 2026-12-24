@@ -27,7 +27,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
 
     let friendlyText = 'We encountered a temporary issue loading this view.';
     if (this.state.message.includes('Missing or insufficient permissions')) {
-      friendlyText = 'Permission denied while accessing your account data. Please sign in again.';
+      friendlyText = 'Permission denied while accessing your session data. Please reload or scan your Student ID card again.';
     }
 
     return (

@@ -70,12 +70,12 @@ export interface LiveRoomDoc {
   typingUntil: number;
 }
 
-const PRESENCE_STALE_MS = 22_000;
+const PRESENCE_STALE_MS = 35_000;
 const BACKGROUND_CHAT_STALE_MS = 2 * 60 * 1000;
-const QUEUE_STALE_MS = 32_000;
-const HEARTBEAT_MS = 8_000;
-const SWEEP_INTERVAL_MS = 2_500;
-const REST_POLL_MS = 6_000;
+const QUEUE_STALE_MS = 50_000;
+const HEARTBEAT_MS = 15_000;
+const SWEEP_INTERVAL_MS = 3_000;
+const REST_POLL_MS = 12_000;
 const PARTNER_GRACE_MS = 6_000;
 const MIN_MANUAL_WRITE_GAP_MS = 2_500;
 const TAB_SYNC_CHANNEL = 'campustalk_tab_sync_v1';
@@ -222,6 +222,7 @@ export class FirestoreRealtimeClient {
   private currentPartnerUid = '';
   private roomJoinedAt = 0;
   private lastPartnerUid = '';
+  private lastMsgSentAt = 0;
   private isPairing = false;
   private seenMsgIds = new Set<string>();
 
@@ -484,11 +485,12 @@ export class FirestoreRealtimeClient {
     // REST polling keeps global online count live across every network automatically.
     this.restPollTimer = window.setInterval(() => {
       if (!this.active) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         this.goOffline();
         return;
       }
-      const sdkStale = !this.sdkSnapshotReceived || Date.now() - this.lastSdkSnapshotAt > 10_000;
+      const sdkStale = !this.sdkSnapshotReceived || Date.now() - this.lastSdkSnapshotAt > 18_000;
       if (sdkStale || this.isOffline) {
         void this.writePresenceViaRest();
         void this.fetchPresenceViaRest();
@@ -623,7 +625,7 @@ export class FirestoreRealtimeClient {
     const q = query(
       collection(db, 'livePresence'),
       where('status', 'in', ['online', 'waiting', 'chatting']),
-      limit(300)
+      limit(120)
     );
     this.unsubPresence = onSnapshot(
       q,
@@ -854,7 +856,7 @@ export class FirestoreRealtimeClient {
                 },
               },
             },
-            limit: 300,
+            limit: 120,
           },
         }),
         signal: controller.signal,
@@ -1245,6 +1247,8 @@ export class FirestoreRealtimeClient {
 
   async sendMessage(text: string) {
     if (!this.currentRoomId) return;
+    const now = Date.now();
+    if (now - this.lastMsgSentAt < 300) return;
     const clean = text.trim().slice(0, 800);
     if (!clean) return;
     const slang = checkSlang(clean);
@@ -1252,6 +1256,7 @@ export class FirestoreRealtimeClient {
       this.cb.onSlangBlocked(slang.reason || 'This message contains restricted language.');
       return;
     }
+    this.lastMsgSentAt = now;
     try {
       await addDoc(collection(db, `liveRooms/${this.currentRoomId}/messages`), {
         senderUid: this.profile.uid,

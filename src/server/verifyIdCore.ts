@@ -202,11 +202,19 @@ interface BucketEntry {
 
 export class SlidingRateLimiter {
   private buckets = new Map<string, BucketEntry>();
+  private readonly maxKeys = 25_000;
 
   allow(key: string, max: number, windowMs: number): boolean {
     const now = Date.now();
     const entry = this.buckets.get(key);
     if (!entry || now >= entry.resetAt) {
+      if (!entry && this.buckets.size >= this.maxKeys) {
+        this.cleanup(now);
+        if (this.buckets.size >= this.maxKeys) {
+          const oldestKey = this.buckets.keys().next().value;
+          if (oldestKey !== undefined) this.buckets.delete(oldestKey);
+        }
+      }
       this.buckets.set(key, { count: 1, resetAt: now + windowMs });
       return true;
     }
@@ -215,8 +223,7 @@ export class SlidingRateLimiter {
     return true;
   }
 
-  cleanup() {
-    const now = Date.now();
+  cleanup(now = Date.now()) {
     for (const [k, v] of this.buckets.entries()) {
       if (now >= v.resetAt) this.buckets.delete(k);
     }

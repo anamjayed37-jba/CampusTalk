@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useBodyScrollLock } from '../lib/useBodyScrollLock';
 import {
   Clock,
   Globe,
@@ -61,6 +63,7 @@ export const AppShell: React.FC<AppShellProps> = ({
 }) => {
   const [section, setSection] = useState<AppSection>('global');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  useBodyScrollLock(mobileNavOpen);
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
 
   const SECTION_ORDER: AppSection[] = ['global', 'interest', 'forums', 'friends', 'profile'];
@@ -598,21 +601,28 @@ export const AppShell: React.FC<AppShellProps> = ({
       </div>
 
       {/* Mobile Drawer */}
-      {mobileNavOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div className="ct-drawer-in w-[276px] h-full bg-[#0b1224] border-r border-white/12 shadow-2xl relative ct-safe-top ct-safe-bottom">
-            <button
-              onClick={() => setMobileNavOpen(false)}
-              aria-label="Close menu"
-              className="absolute top-4 right-4 w-8 h-8 rounded-full bg-white/10 text-white flex items-center justify-center cursor-pointer"
-            >
-              <X className="w-4 h-4" />
-            </button>
-            {sidebarContent}
-          </div>
-          <div className="flex-1 bg-black/68 ct-backdrop-fade" onClick={() => setMobileNavOpen(false)} />
-        </div>
-      )}
+      {mobileNavOpen &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Navigation menu"
+            className="fixed inset-0 z-[200] h-[100dvh] w-full overscroll-contain lg:hidden flex"
+          >
+            <div className="ct-drawer-in w-[276px] h-full bg-[#0b1224] border-r border-white/12 shadow-2xl relative ct-safe-top ct-safe-bottom">
+              <button
+                onClick={() => setMobileNavOpen(false)}
+                aria-label="Close menu"
+                className="absolute top-4 right-4 w-8 h-8 rounded-full bg-white/10 text-white flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+              {sidebarContent}
+            </div>
+            <div className="flex-1 bg-black/68 ct-backdrop-fade" onClick={() => setMobileNavOpen(false)} />
+          </div>,
+          document.body
+        )}
 
       {/* Main Content Area with Swipe Navigation & Unique Per-Page Transitions */}
       <main

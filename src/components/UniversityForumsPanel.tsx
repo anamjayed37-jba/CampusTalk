@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useBodyScrollLock } from '../lib/useBodyScrollLock';
 import {
   Ban,
   Check,
@@ -188,6 +190,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
   const [hiddenMsgIds, setHiddenMsgIds] = useState<Set<string>>(() => new Set());
   const [selectedProfileMsg, setSelectedProfileMsg] = useState<ForumMessage | null>(null);
   const [actionSheetMsg, setActionSheetMsg] = useState<ForumMessage | null>(null);
+  useBodyScrollLock(Boolean(selectedProfileMsg || actionSheetMsg));
   const [socialBusy, setSocialBusy] = useState(false);
   const [locallySentFriendUids, setLocallySentFriendUids] = useState<Set<string>>(() => new Set());
   const [vibeId, setVibeId] = useState<ChatVibeId>(loadSavedVibe);
@@ -1041,138 +1044,142 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
         </div>
 
         {/* Profile Tap Popover: Add Friend / Block */}
-        {selectedProfileMsg && (
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label={`Profile options for ${selectedProfileMsg.senderLabel}`}
-            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 ct-backdrop-fade"
-            onClick={() => setSelectedProfileMsg(null)}
-          >
+        {selectedProfileMsg &&
+          createPortal(
             <div
-              className="ct-popup-fade ct-glass-panel w-full max-w-xs rounded-2xl p-5 shadow-2xl space-y-4"
-              onClick={(e) => e.stopPropagation()}
+              role="dialog"
+              aria-modal="true"
+              aria-label={`Profile options for ${selectedProfileMsg.senderLabel}`}
+              className="fixed inset-0 z-[200] h-[100dvh] w-full max-h-[100dvh] overscroll-contain flex items-center justify-center p-4 bg-black/70 ct-backdrop-fade"
+              onClick={() => setSelectedProfileMsg(null)}
             >
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-11 h-11 rounded-full bg-gradient-to-br from-[#ae96ff] to-[#56c5e8] text-[#090f1f] font-extrabold text-base flex items-center justify-center shrink-0">
-                    {selectedProfileMsg.senderLabel.slice(0, 1).toUpperCase()}
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-base font-bold text-white truncate">
-                      {selectedProfileMsg.senderLabel}
+              <div
+                className="ct-popup-fade ct-glass-panel w-full max-w-xs rounded-2xl p-5 shadow-2xl space-y-4"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-11 h-11 rounded-full bg-gradient-to-br from-[#ae96ff] to-[#56c5e8] text-[#090f1f] font-extrabold text-base flex items-center justify-center shrink-0">
+                      {selectedProfileMsg.senderLabel.slice(0, 1).toUpperCase()}
                     </div>
-                    <div className="text-xs text-[#a8b2ca] truncate">
-                      {activeUni.name}
+                    <div className="min-w-0">
+                      <div className="text-base font-bold text-white truncate">
+                        {selectedProfileMsg.senderLabel}
+                      </div>
+                      <div className="text-xs text-[#a8b2ca] truncate">
+                        {activeUni.name}
+                      </div>
                     </div>
                   </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setSelectedProfileMsg(null)}
-                  aria-label="Close"
-                  className="w-8 h-8 rounded-full bg-white/10 text-white flex items-center justify-center cursor-pointer shrink-0"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="space-y-2">
-                {friendUids?.has(selectedProfileMsg.senderUid) ? (
-                  <div className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold text-[#9ef3d5] bg-[#6ee7c2]/15 border border-[#6ee7c2]/30">
-                    <Check className="w-4 h-4" />
-                    <span>Already friends</span>
-                  </div>
-                ) : outgoingRequestUids?.has(selectedProfileMsg.senderUid) ||
-                  locallySentFriendUids.has(selectedProfileMsg.senderUid) ? (
-                  <div className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold text-[#c8baff] bg-[#9278ff]/15 border border-[#9278ff]/30">
-                    <Clock className="w-4 h-4" />
-                    <span>Request sent</span>
-                  </div>
-                ) : (
                   <button
                     type="button"
-                    disabled={socialBusy || !onAddFriend}
-                    onClick={() => void handleAddFriendFromForum(selectedProfileMsg)}
-                    className="ct-btn-primary w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold cursor-pointer disabled:opacity-50"
+                    onClick={() => setSelectedProfileMsg(null)}
+                    aria-label="Close"
+                    className="w-8 h-8 rounded-full bg-white/10 text-white flex items-center justify-center cursor-pointer shrink-0"
                   >
-                    {socialBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <UserPlus className="w-4 h-4" />}
-                    <span>Add Friend</span>
+                    <X className="w-4 h-4" />
                   </button>
-                )}
+                </div>
 
-                <button
-                  type="button"
-                  disabled={socialBusy || !onBlockUser}
-                  onClick={() => void handleBlockOnlyFromForum(selectedProfileMsg)}
-                  className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold text-[#ff8eb2] bg-[#ff8eb2]/10 border border-[#ff8eb2]/25 hover:bg-[#ff8eb2]/20 transition-colors cursor-pointer disabled:opacity-50"
-                >
-                  <Ban className="w-4 h-4" />
-                  <span>Block</span>
-                </button>
+                <div className="space-y-2">
+                  {friendUids?.has(selectedProfileMsg.senderUid) ? (
+                    <div className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold text-[#9ef3d5] bg-[#6ee7c2]/15 border border-[#6ee7c2]/30">
+                      <Check className="w-4 h-4" />
+                      <span>Already friends</span>
+                    </div>
+                  ) : outgoingRequestUids?.has(selectedProfileMsg.senderUid) ||
+                    locallySentFriendUids.has(selectedProfileMsg.senderUid) ? (
+                    <div className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold text-[#c8baff] bg-[#9278ff]/15 border border-[#9278ff]/30">
+                      <Clock className="w-4 h-4" />
+                      <span>Request sent</span>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={socialBusy || !onAddFriend}
+                      onClick={() => void handleAddFriendFromForum(selectedProfileMsg)}
+                      className="ct-btn-primary w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold cursor-pointer disabled:opacity-50"
+                    >
+                      {socialBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <UserPlus className="w-4 h-4" />}
+                      <span>Add Friend</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={socialBusy || !onBlockUser}
+                    onClick={() => void handleBlockOnlyFromForum(selectedProfileMsg)}
+                    className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold text-[#ff8eb2] bg-[#ff8eb2]/10 border border-[#ff8eb2]/25 hover:bg-[#ff8eb2]/20 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <Ban className="w-4 h-4" />
+                    <span>Block</span>
+                  </button>
+                </div>
               </div>
-            </div>
-          </div>
-        )}
+            </div>,
+            document.body
+          )}
 
         {/* Long-Press / Menu Action Sheet: Report & Block / Add Friend */}
-        {actionSheetMsg && (
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label={`Message options for ${actionSheetMsg.senderLabel}`}
-            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-4 bg-black/70 ct-backdrop-fade"
-            onClick={() => setActionSheetMsg(null)}
-          >
+        {actionSheetMsg &&
+          createPortal(
             <div
-              className="ct-popup-fade ct-glass-panel w-full max-w-xs rounded-2xl p-4 shadow-2xl space-y-2.5"
-              onClick={(e) => e.stopPropagation()}
+              role="dialog"
+              aria-modal="true"
+              aria-label={`Message options for ${actionSheetMsg.senderLabel}`}
+              className="fixed inset-0 z-[200] h-[100dvh] w-full max-h-[100dvh] overscroll-contain flex items-end sm:items-center justify-center p-4 bg-black/70 ct-backdrop-fade"
+              onClick={() => setActionSheetMsg(null)}
             >
-              <div className="px-1 pb-2 border-b border-white/10">
-                <div className="text-sm font-bold text-white truncate">
-                  {actionSheetMsg.senderLabel}
+              <div
+                className="ct-popup-fade ct-glass-panel w-full max-w-xs rounded-2xl p-4 shadow-2xl space-y-2.5"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="px-1 pb-2 border-b border-white/10">
+                  <div className="text-sm font-bold text-white truncate">
+                    {actionSheetMsg.senderLabel}
+                  </div>
+                  {actionSheetMsg.text && !parsed.byMessageId.has(actionSheetMsg.id) && (
+                    <p className="text-xs text-[#a8b2ca] truncate mt-0.5">
+                      {actionSheetMsg.text}
+                    </p>
+                  )}
                 </div>
-                {actionSheetMsg.text && !parsed.byMessageId.has(actionSheetMsg.id) && (
-                  <p className="text-xs text-[#a8b2ca] truncate mt-0.5">
-                    {actionSheetMsg.text}
-                  </p>
-                )}
+
+                {!friendUids?.has(actionSheetMsg.senderUid) &&
+                  !outgoingRequestUids?.has(actionSheetMsg.senderUid) &&
+                  !locallySentFriendUids.has(actionSheetMsg.senderUid) && (
+                    <button
+                      type="button"
+                      disabled={socialBusy || !onAddFriend}
+                      onClick={() => void handleAddFriendFromForum(actionSheetMsg)}
+                      className="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-sm font-bold text-white bg-[#9278ff]/20 border border-[#9278ff]/35 hover:bg-[#9278ff]/30 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <UserPlus className="w-4 h-4 text-[#c8baff]" />
+                      <span>Add Friend</span>
+                    </button>
+                  )}
+
+                <button
+                  type="button"
+                  disabled={socialBusy}
+                  onClick={() => void handleReportAndBlock(actionSheetMsg)}
+                  className="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-sm font-bold text-[#ff9fbd] bg-[#ff8eb2]/15 border border-[#ff8eb2]/35 hover:bg-[#ff8eb2]/25 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <ShieldAlert className="w-4 h-4" />
+                  <span>Report &amp; Block</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActionSheetMsg(null)}
+                  className="w-full px-3.5 py-2 rounded-xl text-xs font-bold text-[#a8b2ca] bg-white/[0.05] hover:bg-white/10 transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
               </div>
-
-              {!friendUids?.has(actionSheetMsg.senderUid) &&
-                !outgoingRequestUids?.has(actionSheetMsg.senderUid) &&
-                !locallySentFriendUids.has(actionSheetMsg.senderUid) && (
-                  <button
-                    type="button"
-                    disabled={socialBusy || !onAddFriend}
-                    onClick={() => void handleAddFriendFromForum(actionSheetMsg)}
-                    className="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-sm font-bold text-white bg-[#9278ff]/20 border border-[#9278ff]/35 hover:bg-[#9278ff]/30 transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    <UserPlus className="w-4 h-4 text-[#c8baff]" />
-                    <span>Add Friend</span>
-                  </button>
-                )}
-
-              <button
-                type="button"
-                disabled={socialBusy}
-                onClick={() => void handleReportAndBlock(actionSheetMsg)}
-                className="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-sm font-bold text-[#ff9fbd] bg-[#ff8eb2]/15 border border-[#ff8eb2]/35 hover:bg-[#ff8eb2]/25 transition-colors cursor-pointer disabled:opacity-50"
-              >
-                <ShieldAlert className="w-4 h-4" />
-                <span>Report &amp; Block</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setActionSheetMsg(null)}
-                className="w-full px-3.5 py-2 rounded-xl text-xs font-bold text-[#a8b2ca] bg-white/[0.05] hover:bg-white/10 transition-colors cursor-pointer"
-              >
-                Cancel
-              </button>
-            </div>
-          </div>
-        )}
+            </div>,
+            document.body
+          )}
       </div>
     );
   }

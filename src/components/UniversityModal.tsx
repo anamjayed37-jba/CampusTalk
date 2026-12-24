@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { X, Search, MapPin, ArrowUpRight, GraduationCap } from 'lucide-react';
+import { useBodyScrollLock } from '../lib/useBodyScrollLock';
 import {
   UNIVERSITY_DIRECTORY,
   type FeaturedUniversity,
@@ -18,16 +19,15 @@ export const UniversityDetailModal: React.FC<UniversityDetailModalProps> = ({
   onClose,
   onJoin,
 }) => {
+  useBodyScrollLock(Boolean(university));
+
   useEffect(() => {
     if (!university) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     document.addEventListener('keydown', onKey);
     return () => {
-      document.body.style.overflow = prevOverflow;
       document.removeEventListener('keydown', onKey);
     };
   }, [university, onClose]);
@@ -39,7 +39,7 @@ export const UniversityDetailModal: React.FC<UniversityDetailModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label={university.name}
-      className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-[#050914]/84 ct-backdrop-fade"
+      className="fixed inset-0 z-[200] h-[100dvh] w-full max-h-[100dvh] overscroll-contain flex items-center justify-center p-4 bg-[#050914]/84 ct-backdrop-fade"
       onClick={onClose}
     >
       <div
@@ -134,16 +134,15 @@ export const DirectoryModal: React.FC<DirectoryModalProps> = ({ open, onClose, o
     });
   }, [search, filter]);
 
+  useBodyScrollLock(open);
+
   useEffect(() => {
     if (!open) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     document.addEventListener('keydown', onKey);
     return () => {
-      document.body.style.overflow = prevOverflow;
       document.removeEventListener('keydown', onKey);
     };
   }, [open, onClose]);
@@ -155,7 +154,7 @@ export const DirectoryModal: React.FC<DirectoryModalProps> = ({ open, onClose, o
       role="dialog"
       aria-modal="true"
       aria-label="Bangladesh University Directory"
-      className="fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-4 bg-[#050914]/86 ct-backdrop-fade"
+      className="fixed inset-0 z-[200] h-[100dvh] w-full max-h-[100dvh] overscroll-contain flex items-center justify-center p-3 sm:p-4 bg-[#050914]/86 ct-backdrop-fade"
       onClick={onClose}
     >
       <div

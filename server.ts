@@ -7,6 +7,7 @@ import express from 'express';
 import dotenv from 'dotenv';
 import { WebSocketServer, WebSocket } from 'ws';
 import { checkSlang } from './src/shared/slangFilter.ts';
+import { decodeActivity } from './src/shared/chatActivities.ts';
 import { UNIVERSITY_DIRECTORY } from './src/shared/universities.ts';
 import {
   SlidingRateLimiter,
@@ -23,6 +24,7 @@ import {
   extractMediaIdFromUrl,
   flushSave,
   getPersistentSigningSecret,
+  isSafeObjectKey,
   parseCookies,
   pruneExpiredForumMessages,
   resolveMediaFile,
@@ -49,7 +51,7 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const MAX_WS_PAYLOAD_BYTES = 16 * 1024;
 const MAX_TOTAL_WS_CLIENTS = 10_000;
-const MAX_WS_PER_IP = 250;
+const MAX_WS_PER_IP = 80;
 const PRESENCE_BROADCAST_INTERVAL_MS = 450;
 const HEARTBEAT_INTERVAL_MS = 30_000;
 const SKIP_COOLDOWN_MS = 12_000;
@@ -99,11 +101,17 @@ function getClientIp(req: http.IncomingMessage): string {
 }
 
 function isSameOrigin(req: http.IncomingMessage): boolean {
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (secFetchSite === 'cross-site') return false;
   return isOriginAllowed(
     typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
     typeof req.headers.host === 'string' ? req.headers.host : undefined,
     typeof req.headers['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'] : undefined
   );
+}
+
+function hasOwn(obj: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
 }
 
 function isHttpsRequest(req: express.Request): boolean {
@@ -131,14 +139,19 @@ function extractSessionToken(req: http.IncomingMessage): string | null {
   const authHeader = req.headers.authorization;
   if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
     const t = authHeader.slice(7).trim();
-    if (t) return t;
+    if (t && t.length <= 2048) return t;
+    return null;
   }
   const cookies = parseCookies(req.headers.cookie);
-  return cookies[SESSION_COOKIE_NAME] || null;
+  const cookieToken = cookies[SESSION_COOKIE_NAME] || null;
+  if (cookieToken && cookieToken.length > 2048) return null;
+  return cookieToken;
 }
 
 const authRateLimiter = new SlidingRateLimiter();
 const mediaRateLimiter = new SlidingRateLimiter();
+const generalReadLimiter = new SlidingRateLimiter();
+const socialRateLimiter = new SlidingRateLimiter();
 
 // ---------------------------------------------------------------------------
 // Express App
@@ -147,14 +160,28 @@ const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
-app.use((_req, res, next) => {
+app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(self), microphone=()');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  if (req.path.startsWith('/api/') && !req.path.startsWith('/api/media/')) {
+    res.setHeader('Cache-Control', 'no-store');
+  }
   next();
 });
 
-app.use(express.json({ limit: '14mb' }));
+const standardJsonParser = express.json({ limit: '128kb' });
+const largeJsonParser = express.json({ limit: '14mb' });
+const LARGE_JSON_ROUTE_RE = /^\/api\/(?:verify-id|dm\/[^/]+\/messages|forums\/[^/]+\/messages)\/?$/;
+
+app.use((req, res, next) => {
+  if (req.method === 'POST' && LARGE_JSON_ROUTE_RE.test(req.path)) {
+    return largeJsonParser(req, res, next);
+  }
+  return standardJsonParser(req, res, next);
+});
 
 app.use(
   (
@@ -218,7 +245,11 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, uptime: Math.floor(process.uptime()) });
 });
 
-app.get('/api/presence', (_req, res) => {
+app.get('/api/presence', (req, res) => {
+  const ip = getClientIp(req);
+  if (!generalReadLimiter.allow(`presence:${ip}`, 120, 60_000)) {
+    return res.status(429).json({ error: 'Too many requests. Please slow down.' });
+  }
   res.json(getPresenceSnapshot());
 });
 
@@ -383,6 +414,9 @@ app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
 // ---------------------------------------------------------------------------
 app.put('/api/profile', requireAuth, (req: AuthedRequest, res) => {
   const uid = req.authUid!;
+  if (!socialRateLimiter.allow(`profile:${uid}`, 20, 60_000)) {
+    return res.status(429).json({ error: 'Too many profile updates. Please wait a moment.' });
+  }
   const existing = store.profiles[uid];
   const account = store.sessions[uid];
   if (!existing || !account) return res.status(404).json({ error: 'Profile not found.' });
@@ -491,10 +525,13 @@ app.get('/api/social', requireAuth, (req: AuthedRequest, res) => {
 
 app.post('/api/friend-requests', requireAuth, (req: AuthedRequest, res) => {
   const uid = req.authUid!;
+  if (!socialRateLimiter.allow(`freq:${uid}`, 30, 60_000)) {
+    return res.status(429).json({ error: 'Too many friend requests. Please wait a moment.' });
+  }
   const toUid = String(req.body?.toUid || '').trim();
   const sharedInterest = String(req.body?.sharedInterest || '').trim().slice(0, 60);
 
-  if (!toUid || toUid === uid || !store.profiles[toUid]) {
+  if (!isSafeObjectKey(toUid) || toUid === uid || !hasOwn(store.profiles, toUid)) {
     return res.status(400).json({ error: 'Invalid user.' });
   }
   if (store.blocked[uid]?.[toUid] || store.blocked[toUid]?.[uid]) {
@@ -532,6 +569,9 @@ app.post('/api/friend-requests', requireAuth, (req: AuthedRequest, res) => {
 app.post('/api/friend-requests/:id/accept', requireAuth, (req: AuthedRequest, res) => {
   const uid = req.authUid!;
   const requestId = req.params.id;
+  if (!isSafeObjectKey(requestId) || !hasOwn(store.friendRequests, requestId)) {
+    return res.status(404).json({ error: 'Friend request not found.' });
+  }
   const fReq = store.friendRequests[requestId];
   if (!fReq || fReq.toUid !== uid || fReq.status !== 'pending') {
     return res.status(404).json({ error: 'Friend request not found.' });
@@ -584,7 +624,11 @@ app.post('/api/friend-requests/:id/accept', requireAuth, (req: AuthedRequest, re
 
 app.post('/api/friend-requests/:id/decline', requireAuth, (req: AuthedRequest, res) => {
   const uid = req.authUid!;
-  const fReq = store.friendRequests[req.params.id];
+  const requestId = req.params.id;
+  if (!isSafeObjectKey(requestId) || !hasOwn(store.friendRequests, requestId)) {
+    return res.status(404).json({ error: 'Friend request not found.' });
+  }
+  const fReq = store.friendRequests[requestId];
   if (!fReq || fReq.toUid !== uid) {
     return res.status(404).json({ error: 'Friend request not found.' });
   }
@@ -598,11 +642,15 @@ app.post('/api/friend-requests/:id/decline', requireAuth, (req: AuthedRequest, r
 
 app.delete('/api/friend-requests/:id', requireAuth, (req: AuthedRequest, res) => {
   const uid = req.authUid!;
-  const fReq = store.friendRequests[req.params.id];
+  const requestId = req.params.id;
+  if (!isSafeObjectKey(requestId) || !hasOwn(store.friendRequests, requestId)) {
+    return res.status(404).json({ error: 'Friend request not found.' });
+  }
+  const fReq = store.friendRequests[requestId];
   if (!fReq || (fReq.fromUid !== uid && fReq.toUid !== uid)) {
     return res.status(404).json({ error: 'Friend request not found.' });
   }
-  delete store.friendRequests[req.params.id];
+  delete store.friendRequests[requestId];
   scheduleSave();
   pushSocialUpdateToUid(fReq.fromUid);
   pushSocialUpdateToUid(fReq.toUid);
@@ -612,8 +660,13 @@ app.delete('/api/friend-requests/:id', requireAuth, (req: AuthedRequest, res) =>
 app.delete('/api/friends/:friendUid', requireAuth, (req: AuthedRequest, res) => {
   const uid = req.authUid!;
   const friendUid = req.params.friendUid;
-  if (store.friends[uid]) delete store.friends[uid][friendUid];
-  if (store.friends[friendUid]) delete store.friends[friendUid][uid];
+  if (!isSafeObjectKey(friendUid)) {
+    return res.status(400).json({ error: 'Invalid user.' });
+  }
+  if (store.friends[uid] && hasOwn(store.friends[uid], friendUid)) delete store.friends[uid][friendUid];
+  if (hasOwn(store.friends, friendUid) && store.friends[friendUid] && hasOwn(store.friends[friendUid], uid)) {
+    delete store.friends[friendUid][uid];
+  }
   scheduleSave();
   pushSocialUpdateToUid(friendUid);
   pushSocialUpdateToUid(uid);
@@ -622,19 +675,26 @@ app.delete('/api/friends/:friendUid', requireAuth, (req: AuthedRequest, res) => 
 
 app.post('/api/blocked', requireAuth, (req: AuthedRequest, res) => {
   const uid = req.authUid!;
+  if (!socialRateLimiter.allow(`block:${uid}`, 40, 60_000)) {
+    return res.status(429).json({ error: 'Too many requests. Please wait a moment.' });
+  }
   const targetUid = String(req.body?.targetUid || '').trim();
-  const targetNickname = String(req.body?.targetNickname || store.profiles[targetUid]?.nickname || 'Student').slice(0, 24);
-  if (!targetUid || targetUid === uid) {
+  if (!isSafeObjectKey(targetUid) || targetUid === uid) {
     return res.status(400).json({ error: 'Invalid user.' });
   }
+  const targetNickname = String(
+    req.body?.targetNickname || (hasOwn(store.profiles, targetUid) ? store.profiles[targetUid]?.nickname : '') || 'Student'
+  ).slice(0, 24);
   if (!store.blocked[uid]) store.blocked[uid] = {};
   store.blocked[uid][targetUid] = {
     uid: targetUid,
     nickname: targetNickname,
     createdAt: Date.now(),
   };
-  if (store.friends[uid]) delete store.friends[uid][targetUid];
-  if (store.friends[targetUid]) delete store.friends[targetUid][uid];
+  if (store.friends[uid] && hasOwn(store.friends[uid], targetUid)) delete store.friends[uid][targetUid];
+  if (hasOwn(store.friends, targetUid) && store.friends[targetUid] && hasOwn(store.friends[targetUid], uid)) {
+    delete store.friends[targetUid][uid];
+  }
   scheduleSave();
 
   pushSocialUpdateToUid(targetUid);
@@ -644,20 +704,27 @@ app.post('/api/blocked', requireAuth, (req: AuthedRequest, res) => {
 
 app.delete('/api/blocked/:blockedUid', requireAuth, (req: AuthedRequest, res) => {
   const uid = req.authUid!;
-  if (store.blocked[uid]) delete store.blocked[uid][req.params.blockedUid];
+  const blockedUid = req.params.blockedUid;
+  if (!isSafeObjectKey(blockedUid)) {
+    return res.status(400).json({ error: 'Invalid user.' });
+  }
+  if (store.blocked[uid] && hasOwn(store.blocked[uid], blockedUid)) delete store.blocked[uid][blockedUid];
   scheduleSave();
   res.json({ ok: true });
 });
 
 app.post('/api/reports', requireAuth, (req: AuthedRequest, res) => {
   const uid = req.authUid!;
+  if (!socialRateLimiter.allow(`report:${uid}`, 15, 60_000)) {
+    return res.status(429).json({ error: 'Too many reports submitted. Please wait a moment.' });
+  }
   const reportedUid = String(req.body?.reportedUid || '').trim();
   const reason = String(req.body?.reason || 'Other');
   const details = String(req.body?.details || '').trim().slice(0, 400);
   const context = ['global', 'interest', 'forums', 'friends'].includes(req.body?.context)
     ? req.body.context
     : 'global';
-  if (!reportedUid || reportedUid === uid) {
+  if (!isSafeObjectKey(reportedUid) || reportedUid === uid) {
     return res.status(400).json({ error: 'Invalid report target.' });
   }
   if (!VALID_REPORT_REASONS.has(reason)) {
@@ -684,6 +751,9 @@ app.post('/api/reports', requireAuth, (req: AuthedRequest, res) => {
 // Permanent Private Friend Direct Messages (stay forever until user deletes!)
 // ---------------------------------------------------------------------------
 function ensureRoomParticipant(roomId: string, uid: string): { ok: true; room: typeof store.dmRooms[string] } | { ok: false; status: number; error: string } {
+  if (!isSafeObjectKey(roomId) || !hasOwn(store.dmRooms, roomId)) {
+    return { ok: false, status: 404, error: 'Conversation not found.' };
+  }
   const room = store.dmRooms[roomId];
   if (!room) {
     return { ok: false, status: 404, error: 'Conversation not found.' };
@@ -707,11 +777,15 @@ function pushDmEventToParticipants(roomId: string, participants: [string, string
 }
 
 app.get('/api/dm/:roomId', requireAuth, (req: AuthedRequest, res) => {
-  const check = ensureRoomParticipant(req.params.roomId, req.authUid!);
+  const uid = req.authUid!;
+  if (!generalReadLimiter.allow(`dmread:${uid}`, 60, 60_000)) {
+    return res.status(429).json({ error: 'Too many requests. Please slow down.' });
+  }
+  const check = ensureRoomParticipant(req.params.roomId, uid);
   if (!check.ok) return res.status(check.status).json({ error: check.error });
   res.json({
     roomId: req.params.roomId,
-    messages: check.room.messages,
+    messages: check.room.messages.slice(-200),
   });
 });
 
@@ -730,9 +804,22 @@ app.post('/api/dm/:roomId/messages', requireAuth, (req: AuthedRequest, res) => {
     return res.status(400).json({ error: 'Write a message or attach a GIF/sticker.' });
   }
   if (text) {
-    const slang = checkSlang(text);
-    if (slang.blocked) {
-      return res.status(400).json({ error: slang.reason || 'This message contains restricted language.' });
+    const act = decodeActivity(text);
+    if (act) {
+      if (act.t === 'poll' || act.t === 'poll_v') {
+        return res.status(400).json({ error: 'Polls are only available inside university forums.' });
+      }
+      if (act.t === 'tod') {
+        const slang = checkSlang(`${act.q} ${act.a || ''}`);
+        if (slang.blocked) {
+          return res.status(400).json({ error: slang.reason || 'This prompt contains restricted language.' });
+        }
+      }
+    } else {
+      const slang = checkSlang(text);
+      if (slang.blocked) {
+        return res.status(400).json({ error: slang.reason || 'This message contains restricted language.' });
+      }
     }
   }
 
@@ -758,6 +845,13 @@ app.post('/api/dm/:roomId/messages', requireAuth, (req: AuthedRequest, res) => {
   };
 
   check.room.messages.push(msg);
+  if (check.room.messages.length > 500) {
+    const dropped = check.room.messages.splice(0, check.room.messages.length - 500);
+    for (const d of dropped) {
+      const mid = extractMediaIdFromUrl(d.mediaUrl);
+      if (mid) deleteMediaById(mid);
+    }
+  }
   check.room.lastMessage = text || '[GIF/Sticker]';
   check.room.lastSenderUid = uid;
   check.room.updatedAt = msg.createdAt;
@@ -843,7 +937,10 @@ function broadcastToForum(slug: string, payload: Record<string, unknown>) {
   }
 }
 
-app.get('/api/forums', requireAuth, (_req, res) => {
+app.get('/api/forums', requireAuth, (req: AuthedRequest, res) => {
+  if (!generalReadLimiter.allow(`forums:${req.authUid!}`, 60, 60_000)) {
+    return res.status(429).json({ error: 'Too many requests. Please slow down.' });
+  }
   pruneExpiredForumMessages();
   const summaries = UNIVERSITY_DIRECTORY.map((u) => {
     const msgs = store.forumMessages[u.slug] || [];
@@ -858,7 +955,10 @@ app.get('/api/forums', requireAuth, (_req, res) => {
   res.json({ summaries, retentionHours: 24 });
 });
 
-app.get('/api/forums/:slug/messages', requireAuth, (req, res) => {
+app.get('/api/forums/:slug/messages', requireAuth, (req: AuthedRequest, res) => {
+  if (!generalReadLimiter.allow(`forummsgs:${req.authUid!}`, 90, 60_000)) {
+    return res.status(429).json({ error: 'Too many requests. Please slow down.' });
+  }
   const slug = String(req.params.slug || '');
   if (!VALID_UNIVERSITY_SLUGS.has(slug)) {
     return res.status(404).json({ error: 'University forum not found.' });
@@ -893,9 +993,27 @@ app.post('/api/forums/:slug/messages', requireAuth, (req: AuthedRequest, res) =>
     return res.status(400).json({ error: 'Write a message, emoji, or attach a GIF.' });
   }
   if (text) {
-    const slang = checkSlang(text);
-    if (slang.blocked) {
-      return res.status(400).json({ error: slang.reason || 'This message contains restricted language.' });
+    const act = decodeActivity(text);
+    if (act) {
+      if (act.t === 'poll') {
+        if (act.o.length < 2 || act.o.length > 5) {
+          return res.status(400).json({ error: 'Polls must include between 2 and 5 options.' });
+        }
+        const slang = checkSlang(`${act.q} ${act.o.join(' ')}`);
+        if (slang.blocked) {
+          return res.status(400).json({ error: slang.reason || 'This poll contains restricted language.' });
+        }
+      } else if (act.t === 'tod') {
+        const slang = checkSlang(`${act.q} ${act.a || ''}`);
+        if (slang.blocked) {
+          return res.status(400).json({ error: slang.reason || 'This prompt contains restricted language.' });
+        }
+      }
+    } else {
+      const slang = checkSlang(text);
+      if (slang.blocked) {
+        return res.status(400).json({ error: slang.reason || 'This message contains restricted language.' });
+      }
     }
   }
 
@@ -987,6 +1105,7 @@ app.get('/api/media/:mediaId', requireAuth, (req, res) => {
   }
   res.setHeader('Content-Type', resolved.mimeType);
   res.setHeader('Content-Disposition', 'inline');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'private, max-age=3600');
   res.sendFile(resolved.fullPath);
@@ -998,6 +1117,7 @@ app.get('/api/media/:mediaId', requireAuth, (req, res) => {
 const server = http.createServer(app);
 server.keepAliveTimeout = 65_000;
 server.headersTimeout = 66_000;
+server.requestTimeout = 30_000;
 
 const wss = new WebSocketServer({
   server,
@@ -1044,6 +1164,7 @@ interface ClientMeta {
   activeForumSlug: string | null;
   lastPartnerUid: string;
   lastPartnerAt: number;
+  invalidFrames: number;
   limiter: SlidingRateLimiter;
 }
 
@@ -1311,8 +1432,11 @@ function tryMatch(client: ClientMeta) {
 
   let chosen: ClientMeta | null = null;
   let fallback: ClientMeta | null = null;
+  let scanned = 0;
   for (const candidateId of bucket) {
     if (candidateId === client.id) continue;
+    scanned += 1;
+    if (scanned > 60) break;
     const candidate = clients.get(candidateId);
     if (!candidate) {
       bucket.delete(candidateId);
@@ -1395,6 +1519,8 @@ const heartbeatTimer = setInterval(() => {
   sharedVerifyLimiter.cleanup();
   authRateLimiter.cleanup();
   mediaRateLimiter.cleanup();
+  generalReadLimiter.cleanup();
+  socialRateLimiter.cleanup();
   for (const meta of clients.values()) {
     if (!meta.isAlive) {
       meta.ws.terminate();
@@ -1444,6 +1570,7 @@ wss.on('connection', (ws, req) => {
     activeForumSlug: null,
     lastPartnerUid: '',
     lastPartnerAt: 0,
+    invalidFrames: 0,
     limiter: new SlidingRateLimiter(),
   };
 
@@ -1468,9 +1595,15 @@ wss.on('connection', (ws, req) => {
     try {
       msg = JSON.parse(raw.toString());
     } catch {
+      meta.invalidFrames += 1;
+      if (meta.invalidFrames > 8) ws.terminate();
       return;
     }
-    if (!msg || typeof msg !== 'object') return;
+    if (!msg || typeof msg !== 'object') {
+      meta.invalidFrames += 1;
+      if (meta.invalidFrames > 8) ws.terminate();
+      return;
+    }
 
     const type = typeof msg.type === 'string' ? msg.type : '';
 
@@ -1482,11 +1615,11 @@ wss.on('connection', (ws, req) => {
         verifiedUid = meta.uid;
       } else {
         const suppliedToken = typeof msg.sessionToken === 'string' ? msg.sessionToken : cookieToken;
-        const verified = verifySessionToken(suppliedToken);
+        const verified = suppliedToken.length <= 2048 ? verifySessionToken(suppliedToken) : null;
         if (!verified) {
           safeSend(ws, {
             type: 'auth:error',
-            reason: 'Session expired. Please sign in with your Student ID and password.',
+            reason: 'Session expired. Please scan your Student ID card again.',
           });
           return;
         }
@@ -1554,7 +1687,11 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
-    if (!meta.authenticated || !meta.uid) return;
+    if (!meta.authenticated || !meta.uid) {
+      meta.invalidFrames += 1;
+      if (meta.invalidFrames > 8) ws.terminate();
+      return;
+    }
 
     if (type === 'forum:join') {
       const slug = typeof msg.slug === 'string' ? msg.slug : '';
@@ -1606,13 +1743,34 @@ wss.on('connection', (ws, req) => {
       if (!room) return;
       const text = typeof msg.text === 'string' ? msg.text.trim().slice(0, 800) : '';
       if (!text) return;
-      const slang = checkSlang(text);
-      if (slang.blocked) {
-        safeSend(ws, {
-          type: 'chat:blocked',
-          reason: slang.reason || 'This message contains restricted language.',
-        });
-        return;
+      const act = decodeActivity(text);
+      if (act) {
+        if (act.t === 'poll' || act.t === 'poll_v') {
+          safeSend(ws, {
+            type: 'chat:blocked',
+            reason: 'Polls are only available inside university forums.',
+          });
+          return;
+        }
+        if (act.t === 'tod') {
+          const slang = checkSlang(`${act.q} ${act.a || ''}`);
+          if (slang.blocked) {
+            safeSend(ws, {
+              type: 'chat:blocked',
+              reason: slang.reason || 'This prompt contains restricted language.',
+            });
+            return;
+          }
+        }
+      } else {
+        const slang = checkSlang(text);
+        if (slang.blocked) {
+          safeSend(ws, {
+            type: 'chat:blocked',
+            reason: slang.reason || 'This message contains restricted language.',
+          });
+          return;
+        }
       }
 
       const serialized = JSON.stringify({

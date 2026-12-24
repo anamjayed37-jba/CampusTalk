@@ -60,7 +60,7 @@ export function subscribeLiveSocial(
   };
 
   const unsubFriends = onSnapshot(
-    collection(db, 'liveSocial', myUid, 'friends'),
+    query(collection(db, 'liveSocial', myUid, 'friends'), limit(200)),
     (snap) => {
       friends = snap.docs.map((d) => {
         const data = d.data() as Record<string, unknown>;
@@ -79,7 +79,7 @@ export function subscribeLiveSocial(
   );
 
   const unsubBlocked = onSnapshot(
-    collection(db, 'liveSocial', myUid, 'blocked'),
+    query(collection(db, 'liveSocial', myUid, 'blocked'), limit(200)),
     (snap) => {
       blocked = snap.docs.map((d) => {
         const data = d.data() as Record<string, unknown>;
@@ -306,7 +306,8 @@ export function subscribeLiveDmMessages(
             senderUid: String(data.senderUid || ''),
             senderNickname: String(data.senderNickname || 'Friend'),
             text: String(data.text || ''),
-            ...(typeof data.mediaUrl === 'string' && data.mediaUrl.startsWith('data:image/')
+            ...(typeof data.mediaUrl === 'string' &&
+            /^data:image\/(?:gif|webp|png|jpeg);base64,/.test(data.mediaUrl)
               ? { mediaUrl: data.mediaUrl, mediaMime: String(data.mediaMime || 'image/gif') }
               : {}),
             createdAt: Number(data.createdAtMs || Date.now()),
