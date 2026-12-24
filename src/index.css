@@ -47,6 +47,10 @@
     font-family: 'Manrope', 'DM Sans', system-ui, sans-serif;
   }
 
+  button, a {
+    touch-action: manipulation;
+  }
+
   /* Prevent iOS Safari zoom on input focus & ensure readable mobile text */
   @media (max-width: 640px) {
     input, select, textarea {
@@ -132,10 +136,15 @@
 }
 
 .ct-glass-panel {
-  background: rgba(14, 22, 44, 0.84);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  background: rgba(13, 20, 40, 0.94);
   border: 1px solid rgba(255, 255, 255, 0.14);
+}
+@media (min-width: 1024px) {
+  .ct-glass-panel {
+    background: rgba(14, 22, 44, 0.86);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+  }
 }
 
 .ct-card-hover {
@@ -330,21 +339,19 @@
   animation: ctPageLanding 0.5s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-/* 2. Verify / Scan Page: aperture iris lift */
+/* 2. Verify / Scan Page: smooth aperture rise (pure GPU transform+opacity) */
 @keyframes ctPageVerify {
   0% {
     opacity: 0;
-    transform: translate3d(0, 26px, 0) scale(0.96);
-    clip-path: inset(8% 4% 8% 4% round 28px);
+    transform: translate3d(0, 22px, 0) scale(0.965);
   }
   100% {
     opacity: 1;
     transform: translate3d(0, 0, 0) scale(1);
-    clip-path: inset(0% 0% 0% 0% round 0px);
   }
 }
 .ct-page-verify {
-  animation: ctPageVerify 0.48s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: ctPageVerify 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 /* 3. Stranger Chat: crisp tilted deck swipe in */
@@ -381,21 +388,19 @@
   animation: ctPageInterest 0.44s cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
-/* 5. University Forums: diagonal unfold wipe */
+/* 5. University Forums: crisp diagonal glide (pure GPU transform+opacity) */
 @keyframes ctPageForums {
   0% {
     opacity: 0;
-    transform: translate3d(-24px, 18px, 0) scale(0.98);
-    clip-path: inset(0 12% 0 0 round 20px);
+    transform: translate3d(-22px, 16px, 0) scale(0.975);
   }
   100% {
     opacity: 1;
     transform: translate3d(0, 0, 0) scale(1);
-    clip-path: inset(0 0% 0 0 round 0px);
   }
 }
 .ct-page-forums {
-  animation: ctPageForums 0.44s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: ctPageForums 0.38s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 /* 6. Friends Page: silk lateral drawer glide */
@@ -484,6 +489,29 @@
 }
 .ct-stage-swap {
   animation: ctStageSwap 0.34s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* Smooth Fade-In Pop-Ups & Backdrops (used on every modal, popover & sheet) */
+@keyframes ctBackdropFade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.ct-backdrop-fade {
+  animation: ctBackdropFade 0.22s ease-out both;
+}
+
+@keyframes ctPopupFade {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.965);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+.ct-popup-fade {
+  animation: ctPopupFade 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 /* Staggered card arrivals */
@@ -694,6 +722,8 @@
   .ct-swipe-in-left,
   .ct-drawer-in,
   .ct-stage-swap,
+  .ct-backdrop-fade,
+  .ct-popup-fade,
   .ct-scan-line,
   .ct-marquee-track,
   .ct-marquee-track-rev,

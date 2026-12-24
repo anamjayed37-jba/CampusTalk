@@ -562,12 +562,12 @@ export const AppShell: React.FC<AppShellProps> = ({
   return (
     <div className="min-h-[100dvh] flex flex-col lg:flex-row">
       {/* Desktop Left Sidebar */}
-      <aside className="hidden lg:block w-[276px] shrink-0 border-r border-white/10 bg-[#0b1224]/90 backdrop-blur-md sticky top-0 h-[100dvh]">
+      <aside className="hidden lg:block w-[276px] shrink-0 border-r border-white/10 bg-[#0b1224]/[0.96] sticky top-0 h-[100dvh]">
         {sidebarContent}
       </aside>
 
       {/* Mobile Full-Width Compact Top Bar */}
-      <div className="lg:hidden sticky top-0 z-30 flex items-center justify-between px-4 h-14 ct-safe-top bg-[#0b1224]/95 backdrop-blur-md border-b border-white/10">
+      <div className="lg:hidden sticky top-0 z-30 flex items-center justify-between px-4 h-14 ct-safe-top bg-[#0b1224]/[0.96] border-b border-white/10">
         <div className="flex items-center gap-2 font-display font-extrabold text-lg text-white">
           <span className="w-7 h-7 rounded-lg bg-gradient-to-br from-[#9278ff] to-[#54b8ff] flex items-center justify-center">
             <MessageSquare className="w-3.5 h-3.5 text-white" />
@@ -610,7 +610,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             </button>
             {sidebarContent}
           </div>
-          <div className="flex-1 bg-black/60 backdrop-blur-sm ct-enter" onClick={() => setMobileNavOpen(false)} />
+          <div className="flex-1 bg-black/68 ct-backdrop-fade" onClick={() => setMobileNavOpen(false)} />
         </div>
       )}
 
@@ -622,7 +622,7 @@ export const AppShell: React.FC<AppShellProps> = ({
           const target = e.target as HTMLElement;
           if (
             target.closest(
-              'input, textarea, select, button, [role="dialog"], .ct-rail, .overflow-x-auto'
+              'input, textarea, select, button, [role="dialog"], [data-no-swipe], .ct-rail, .overflow-x-auto'
             )
           ) {
             swipeStartRef.current = null;
@@ -781,7 +781,7 @@ export const AppShell: React.FC<AppShellProps> = ({
       {/* Mobile Bottom Navigation Bar (All 5 Sections + Sliding Active Indicator) */}
       <nav
         aria-label="Mobile navigation"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-[#0b1224]/95 backdrop-blur-md border-t border-white/12 ct-safe-bottom"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-[#0b1224]/[0.97] border-t border-white/12 ct-safe-bottom"
       >
         <div className="relative grid grid-cols-5 h-16">
           <span
@@ -835,7 +835,7 @@ export const AppShell: React.FC<AppShellProps> = ({
 
       {/* Instant 3-Second Friend Request Popup Notification (persists in Friends tab until accepted/declined) */}
       {reqToast && (
-        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[60] w-[calc(100%-2rem)] max-w-sm ct-pop-in">
+        <div role="status" aria-live="polite" className="fixed top-4 left-1/2 -translate-x-1/2 z-[60] w-[calc(100%-2rem)] max-w-sm ct-popup-fade">
           <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-2xl ct-glass-panel border border-[#9278ff]/55 shadow-2xl">
             <div className="min-w-0">
               <div className="text-sm font-bold text-white truncate">

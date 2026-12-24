@@ -28,7 +28,7 @@ import {
   saveLocalDmMessages,
 } from '../lib/browserStore';
 import { checkSlang } from '../shared/slangFilter';
-import { getChatVibeTheme, type ChatVibeId } from '../shared/chatActivities';
+import { decodeActivity, getChatVibeTheme, type ChatVibeId } from '../shared/chatActivities';
 import {
   ChatActivityMessageCard,
   ChatFunToolbar,
@@ -240,7 +240,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     }
   };
 
-  const draftCheck = checkSlang(draft);
+  const draftCheck = useMemo(() => checkSlang(draft), [draft]);
 
   const sendDm = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -282,6 +282,15 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
 
   const sendDmActivity = async (encoded: string) => {
     if (!activeRoomId || !selectedFriend) return;
+    const act = decodeActivity(encoded);
+    if (act && act.t === 'poll') {
+      const check = checkSlang(`${act.q} ${act.a} ${act.b}`);
+      if (check.blocked) {
+        setWarning(check.reason || 'This poll contains restricted language.');
+        return;
+      }
+    }
+    setWarning('');
     setActionError('');
     try {
       const sent = await sendLiveDmMessage({

@@ -416,7 +416,7 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
                     className="max-h-60 w-full mx-auto rounded-xl object-contain"
                   />
                   {verifying && (
-                    <div className="absolute inset-0 bg-[#080e1e]/75 backdrop-blur-xs flex flex-col items-center justify-center gap-2.5 rounded-2xl">
+                    <div className="absolute inset-0 bg-[#080e1e]/86 ct-backdrop-fade flex flex-col items-center justify-center gap-2.5 rounded-2xl">
                       <Loader2 className="w-9 h-9 text-[#9278ff] animate-spin" />
                       <span className="text-sm font-bold text-white">Checking Student ID…</span>
                     </div>

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   Dices,
@@ -30,6 +30,7 @@ import {
   type ChatVibeId,
   type RpsChoice,
 } from '../shared/chatActivities';
+import { checkSlang } from '../shared/slangFilter';
 
 export interface GenericChatMessage {
   id: string;
@@ -265,12 +266,12 @@ export const ChatActivityMessageCard: React.FC<ActivityCardProps> = ({
                 {total > 0 && (
                   <span
                     aria-hidden="true"
-                    className={`absolute inset-y-0 left-0 transition-all duration-500 ease-out ${
+                    className={`absolute inset-0 origin-left transition-transform duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] ${
                       opt.key === 'a'
-                        ? 'bg-gradient-to-r from-[#7c66f5]/35 to-[#54b8ff]/25'
-                        : 'bg-gradient-to-r from-[#ff7aa8]/30 to-[#9278ff]/25'
+                        ? 'bg-gradient-to-r from-[#7c66f5]/38 to-[#54b8ff]/26'
+                        : 'bg-gradient-to-r from-[#ff7aa8]/32 to-[#9278ff]/26'
                     }`}
-                    style={{ width: `${opt.pct}%` }}
+                    style={{ transform: `scaleX(${opt.pct / 100})` }}
                   />
                 )}
                 <span className="relative flex items-center justify-between gap-2">
@@ -503,8 +504,35 @@ export const ChatFunToolbar: React.FC<ChatFunToolbarProps> = ({
   const [pollQ, setPollQ] = useState('');
   const [pollA, setPollA] = useState('');
   const [pollB, setPollB] = useState('');
+  const [pollError, setPollError] = useState('');
+  const toolbarRef = useRef<HTMLDivElement>(null);
 
-  const close = () => setOpenMenu(null);
+  const close = () => {
+    setOpenMenu(null);
+    setPollError('');
+  };
+
+  useEffect(() => {
+    if (!openMenu) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (toolbarRef.current && !toolbarRef.current.contains(e.target as Node)) {
+        setOpenMenu(null);
+        setPollError('');
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpenMenu(null);
+        setPollError('');
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [openMenu]);
 
   const sendPoll = (e: React.FormEvent) => {
     e.preventDefault();
@@ -512,15 +540,21 @@ export const ChatFunToolbar: React.FC<ChatFunToolbarProps> = ({
     const a = pollA.trim().slice(0, 60);
     const b = pollB.trim().slice(0, 60);
     if (!q || !a || !b) return;
+    const check = checkSlang(`${q} ${a} ${b}`);
+    if (check.blocked) {
+      setPollError(check.reason || 'Restricted language is not allowed in polls.');
+      return;
+    }
     onSendActivity(encodeActivity({ t: 'poll', id: makeActivityId(), q, a, b }));
     setPollQ('');
     setPollA('');
     setPollB('');
+    setPollError('');
     close();
   };
 
   return (
-    <div className="relative px-3 sm:px-4 py-2 border-t border-white/10 bg-[#0a1226]/90 flex items-center justify-between gap-2 shrink-0">
+    <div ref={toolbarRef} data-no-swipe className="relative px-3 sm:px-4 py-2 border-t border-white/10 bg-[#0a1226]/95 flex items-center justify-between gap-2 shrink-0">
       <div className="flex items-center gap-1.5 overflow-x-auto ct-rail">
         <button
           type="button"
@@ -582,7 +616,7 @@ export const ChatFunToolbar: React.FC<ChatFunToolbarProps> = ({
 
       {/* Pop-Up: Games & Activities Menu */}
       {openMenu === 'play' && (
-        <div className="ct-pop-in ct-glass-panel absolute bottom-[calc(100%+8px)] left-3 right-3 sm:right-auto sm:w-[330px] rounded-2xl p-3.5 shadow-2xl z-30 space-y-2.5">
+        <div role="dialog" aria-label="Chat activities menu" className="ct-popup-fade ct-glass-panel absolute bottom-[calc(100%+8px)] left-3 right-3 sm:right-auto sm:w-[330px] rounded-2xl p-3.5 shadow-2xl z-30 space-y-2.5">
           <div className="flex items-center justify-between">
             <span className="text-xs font-extrabold text-white">Launch an activity</span>
             <button
@@ -698,15 +732,18 @@ export const ChatFunToolbar: React.FC<ChatFunToolbarProps> = ({
       {/* Pop-Up: Custom Poll Creator */}
       {openMenu === 'poll' && (
         <form
+          role="dialog"
+          aria-label="Create a live poll"
           onSubmit={sendPoll}
-          className="ct-pop-in ct-glass-panel absolute bottom-[calc(100%+8px)] left-3 right-3 sm:right-auto sm:w-[320px] rounded-2xl p-3.5 shadow-2xl z-30 space-y-2.5"
+          className="ct-popup-fade ct-glass-panel absolute bottom-[calc(100%+8px)] left-3 right-3 sm:right-auto sm:w-[330px] rounded-2xl p-3.5 shadow-2xl z-30 space-y-2.5"
         >
           <div className="flex items-center justify-between">
             <span className="text-xs font-extrabold text-white">Create a live poll</span>
             <button
               type="button"
               onClick={close}
-              className="w-6 h-6 rounded-lg bg-white/10 text-white flex items-center justify-center cursor-pointer"
+              aria-label="Close poll creator"
+              className="w-7 h-7 rounded-lg bg-white/10 text-white flex items-center justify-center cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -714,33 +751,45 @@ export const ChatFunToolbar: React.FC<ChatFunToolbarProps> = ({
           <input
             type="text"
             value={pollQ}
-            onChange={(e) => setPollQ(e.target.value)}
+            onChange={(e) => {
+              setPollQ(e.target.value);
+              if (pollError) setPollError('');
+            }}
             maxLength={120}
             placeholder="Ask a question…"
-            className="w-full rounded-xl bg-[#070d1d] border border-white/15 px-3 py-2 text-xs text-white placeholder-[#7f8ba8] focus:outline-none focus:border-[#9278ff]"
+            className="w-full rounded-xl bg-[#070d1d] border border-white/15 px-3 py-2.5 text-base sm:text-xs text-white placeholder-[#7f8ba8] focus:outline-none focus:border-[#9278ff]"
           />
           <div className="grid grid-cols-2 gap-2">
             <input
               type="text"
               value={pollA}
-              onChange={(e) => setPollA(e.target.value)}
+              onChange={(e) => {
+                setPollA(e.target.value);
+                if (pollError) setPollError('');
+              }}
               maxLength={50}
               placeholder="Option A"
-              className="rounded-xl bg-[#070d1d] border border-white/15 px-3 py-2 text-xs text-white placeholder-[#7f8ba8] focus:outline-none focus:border-[#9278ff]"
+              className="rounded-xl bg-[#070d1d] border border-white/15 px-3 py-2.5 text-base sm:text-xs text-white placeholder-[#7f8ba8] focus:outline-none focus:border-[#9278ff]"
             />
             <input
               type="text"
               value={pollB}
-              onChange={(e) => setPollB(e.target.value)}
+              onChange={(e) => {
+                setPollB(e.target.value);
+                if (pollError) setPollError('');
+              }}
               maxLength={50}
               placeholder="Option B"
-              className="rounded-xl bg-[#070d1d] border border-white/15 px-3 py-2 text-xs text-white placeholder-[#7f8ba8] focus:outline-none focus:border-[#9278ff]"
+              className="rounded-xl bg-[#070d1d] border border-white/15 px-3 py-2.5 text-base sm:text-xs text-white placeholder-[#7f8ba8] focus:outline-none focus:border-[#9278ff]"
             />
           </div>
+          {pollError && (
+            <p className="text-[11px] font-semibold text-[#ff9fbd]">{pollError}</p>
+          )}
           <button
             type="submit"
             disabled={!pollQ.trim() || !pollA.trim() || !pollB.trim()}
-            className="ct-btn-primary w-full py-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            className="ct-btn-primary w-full py-2.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
           >
             <Send className="w-3.5 h-3.5" />
             <span>Drop Poll</span>
@@ -750,7 +799,7 @@ export const ChatFunToolbar: React.FC<ChatFunToolbarProps> = ({
 
       {/* Pop-Up: Reaction Bursts */}
       {openMenu === 'react' && (
-        <div className="ct-pop-in ct-glass-panel absolute bottom-[calc(100%+8px)] left-3 rounded-2xl p-2 shadow-2xl z-30 flex items-center gap-1">
+        <div role="dialog" aria-label="Send emoji reaction burst" className="ct-popup-fade ct-glass-panel absolute bottom-[calc(100%+8px)] left-3 max-w-[calc(100%-1.5rem)] overflow-x-auto rounded-2xl p-2 shadow-2xl z-30 flex items-center gap-1">
           {QUICK_REACTION_EMOJIS.map((emoji) => (
             <button
               key={emoji}
@@ -760,7 +809,7 @@ export const ChatFunToolbar: React.FC<ChatFunToolbarProps> = ({
                 onSendActivity(encodeActivity({ t: 'react', e: emoji }));
                 close();
               }}
-              className="w-10 h-10 rounded-xl hover:bg-white/15 text-xl flex items-center justify-center transition-transform hover:scale-125 active:scale-95 cursor-pointer"
+              className="w-10 h-10 shrink-0 rounded-xl hover:bg-white/15 text-xl flex items-center justify-center transition-transform hover:scale-125 active:scale-95 cursor-pointer"
             >
               {emoji}
             </button>
@@ -770,7 +819,7 @@ export const ChatFunToolbar: React.FC<ChatFunToolbarProps> = ({
 
       {/* Pop-Up: Chat Vibe Theme Switcher */}
       {openMenu === 'vibe' && (
-        <div className="ct-pop-in ct-glass-panel absolute bottom-[calc(100%+8px)] left-3 rounded-2xl p-3 shadow-2xl z-30 space-y-2 w-[230px]">
+        <div role="dialog" aria-label="Choose chat theme" className="ct-popup-fade ct-glass-panel absolute bottom-[calc(100%+8px)] left-3 max-w-[calc(100%-1.5rem)] rounded-2xl p-3 shadow-2xl z-30 space-y-2 w-[230px]">
           <div className="flex items-center justify-between">
             <span className="text-xs font-extrabold text-white">Chat vibe</span>
             <button

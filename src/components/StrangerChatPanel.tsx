@@ -290,7 +290,7 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
       <div className="relative ct-card rounded-3xl overflow-hidden min-h-[500px] flex flex-col">
         {/* Animated Match Celebration Pop-Up */}
         {matchPop && (
-          <div className="ct-pop-in pointer-events-none absolute top-16 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-2xl ct-glass-panel shadow-2xl border border-[#6ee7c2]/50 flex items-center gap-2 text-xs font-extrabold text-[#9ef3d5] whitespace-nowrap">
+          <div role="status" aria-live="polite" className="ct-popup-fade pointer-events-none absolute top-16 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-2xl ct-glass-panel shadow-2xl border border-[#6ee7c2]/50 flex items-center gap-2 text-xs font-extrabold text-[#9ef3d5] whitespace-nowrap max-w-[calc(100%-2rem)]">
             <Sparkles className="w-4 h-4 text-[#ffd27a]" />
             <span>Matched with {matchPop}! Say hi or start a game.</span>
           </div>
@@ -515,7 +515,7 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
                 onChange={(e) => handleChange(e.target.value)}
                 maxLength={800}
                 placeholder="Write a message…"
-                className="flex-1 min-w-0 px-4 py-2.5 rounded-xl bg-white/[0.06] border border-white/12 text-sm text-white placeholder-[#7f8ba8] focus:outline-none focus:border-[#9278ff] transition-colors"
+                className="flex-1 min-w-0 px-4 py-2.5 rounded-xl bg-white/[0.06] border border-white/12 text-base sm:text-sm text-white placeholder-[#7f8ba8] focus:outline-none focus:border-[#9278ff] transition-colors"
               />
               <button
                 type="submit"

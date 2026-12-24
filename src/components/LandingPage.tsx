@@ -6,12 +6,17 @@ import {
   BarChart3,
   Camera,
   Check,
+  ChevronDown,
+  Clock,
   Compass,
   Dices,
   Gamepad2,
   HeartHandshake,
+  Lock,
   MessageSquare,
   Palette,
+  RefreshCw,
+  ShieldCheck,
   Sparkles,
   Users,
   X,
@@ -120,12 +125,29 @@ export const LandingPage: React.FC<LandingPageProps> = ({
   const [dragOffset, setDragOffset] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
   const dragStartXRef = useRef<number | null>(null);
+  const dragStartYRef = useRef<number | null>(null);
+  const dragAxisRef = useRef<'x' | 'y' | null>(null);
   const dragMovedRef = useRef(false);
 
   // Interactive Feature Story Swipe Stage state
   const [storyKey, setStoryKey] = useState<StoryKey>('stranger');
   const [storyDir, setStoryDir] = useState<'next' | 'prev'>('next');
   const storySwipeStartXRef = useRef<number | null>(null);
+
+  // Interactive Homepage Poll Sandbox state (local-only preview)
+  const [samplePollIdx, setSamplePollIdx] = useState(0);
+  const [sampleVotes, setSampleVotes] = useState<Record<number, 'a' | 'b'>>({});
+  // Expandable FAQ accordion state
+  const [openFaqIdx, setOpenFaqIdx] = useState<number | null>(0);
+
+  useEffect(() => {
+    if (!infoModal) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setInfoModal(null);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [infoModal]);
 
   const heroSlides = useMemo(() => {
     const order = [
@@ -201,36 +223,54 @@ export const LandingPage: React.FC<LandingPageProps> = ({
     [heroSlides.length]
   );
 
-  // Pointer drag-to-swipe handlers for Hero Stacked Deck
+  // Horizontal-intent safe pointer drag-to-swipe handlers (never blocks vertical mobile scroll!)
   const handleDeckPointerDown = (e: React.PointerEvent) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     if ((e.target as HTMLElement).closest('button[data-deck-ctrl]')) return;
     dragStartXRef.current = e.clientX;
+    dragStartYRef.current = e.clientY;
+    dragAxisRef.current = null;
     dragMovedRef.current = false;
-    setIsDragging(true);
     setHeroPaused(true);
-    e.currentTarget.setPointerCapture?.(e.pointerId);
   };
 
   const handleDeckPointerMove = (e: React.PointerEvent) => {
-    if (dragStartXRef.current === null) return;
+    if (dragStartXRef.current === null || dragStartYRef.current === null) return;
     const dx = e.clientX - dragStartXRef.current;
-    if (Math.abs(dx) > 6) dragMovedRef.current = true;
+    const dy = e.clientY - dragStartYRef.current;
+
+    if (!dragAxisRef.current) {
+      if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+      if (Math.abs(dx) > Math.abs(dy)) {
+        dragAxisRef.current = 'x';
+        setIsDragging(true);
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+      } else {
+        dragAxisRef.current = 'y';
+        return;
+      }
+    }
+
+    if (dragAxisRef.current !== 'x') return;
+    dragMovedRef.current = true;
     setDragOffset(Math.max(-180, Math.min(180, dx)));
   };
 
   const handleDeckPointerEnd = (e: React.PointerEvent) => {
     if (dragStartXRef.current === null) return;
     const dx = e.clientX - dragStartXRef.current;
+    const axis = dragAxisRef.current;
     dragStartXRef.current = null;
+    dragStartYRef.current = null;
+    dragAxisRef.current = null;
     setIsDragging(false);
     setDragOffset(0);
     setHeroPaused(false);
-    if (dx < -55) {
+    if (axis === 'x' && dx < -55) {
       goHero(1);
-    } else if (dx > 55) {
+    } else if (axis === 'x' && dx > 55) {
       goHero(-1);
-    } else if (!dragMovedRef.current) {
+    } else if (!dragMovedRef.current && axis !== 'y') {
       setActiveUni(heroSlides[heroIndex]);
     }
   };
@@ -496,7 +536,15 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               {/* Interactive Draggable Stacked University Deck */}
               <div className="w-full space-y-4">
                 <div
-                  className="ct-deck-stage relative mx-auto w-full aspect-[4/3] sm:aspect-[16/10.5] max-w-[600px] cursor-grab active:cursor-grabbing"
+                  tabIndex={0}
+                  role="region"
+                  aria-roledescription="carousel"
+                  aria-label="Featured Bangladesh universities deck"
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowRight') goHero(1);
+                    else if (e.key === 'ArrowLeft') goHero(-1);
+                  }}
+                  className="ct-deck-stage relative mx-auto w-full aspect-[4/3] sm:aspect-[16/10.5] max-w-[600px] cursor-grab active:cursor-grabbing focus:outline-none focus-visible:ring-2 focus-visible:ring-[#9278ff] rounded-[28px]"
                   onMouseEnter={() => setHeroPaused(true)}
                   onMouseLeave={() => setHeroPaused(false)}
                   onPointerDown={handleDeckPointerDown}
@@ -1200,7 +1248,237 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 </div>
               </div>
             </Reveal>
+
+            {/* NEW Section A: Try a Live Campus Poll Right Here */}
+            <Reveal delayMs={100}>
+              {(() => {
+                const samplePolls = [
+                  {
+                    q: 'Best late-night hangout fuel after a long semester day?',
+                    a: 'Tong chai & singara',
+                    b: 'Iced latte & brownie',
+                    baseA: 68,
+                    baseB: 32,
+                  },
+                  {
+                    q: 'Which campus superpower would you pick first?',
+                    a: 'Never miss the campus bus',
+                    b: 'Always find a quiet library seat',
+                    baseA: 46,
+                    baseB: 54,
+                  },
+                  {
+                    q: 'Group project survival mode — be honest:',
+                    a: 'Do it all early by myself',
+                    b: 'Finish the slides at 2 AM',
+                    baseA: 59,
+                    baseB: 41,
+                  },
+                ];
+                const poll = samplePolls[samplePollIdx % samplePolls.length];
+                const picked = sampleVotes[samplePollIdx];
+                const totalA = poll.baseA + (picked === 'a' ? 1 : 0);
+                const totalB = poll.baseB + (picked === 'b' ? 1 : 0);
+                const sum = totalA + totalB;
+                const pctA = Math.round((totalA / sum) * 100);
+                const pctB = 100 - pctA;
+
+                return (
+                  <div className="rounded-[28px] border border-[#54b8ff]/25 bg-gradient-to-br from-[#0f1f3d]/95 via-[#111c39]/95 to-[#1b173c]/95 p-6 sm:p-8 grid grid-cols-1 lg:grid-cols-[0.95fr_1.05fr] gap-7 items-center">
+                    <div className="space-y-3">
+                      <p className="inline-flex items-center gap-2 text-xs font-bold text-[#7dd3fc]">
+                        <BarChart3 className="w-3.5 h-3.5" />
+                        Interactive preview · Try tapping
+                      </p>
+                      <h3 className="font-display font-extrabold text-2xl sm:text-3xl text-white">
+                        Drop a quick debate in any chat.
+                      </h3>
+                      <p className="text-sm text-[#aeb9d4] leading-relaxed">
+                        Vote on a sample campus poll below to see the exact live animated bar you get inside Stranger Chat, Friends, and University Forums.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setSamplePollIdx((i) => (i + 1) % samplePolls.length)}
+                        className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold text-[#e6eaff] bg-white/[0.06] border border-white/14 hover:bg-white/12 transition-colors cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Next sample poll</span>
+                      </button>
+                    </div>
+
+                    <div
+                      key={samplePollIdx}
+                      className="ct-popup-fade rounded-2xl border border-white/12 bg-[#0a1226]/90 p-5 space-y-3 shadow-xl"
+                    >
+                      <div className="flex items-center justify-between text-xs text-[#9ad9ff] font-bold">
+                        <span>Quick Poll</span>
+                        <span className="tabular-nums text-[#a8b2ca]">
+                          {picked ? 'You voted' : 'Tap an option'}
+                        </span>
+                      </div>
+                      <div className="text-sm sm:text-base font-bold text-white leading-snug">
+                        {poll.q}
+                      </div>
+                      <div className="space-y-2.5">
+                        {(
+                          [
+                            { key: 'a' as const, label: poll.a, pct: pctA },
+                            { key: 'b' as const, label: poll.b, pct: pctB },
+                          ]
+                        ).map((opt) => {
+                          const isPicked = picked === opt.key;
+                          return (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              onClick={() =>
+                                setSampleVotes((prev) => ({
+                                  ...prev,
+                                  [samplePollIdx]: opt.key,
+                                }))
+                              }
+                              className={`relative w-full text-left overflow-hidden rounded-xl border px-4 py-3 text-sm font-semibold transition-colors cursor-pointer min-h-[44px] ${
+                                isPicked
+                                  ? 'border-[#6ee7c2]/75 bg-[#6ee7c2]/10 text-white'
+                                  : 'border-white/14 bg-white/[0.04] text-[#e2e8f6] hover:border-[#9278ff]/60'
+                              }`}
+                            >
+                              {picked && (
+                                <span
+                                  aria-hidden="true"
+                                  className={`absolute inset-0 origin-left transition-transform duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                                    opt.key === 'a'
+                                      ? 'bg-gradient-to-r from-[#7c66f5]/40 to-[#54b8ff]/26'
+                                      : 'bg-gradient-to-r from-[#ff7aa8]/34 to-[#9278ff]/26'
+                                  }`}
+                                  style={{ transform: `scaleX(${opt.pct / 100})` }}
+                                />
+                              )}
+                              <span className="relative flex items-center justify-between gap-2">
+                                <span>{opt.label}</span>
+                                {picked && (
+                                  <span className="tabular-nums text-xs font-extrabold text-white">
+                                    {opt.pct}%
+                                  </span>
+                                )}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+            </Reveal>
           </div>
+        </section>
+
+        {/* NEW Section B: Privacy & Safety Promise */}
+        <section className="ct-defer max-w-[1240px] mx-auto px-4 sm:px-7 py-12 sm:py-16">
+          <Reveal>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {[
+                {
+                  icon: <Lock className="w-5 h-5" />,
+                  title: 'Zero Login, Zero Tracking',
+                  desc: 'No email, phone number, or password needed. Your Student ID photo is never stored and no face scan is used.',
+                  tint: 'text-[#b7a7ff] bg-[#9278ff]/15 border-[#9278ff]/30',
+                },
+                {
+                  icon: <Clock className="w-5 h-5" />,
+                  title: 'Fresh 24-Hour Forums',
+                  desc: 'Every public university forum clears itself automatically after 24 hours so discussions always stay current and light.',
+                  tint: 'text-[#7dd3fc] bg-[#54b8ff]/15 border-[#54b8ff]/30',
+                },
+                {
+                  icon: <ShieldCheck className="w-5 h-5" />,
+                  title: 'Instant Shield & Block',
+                  desc: 'Automatic English profanity filtering keeps chats, polls, and nicknames clean. Block or leave any conversation in one tap.',
+                  tint: 'text-[#6ee7c2] bg-[#6ee7c2]/14 border-[#6ee7c2]/30',
+                },
+              ].map((card) => (
+                <div
+                  key={card.title}
+                  className="rounded-3xl border border-white/12 bg-white/[0.035] p-6 space-y-3"
+                >
+                  <div className={`w-11 h-11 rounded-2xl border flex items-center justify-center ${card.tint}`}>
+                    {card.icon}
+                  </div>
+                  <h3 className="font-display font-extrabold text-lg text-white">
+                    {card.title}
+                  </h3>
+                  <p className="text-sm text-[#aeb9d4] leading-relaxed">{card.desc}</p>
+                </div>
+              ))}
+            </div>
+          </Reveal>
+        </section>
+
+        {/* NEW Section C: Quick Student FAQ Accordion (Smooth Fade-In) */}
+        <section className="ct-defer max-w-[920px] mx-auto px-4 sm:px-7 py-10 sm:py-16">
+          <Reveal>
+            <div className="text-center mb-8">
+              <p className="text-xs font-bold text-[#b9aaff] mb-2">Quick answers</p>
+              <h2 className="font-display font-extrabold text-2xl sm:text-4xl text-white">
+                Before you jump in
+              </h2>
+            </div>
+
+            <div className="space-y-3">
+              {[
+                {
+                  q: 'Do I need to create an account or give my email?',
+                  a: 'No. CampusTalk is completely login-free and passwordless. You scan or upload your Student ID once as proof you are an active student, pick an anonymous nickname, and step straight in.',
+                },
+                {
+                  q: 'Do my private Friend chats disappear after 24 hours?',
+                  a: 'No. Only public University Forum discussions reset every 24 hours. Your Friends list and private messages stay saved until you delete them, block the user, or clear your browser data.',
+                },
+                {
+                  q: 'What is the difference between Stranger Chat and Interest Chat?',
+                  a: 'Stranger Chat connects you with any verified student across all Bangladesh universities. Interest Chat locks strictly to your own campus and matches you using up to 8 combined preset and custom hobbies.',
+                },
+                {
+                  q: 'Can I play mini-games and change chat themes on mobile?',
+                  a: 'Yes! Open the Games & Fun bar inside any chat to launch Tic-Tac-Toe, Rock-Paper-Scissors, Quick or Custom Polls, Icebreakers, Truth/Dare/Trivia, floating emoji bursts, and 5 color vibe themes.',
+                },
+                {
+                  q: 'Why does the app ask to leave a chat when internet turns off?',
+                  a: 'CampusTalk syncs live presence across devices so dead sessions clear out right away. Minimizing your browser keeps you connected, while turning off Wi-Fi or mobile data disconnects the chat automatically.',
+                },
+              ].map((item, idx) => {
+                const open = openFaqIdx === idx;
+                return (
+                  <div
+                    key={item.q}
+                    className="rounded-2xl border border-white/12 bg-white/[0.035] overflow-hidden transition-colors"
+                  >
+                    <button
+                      type="button"
+                      aria-expanded={open}
+                      onClick={() => setOpenFaqIdx(open ? null : idx)}
+                      className="w-full px-5 py-4 text-left flex items-center justify-between gap-4 cursor-pointer min-h-[52px]"
+                    >
+                      <span className="font-bold text-sm sm:text-[15px] text-white">
+                        {item.q}
+                      </span>
+                      <ChevronDown
+                        className={`w-4 h-4 text-[#b7a7ff] shrink-0 transition-transform duration-200 ${
+                          open ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+                    {open && (
+                      <div className="ct-popup-fade px-5 pb-4 text-sm text-[#b7c2dc] leading-relaxed">
+                        {item.a}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </Reveal>
         </section>
 
         {/* Band 6: Crisp White Final Call to Action (Anonymous Vibe Preserved) */}
@@ -1281,11 +1559,14 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       {/* Info Modal (About / Privacy / Community guidelines) */}
       {infoModal && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#050914]/80 backdrop-blur-md ct-enter"
+          role="dialog"
+          aria-modal="true"
+          aria-label={infoModal === 'guidelines' ? 'Community guidelines' : infoModal}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#050914]/84 ct-backdrop-fade"
           onClick={() => setInfoModal(null)}
         >
           <div
-            className="ct-pop-in ct-glass-panel w-full max-w-md rounded-3xl p-7 shadow-2xl"
+            className="ct-popup-fade ct-glass-panel w-full max-w-md rounded-3xl p-7 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between mb-4">

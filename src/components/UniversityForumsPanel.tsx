@@ -248,6 +248,18 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
   };
 
   useEffect(() => {
+    if (!selectedProfileMsg && !actionSheetMsg) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSelectedProfileMsg(null);
+        setActionSheetMsg(null);
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [selectedProfileMsg, actionSheetMsg]);
+
+  useEffect(() => {
     return () => {
       if (longPressTimerRef.current) window.clearTimeout(longPressTimerRef.current);
       if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
@@ -1023,11 +1035,14 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
         {/* Profile Tap Popover: Add Friend / Block */}
         {selectedProfileMsg && (
           <div
-            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm ct-enter"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Profile options for ${selectedProfileMsg.senderLabel}`}
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 ct-backdrop-fade"
             onClick={() => setSelectedProfileMsg(null)}
           >
             <div
-              className="ct-pop-in ct-glass-panel w-full max-w-xs rounded-2xl p-5 shadow-2xl space-y-4"
+              className="ct-popup-fade ct-glass-panel w-full max-w-xs rounded-2xl p-5 shadow-2xl space-y-4"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-center justify-between gap-3">
@@ -1095,11 +1110,14 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
         {/* Long-Press / Menu Action Sheet: Report & Block / Add Friend */}
         {actionSheetMsg && (
           <div
-            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-4 bg-black/60 backdrop-blur-sm ct-enter"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Message options for ${actionSheetMsg.senderLabel}`}
+            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-4 bg-black/70 ct-backdrop-fade"
             onClick={() => setActionSheetMsg(null)}
           >
             <div
-              className="ct-pop-in ct-glass-panel w-full max-w-xs rounded-2xl p-4 shadow-2xl space-y-2.5"
+              className="ct-popup-fade ct-glass-panel w-full max-w-xs rounded-2xl p-4 shadow-2xl space-y-2.5"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="px-1 pb-2 border-b border-white/10">

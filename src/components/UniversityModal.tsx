@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { X, Search, MapPin, ArrowUpRight, GraduationCap } from 'lucide-react';
 import {
   UNIVERSITY_DIRECTORY,
@@ -17,15 +17,27 @@ export const UniversityDetailModal: React.FC<UniversityDetailModalProps> = ({
   onClose,
   onJoin,
 }) => {
+  useEffect(() => {
+    if (!university) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [university, onClose]);
+
   if (!university) return null;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#050914]/80 backdrop-blur-md ct-enter"
+      role="dialog"
+      aria-modal="true"
+      aria-label={university.name}
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#050914]/84 ct-backdrop-fade"
       onClick={onClose}
     >
       <div
-        className="ct-pop-in ct-glass-panel w-full max-w-lg rounded-3xl overflow-hidden shadow-2xl"
+        className="ct-popup-fade ct-glass-panel w-full max-w-lg rounded-3xl overflow-hidden shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="relative h-56 overflow-hidden">
@@ -115,15 +127,27 @@ export const DirectoryModal: React.FC<DirectoryModalProps> = ({ open, onClose, o
     });
   }, [search, filter]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#050914]/82 backdrop-blur-md ct-enter"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Bangladesh University Directory"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#050914]/86 ct-backdrop-fade"
       onClick={onClose}
     >
       <div
-        className="ct-pop-in ct-glass-panel w-full max-w-4xl max-h-[86vh] flex flex-col rounded-3xl shadow-2xl overflow-hidden"
+        className="ct-popup-fade ct-glass-panel w-full max-w-4xl max-h-[86vh] flex flex-col rounded-3xl shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="p-6 border-b border-white/10 flex items-start justify-between gap-4">
