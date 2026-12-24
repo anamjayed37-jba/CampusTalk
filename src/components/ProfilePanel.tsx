@@ -164,7 +164,7 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
   };
 
   return (
-    <div className="space-y-6 ct-enter">
+    <div className="space-y-6">
       <div>
         <h1 className="font-display font-extrabold text-2xl sm:text-3xl text-white">Profile</h1>
         <p className="text-sm sm:text-[15px] text-[#b3bfd8] mt-1">
@@ -173,7 +173,7 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
       </div>
 
       <form onSubmit={handleSave} className="space-y-6">
-        <div className="ct-card rounded-3xl p-5 sm:p-7 space-y-6">
+        <div className="ct-card ct-stage-swap ct-stagger-1 rounded-3xl p-5 sm:p-7 space-y-6">
           <div className="flex items-center gap-4 sm:gap-5">
             <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-full border-2 border-[#b9a7ff]/75 bg-gradient-to-br from-[#ae96ff] to-[#56c5e8] flex items-center justify-center text-[#090f1f] font-display font-extrabold text-2xl sm:text-3xl shadow-[0_0_0_6px_rgba(145,122,255,0.12)] shrink-0">
               {nickname.trim().slice(0, 1).toUpperCase() || <Sparkles className="w-7 h-7" />}

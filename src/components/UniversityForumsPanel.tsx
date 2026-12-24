@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Ban,
   Check,
@@ -34,7 +34,32 @@ import {
   type UniversityType,
 } from '../shared/universities';
 import { checkSlang } from '../shared/slangFilter';
+import {
+  decodeActivity,
+  getChatVibeTheme,
+  type ChatVibeId,
+} from '../shared/chatActivities';
+import {
+  ChatActivityMessageCard,
+  ChatFunToolbar,
+  FloatingReactionsOverlay,
+  useParsedChatActivities,
+  type BurstItem,
+} from './ChatActivityCards';
 import type { ForumMessage, ForumSummary, PublicProfile } from '../types';
+
+const VIBE_STORAGE_KEY = 'campustalk_chat_vibe';
+function loadSavedVibe(): ChatVibeId {
+  try {
+    const v = window.localStorage.getItem(VIBE_STORAGE_KEY);
+    if (v === 'midnight' || v === 'aurora' || v === 'sakura' || v === 'sunset' || v === 'ocean') {
+      return v;
+    }
+  } catch {
+    // ignore
+  }
+  return 'midnight';
+}
 
 const FEATURED_BY_SLUG = new Map(FEATURED_UNIVERSITIES.map((u) => [u.slug, u]));
 
@@ -165,12 +190,56 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
   const [actionSheetMsg, setActionSheetMsg] = useState<ForumMessage | null>(null);
   const [socialBusy, setSocialBusy] = useState(false);
   const [locallySentFriendUids, setLocallySentFriendUids] = useState<Set<string>>(() => new Set());
+  const [vibeId, setVibeId] = useState<ChatVibeId>(loadSavedVibe);
+  const [bursts, setBursts] = useState<BurstItem[]>([]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressStartRef = useRef<{ x: number; y: number } | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
+  const seenReactionIdsRef = useRef<Set<string>>(new Set());
+  const burstSeqRef = useRef(0);
+
+  const parsed = useParsedChatActivities(messages);
+  const vibe = getChatVibeTheme(vibeId);
+
+  const handleChangeVibe = useCallback((next: ChatVibeId) => {
+    setVibeId(next);
+    try {
+      window.localStorage.setItem(VIBE_STORAGE_KEY, next);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const triggerBurst = useCallback((emoji: string) => {
+    const newItems: BurstItem[] = Array.from({ length: 4 }, (_, idx) => ({
+      key: ++burstSeqRef.current,
+      emoji,
+      leftPct: 18 + Math.random() * 64 + (idx - 1.5) * 4,
+      driftPx: (Math.random() - 0.5) * 44,
+    }));
+    setBursts((prev) => [...prev.slice(-14), ...newItems]);
+    const keys = new Set(newItems.map((i) => i.key));
+    window.setTimeout(() => {
+      setBursts((prev) => prev.filter((b) => !keys.has(b.key)));
+    }, 1900);
+  }, []);
+
+  useEffect(() => {
+    seenReactionIdsRef.current = new Set();
+  }, [activeSlug]);
+
+  useEffect(() => {
+    for (const r of parsed.reactions) {
+      if (seenReactionIdsRef.current.has(r.id)) continue;
+      seenReactionIdsRef.current.add(r.id);
+      if (r.senderUid !== profile.uid) {
+        triggerBurst(r.emoji);
+      }
+    }
+  }, [parsed.reactions, profile.uid, triggerBurst]);
 
   const showTransientNotice = (msg: string) => {
     setStatusNotice(msg);
@@ -421,7 +490,37 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
     }
   };
 
-  const draftCheck = checkSlang(draft);
+  const draftCheck = useMemo(() => checkSlang(draft), [draft]);
+
+  const sendForumActivity = async (encoded: string) => {
+    if (!activeSlug || isForumRestricted) return;
+    const act = decodeActivity(encoded);
+    if (act && act.t === 'poll') {
+      const check = checkSlang(`${act.q} ${act.a} ${act.b}`);
+      if (check.blocked) {
+        setWarning(check.reason || 'This poll contains restricted language.');
+        return;
+      }
+    }
+    setWarning('');
+    setErrorMsg('');
+    try {
+      const posted = await postGlobalForumMessage({
+        slug: activeSlug,
+        senderUid: profile.uid,
+        nickname: profile.nickname,
+        hideNickname,
+        text: encoded.slice(0, 800),
+      });
+      setMessages((prev) => {
+        const next = prev.some((m) => m.id === posted.id) ? prev : [...prev, posted];
+        saveCachedForumMessages(activeSlug, next);
+        return next;
+      });
+    } catch (err) {
+      setErrorMsg((err as Error)?.message || 'Could not share activity right now.');
+    }
+  };
 
   const handleSend = async (e?: React.FormEvent, quickEmoji?: string) => {
     e?.preventDefault();
@@ -578,16 +677,17 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
     () =>
       messages.filter(
         (m) =>
+          !parsed.hiddenIds.has(m.id) &&
           !hiddenMsgIds.has(m.id) &&
           (m.senderUid === profile.uid || !blockedUids?.has(m.senderUid))
       ),
-    [messages, hiddenMsgIds, blockedUids, profile.uid]
+    [messages, parsed.hiddenIds, hiddenMsgIds, blockedUids, profile.uid]
   );
 
   // --- FORUM CHAT VIEW ---
   if (activeUni) {
     return (
-      <div className="flex flex-col h-[calc(100dvh-9rem)] lg:h-[calc(100dvh-5rem)] min-h-[460px] ct-enter">
+      <div className="flex flex-col h-[calc(100dvh-9rem)] lg:h-[calc(100dvh-5rem)] min-h-[460px] ct-swipe-in-right">
         <div className="ct-card rounded-2xl sm:rounded-3xl overflow-hidden flex flex-col flex-1 min-h-0">
           {/* Header */}
           <div className="px-4 sm:px-5 py-3.5 bg-white/[0.04] border-b border-white/10 flex items-center justify-between gap-3 shrink-0">
@@ -661,7 +761,9 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
             </div>
           ) : (
             <>
-              <div className="flex-1 overflow-y-auto ct-scroll px-3.5 sm:px-5 py-4 space-y-3 bg-[#020711]/35 min-h-0">
+              <div className={`relative flex-1 flex flex-col min-h-0 ${vibe.stageClass}`}>
+                <FloatingReactionsOverlay bursts={bursts} />
+                <div className="flex-1 overflow-y-auto ct-scroll px-3.5 sm:px-5 py-4 space-y-3 min-h-0">
                 {loadingMsgs ? (
                   <div className="flex flex-col items-center justify-center py-16 gap-2.5 text-[#a8b2ca]">
                     <Loader2 className="w-6 h-6 text-[#9278ff] animate-spin" />
@@ -678,10 +780,11 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
                 ) : (
                   visibleMessages.map((m) => {
                     const mine = m.senderUid === profile.uid;
+                    const activity = parsed.byMessageId.get(m.id);
                     return (
                       <div
                         key={m.id}
-                        className={`flex flex-col ${mine ? 'items-end' : 'items-start'}`}
+                        className={`ct-msg-in flex flex-col ${mine ? 'items-end' : 'items-start'}`}
                       >
                         <div className="flex items-center gap-2 mb-1 px-1">
                           {mine ? (
@@ -705,41 +808,52 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
                             {formatRelativeTime(m.createdAt)}
                           </span>
                         </div>
-                        <div className={`flex items-end gap-1.5 max-w-[88%] sm:max-w-[75%] ${mine ? 'flex-row-reverse' : 'flex-row'}`}>
-                          <div
-                            onPointerDown={(e) => startLongPress(m, e)}
-                            onPointerMove={moveLongPress}
-                            onPointerUp={cancelLongPress}
-                            onPointerLeave={cancelLongPress}
-                            onPointerCancel={cancelLongPress}
-                            onContextMenu={(e) => {
-                              if (mine) return;
-                              e.preventDefault();
-                              cancelLongPress();
-                              setActionSheetMsg(m);
-                            }}
-                            className={`rounded-2xl overflow-hidden break-words ${
-                              mine
-                                ? 'bg-gradient-to-r from-[#7766d9] to-[#536fce] text-white rounded-br-sm'
-                                : 'bg-[#223052] text-[#f3f5ff] rounded-bl-sm select-none'
-                            } ${m.text ? 'px-4 py-2.5' : 'p-1.5'}`}
-                          >
-                            {m.mediaUrl && (
-                              <img
-                                src={m.mediaUrl}
-                                alt="Forum GIF"
-                                loading="lazy"
-                                className={`max-w-[220px] sm:max-w-[260px] max-h-[240px] w-auto h-auto rounded-xl object-contain block ${
-                                  m.text ? 'mb-2' : ''
-                                }`}
-                              />
-                            )}
-                            {m.text && (
-                              <div className="text-[15px] leading-relaxed whitespace-pre-wrap">
-                                {m.text}
-                              </div>
-                            )}
-                          </div>
+                        <div className={`flex items-end gap-1.5 max-w-[90%] sm:max-w-[78%] ${mine ? 'flex-row-reverse' : 'flex-row'}`}>
+                          {activity ? (
+                            <ChatActivityMessageCard
+                              activity={activity}
+                              myUid={profile.uid}
+                              senderLabel={mine ? 'You' : m.senderLabel}
+                              parsed={parsed}
+                              onSendActivity={(enc) => void sendForumActivity(enc)}
+                              disabled={sending}
+                            />
+                          ) : (
+                            <div
+                              onPointerDown={(e) => startLongPress(m, e)}
+                              onPointerMove={moveLongPress}
+                              onPointerUp={cancelLongPress}
+                              onPointerLeave={cancelLongPress}
+                              onPointerCancel={cancelLongPress}
+                              onContextMenu={(e) => {
+                                if (mine) return;
+                                e.preventDefault();
+                                cancelLongPress();
+                                setActionSheetMsg(m);
+                              }}
+                              className={`rounded-2xl overflow-hidden break-words shadow-sm ${
+                                mine
+                                  ? `${vibe.myBubble} rounded-br-sm`
+                                  : `${vibe.otherBubble} rounded-bl-sm select-none`
+                              } ${m.text ? 'px-4 py-2.5' : 'p-1.5'}`}
+                            >
+                              {m.mediaUrl && (
+                                <img
+                                  src={m.mediaUrl}
+                                  alt="Forum GIF"
+                                  loading="lazy"
+                                  className={`max-w-[220px] sm:max-w-[260px] max-h-[240px] w-auto h-auto rounded-xl object-contain block ${
+                                    m.text ? 'mb-2' : ''
+                                  }`}
+                                />
+                              )}
+                              {m.text && (
+                                <div className="text-[15px] leading-relaxed whitespace-pre-wrap">
+                                  {m.text}
+                                </div>
+                              )}
+                            </div>
+                          )}
                           {mine ? (
                             <button
                               type="button"
@@ -767,6 +881,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
                   })
                 )}
                 <div ref={endRef} />
+                </div>
               </div>
 
               {/* Status Notice */}
@@ -811,7 +926,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
 
               {/* Quick Emoji Tray */}
               {showStickers && (
-                <div className="px-3.5 py-2.5 bg-[#0c1429] border-t border-white/10 shrink-0">
+                <div className="ct-pop-in px-3.5 py-2.5 bg-[#0c1429] border-t border-white/10 shrink-0">
                   <div className="grid grid-cols-8 gap-1.5">
                     {QUICK_STICKERS.map((emoji) => (
                       <button
@@ -827,6 +942,17 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
                   </div>
                 </div>
               )}
+
+              {/* Forum Fun Toolbar: Polls, Icebreakers, Truth/Dare/Trivia, Reactions & Vibe Themes */}
+              <ChatFunToolbar
+                myUid={profile.uid}
+                vibeId={vibeId}
+                onChangeVibe={handleChangeVibe}
+                onSendActivity={(enc) => void sendForumActivity(enc)}
+                onTriggerLocalBurst={triggerBurst}
+                allowGames={false}
+                disabled={sending}
+              />
 
               {/* Composer */}
               <form
@@ -901,7 +1027,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
             onClick={() => setSelectedProfileMsg(null)}
           >
             <div
-              className="w-full max-w-xs rounded-2xl bg-[#111a33] border border-white/15 p-5 shadow-2xl space-y-4"
+              className="ct-pop-in ct-glass-panel w-full max-w-xs rounded-2xl p-5 shadow-2xl space-y-4"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-center justify-between gap-3">
@@ -973,14 +1099,14 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
             onClick={() => setActionSheetMsg(null)}
           >
             <div
-              className="w-full max-w-xs rounded-2xl bg-[#111a33] border border-white/15 p-4 shadow-2xl space-y-2.5"
+              className="ct-pop-in ct-glass-panel w-full max-w-xs rounded-2xl p-4 shadow-2xl space-y-2.5"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="px-1 pb-2 border-b border-white/10">
                 <div className="text-sm font-bold text-white truncate">
                   {actionSheetMsg.senderLabel}
                 </div>
-                {actionSheetMsg.text && (
+                {actionSheetMsg.text && !parsed.byMessageId.has(actionSheetMsg.id) && (
                   <p className="text-xs text-[#a8b2ca] truncate mt-0.5">
                     {actionSheetMsg.text}
                   </p>
@@ -1036,7 +1162,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
   ];
 
   return (
-    <div className="space-y-5 ct-enter">
+    <div className="space-y-5 ct-swipe-in-left">
       <div>
         <h1 className="font-display font-extrabold text-2xl sm:text-3xl text-white">
           University Forums

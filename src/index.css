@@ -38,6 +38,7 @@
     font-family: 'DM Sans', system-ui, sans-serif;
     overflow-x: hidden;
     -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
     padding-left: var(--sal);
     padding-right: var(--sar);
   }
@@ -54,15 +55,35 @@
   }
 }
 
+/* Zero-cost GPU-friendly ambient background (no expensive blur() filters) */
 .ct-ambient {
   position: fixed;
   inset: 0;
   pointer-events: none;
   z-index: -1;
+  transform: translateZ(0);
   background:
-    radial-gradient(ellipse at 12% 8%, rgba(89, 87, 210, 0.24), transparent 36%),
-    radial-gradient(ellipse at 90% 45%, rgba(27, 154, 199, 0.14), transparent 32%),
+    radial-gradient(650px circle at 12% 8%, rgba(114, 92, 245, 0.22), transparent 62%),
+    radial-gradient(560px circle at 92% 40%, rgba(44, 168, 224, 0.14), transparent 60%),
+    radial-gradient(480px circle at 50% 95%, rgba(110, 231, 194, 0.08), transparent 62%),
     linear-gradient(180deg, #0b1020 0%, #0b1226 55%, #090f1f 100%);
+}
+
+/* Zero-cost soft radial glows used instead of blur-3xl / blur-[120px] */
+.ct-glow-violet {
+  background: radial-gradient(circle, rgba(146, 120, 255, 0.24) 0%, rgba(146, 120, 255, 0.06) 45%, transparent 72%);
+}
+.ct-glow-cyan {
+  background: radial-gradient(circle, rgba(84, 184, 255, 0.2) 0%, rgba(84, 184, 255, 0.05) 45%, transparent 72%);
+}
+.ct-glow-mint {
+  background: radial-gradient(circle, rgba(110, 231, 194, 0.16) 0%, transparent 70%);
+}
+
+/* Defer off-screen painting for instant homepage opening & silky scroll */
+.ct-defer {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 680px;
 }
 
 .ct-grad-text {
@@ -73,14 +94,32 @@
 }
 
 .ct-btn-primary {
+  position: relative;
+  overflow: hidden;
   background: linear-gradient(105deg, #9a7cff, #627eff);
   color: #ffffff;
-  box-shadow: 0 8px 28px rgba(111, 105, 255, 0.25);
-  transition: transform 0.18s cubic-bezier(0.16, 1, 0.3, 1), filter 0.18s ease;
+  box-shadow: 0 8px 26px rgba(111, 105, 255, 0.26);
+  transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), filter 0.18s ease, box-shadow 0.2s ease;
+}
+.ct-btn-primary::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(110deg, transparent 25%, rgba(255, 255, 255, 0.2) 50%, transparent 75%);
+  transform: translateX(-110%);
+  transition: transform 0.55s cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
 }
 .ct-btn-primary:hover:not(:disabled) {
   transform: translateY(-2px);
-  filter: brightness(1.08);
+  filter: brightness(1.06);
+  box-shadow: 0 12px 32px rgba(111, 105, 255, 0.36);
+}
+.ct-btn-primary:hover:not(:disabled)::after {
+  transform: translateX(110%);
+}
+.ct-btn-primary:active:not(:disabled) {
+  transform: translateY(0) scale(0.98);
 }
 .ct-btn-primary:disabled {
   opacity: 0.5;
@@ -88,15 +127,22 @@
 }
 
 .ct-card {
-  background: linear-gradient(145deg, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.025));
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.068), rgba(255, 255, 255, 0.024));
   border: 1px solid var(--line);
 }
 
+.ct-glass-panel {
+  background: rgba(14, 22, 44, 0.84);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
 .ct-card-hover {
-  transition: transform 0.22s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.22s ease, background 0.22s ease;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.22s ease, background 0.22s ease;
 }
 .ct-card-hover:hover {
-  transform: translateY(-5px);
+  transform: translateY(-4px);
   border-color: rgba(169, 153, 255, 0.45);
   background: linear-gradient(145deg, rgba(145, 122, 255, 0.14), rgba(255, 255, 255, 0.035));
 }
@@ -108,13 +154,47 @@
   padding-bottom: var(--sab);
 }
 
+/* Chat Vibe Themes (applied cleanly to messaging backdrops with 0 GPU blur cost) */
+.ct-vibe-midnight {
+  background:
+    radial-gradient(420px circle at 10% 10%, rgba(146, 120, 255, 0.12), transparent 65%),
+    radial-gradient(380px circle at 90% 90%, rgba(84, 184, 255, 0.09), transparent 65%),
+    rgba(2, 7, 17, 0.42);
+}
+.ct-vibe-aurora {
+  background:
+    radial-gradient(460px circle at 15% 15%, rgba(110, 231, 194, 0.17), transparent 62%),
+    radial-gradient(440px circle at 85% 25%, rgba(84, 184, 255, 0.16), transparent 62%),
+    radial-gradient(400px circle at 50% 95%, rgba(146, 120, 255, 0.14), transparent 65%),
+    rgba(5, 14, 28, 0.52);
+}
+.ct-vibe-sakura {
+  background:
+    radial-gradient(460px circle at 12% 18%, rgba(255, 142, 178, 0.18), transparent 62%),
+    radial-gradient(420px circle at 88% 80%, rgba(176, 130, 255, 0.16), transparent 62%),
+    rgba(16, 8, 28, 0.52);
+}
+.ct-vibe-sunset {
+  background:
+    radial-gradient(460px circle at 14% 12%, rgba(255, 182, 108, 0.16), transparent 62%),
+    radial-gradient(440px circle at 86% 85%, rgba(255, 118, 162, 0.15), transparent 62%),
+    rgba(18, 10, 22, 0.52);
+}
+.ct-vibe-ocean {
+  background:
+    radial-gradient(460px circle at 20% 20%, rgba(56, 189, 248, 0.17), transparent 62%),
+    radial-gradient(420px circle at 82% 78%, rgba(45, 212, 191, 0.14), transparent 62%),
+    rgba(3, 14, 28, 0.55);
+}
+
+/* Smooth compositor-only keyframes */
 @keyframes ctFloat {
-  0%, 100% { transform: translateY(0px); }
-  50% { transform: translateY(-5px); }
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  50% { transform: translate3d(0, -5px, 0); }
 }
 
 .ct-float {
-  animation: ctFloat 5s ease-in-out infinite;
+  animation: ctFloat 5.5s ease-in-out infinite;
 }
 .ct-float-delay-1 {
   animation-delay: -1.8s;
@@ -126,16 +206,382 @@
 @keyframes ctEnter {
   from {
     opacity: 0;
-    transform: translateY(10px);
+    transform: translate3d(0, 10px, 0);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    transform: translate3d(0, 0, 0);
   }
 }
 
 .ct-enter {
-  animation: ctEnter 0.28s cubic-bezier(0.16, 1, 0.3, 1);
+  animation: ctEnter 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes ctPopIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.ct-pop-in {
+  animation: ctPopIn 0.28s cubic-bezier(0.16, 1.28, 0.32, 1) both;
+}
+
+@keyframes ctMsgIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.ct-msg-in {
+  animation: ctMsgIn 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes ctTypingDot {
+  0%, 60%, 100% {
+    transform: translate3d(0, 0, 0);
+    opacity: 0.4;
+  }
+  30% {
+    transform: translate3d(0, -4px, 0);
+    opacity: 1;
+  }
+}
+
+.ct-typing-dot {
+  animation: ctTypingDot 1.15s ease-in-out infinite;
+}
+
+@keyframes ctReactionRise {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 16px, 0) scale(0.55) rotate(-8deg);
+  }
+  15% {
+    opacity: 1;
+    transform: translate3d(var(--ct-drift, 0px), -18px, 0) scale(1.22) rotate(6deg);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(calc(var(--ct-drift, 0px) * 1.8), -170px, 0) scale(0.92) rotate(-10deg);
+  }
+}
+
+.ct-reaction-rise {
+  animation: ctReactionRise 1.65s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes ctPulseRing {
+  0% {
+    transform: scale(0.88);
+    opacity: 0.7;
+  }
+  70% {
+    transform: scale(1.42);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.42);
+    opacity: 0;
+  }
+}
+
+.ct-pulse-ring {
+  animation: ctPulseRing 1.9s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+@keyframes ctSpinSlow {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.ct-wheel-spin {
+  animation: ctSpinSlow 0.65s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* ============================================================
+   WORLD-CLASS UNIQUE PER-PAGE & SWIPE TRANSITIONS (60fps GPU)
+   Only transform, opacity, and lightweight clip-path used.
+   ============================================================ */
+
+/* 1. Landing Page: cinema curtain settle */
+@keyframes ctPageLanding {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.992);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+.ct-page-landing {
+  animation: ctPageLanding 0.5s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* 2. Verify / Scan Page: aperture iris lift */
+@keyframes ctPageVerify {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 26px, 0) scale(0.96);
+    clip-path: inset(8% 4% 8% 4% round 28px);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+    clip-path: inset(0% 0% 0% 0% round 0px);
+  }
+}
+.ct-page-verify {
+  animation: ctPageVerify 0.48s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* 3. Stranger Chat: crisp tilted deck swipe in */
+@keyframes ctPageStranger {
+  0% {
+    opacity: 0;
+    transform: translate3d(44px, 10px, 0) rotate(0.9deg) scale(0.975);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) rotate(0deg) scale(1);
+  }
+}
+.ct-page-stranger {
+  animation: ctPageStranger 0.42s cubic-bezier(0.16, 1.08, 0.32, 1) both;
+}
+
+/* 4. Interest Chat: elastic spring bloom */
+@keyframes ctPageInterest {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 22px, 0) scale(0.91);
+  }
+  65% {
+    opacity: 1;
+    transform: translate3d(0, -3px, 0) scale(1.012);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+.ct-page-interest {
+  animation: ctPageInterest 0.44s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* 5. University Forums: diagonal unfold wipe */
+@keyframes ctPageForums {
+  0% {
+    opacity: 0;
+    transform: translate3d(-24px, 18px, 0) scale(0.98);
+    clip-path: inset(0 12% 0 0 round 20px);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+    clip-path: inset(0 0% 0 0 round 0px);
+  }
+}
+.ct-page-forums {
+  animation: ctPageForums 0.44s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* 6. Friends Page: silk lateral drawer glide */
+@keyframes ctPageFriends {
+  0% {
+    opacity: 0;
+    transform: translate3d(-38px, 0, 0) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+.ct-page-friends {
+  animation: ctPageFriends 0.38s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* 7. Profile Page: subtle 3D perspective card rise */
+@keyframes ctPageProfile {
+  0% {
+    opacity: 0;
+    transform: perspective(1000px) rotateX(6deg) translate3d(0, 26px, 0) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: perspective(1000px) rotateX(0deg) translate3d(0, 0, 0) scale(1);
+  }
+}
+.ct-page-profile {
+  transform-origin: center top;
+  animation: ctPageProfile 0.46s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* Directional swipe utilities (sub-views, steps, tabs) */
+@keyframes ctSwipeInRight {
+  0% {
+    opacity: 0;
+    transform: translate3d(48px, 0, 0) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+.ct-swipe-in-right {
+  animation: ctSwipeInRight 0.36s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes ctSwipeInLeft {
+  0% {
+    opacity: 0;
+    transform: translate3d(-48px, 0, 0) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+.ct-swipe-in-left {
+  animation: ctSwipeInLeft 0.36s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes ctDrawerIn {
+  from {
+    opacity: 0.4;
+    transform: translate3d(-100%, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+.ct-drawer-in {
+  animation: ctDrawerIn 0.28s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes ctStageSwap {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.975);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+.ct-stage-swap {
+  animation: ctStageSwap 0.34s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* Staggered card arrivals */
+.ct-stagger-1 { animation-delay: 40ms; }
+.ct-stagger-2 { animation-delay: 90ms; }
+.ct-stagger-3 { animation-delay: 140ms; }
+.ct-stagger-4 { animation-delay: 190ms; }
+
+/* Animated ID scanner laser beam */
+@keyframes ctScanLine {
+  0%, 100% {
+    transform: translate3d(0, 8%, 0);
+    opacity: 0.25;
+  }
+  50% {
+    transform: translate3d(0, 860%, 0);
+    opacity: 0.95;
+  }
+}
+.ct-scan-line {
+  animation: ctScanLine 2.4s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
+
+/* Dual-direction infinite university marquee (pauses cleanly on hover) */
+@keyframes ctMarqueeLeft {
+  from { transform: translate3d(0, 0, 0); }
+  to { transform: translate3d(-50%, 0, 0); }
+}
+@keyframes ctMarqueeRight {
+  from { transform: translate3d(-50%, 0, 0); }
+  to { transform: translate3d(0, 0, 0); }
+}
+.ct-marquee-track {
+  display: flex;
+  width: max-content;
+  will-change: transform;
+  animation: ctMarqueeLeft 38s linear infinite;
+}
+.ct-marquee-track-rev {
+  display: flex;
+  width: max-content;
+  will-change: transform;
+  animation: ctMarqueeRight 42s linear infinite;
+}
+.ct-marquee-wrap:hover .ct-marquee-track,
+.ct-marquee-wrap:hover .ct-marquee-track-rev {
+  animation-play-state: paused;
+}
+
+/* Subtle kinetic shimmer on hero gradient text */
+@keyframes ctShimmerText {
+  0% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+.ct-grad-text-kinetic {
+  background: linear-gradient(105deg, #c1b3ff, #6ee7ff 38%, #82f3ce 70%, #c1b3ff);
+  background-size: 220% 220%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: ctShimmerText 6.5s ease-in-out infinite;
+}
+
+/* Kinetic border card glow driven by pointer vars (no blur filters!) */
+.ct-spotlight-card {
+  position: relative;
+  overflow: hidden;
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.24s ease;
+}
+.ct-spotlight-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.28s ease;
+  background: radial-gradient(
+    260px circle at var(--mx, 50%) var(--my, 50%),
+    rgba(146, 120, 255, 0.18),
+    transparent 65%
+  );
+}
+.ct-spotlight-card:hover::before {
+  opacity: 1;
+}
+
+/* Swipeable stacked card deck polish */
+.ct-deck-stage {
+  perspective: 1200px;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.ct-scroll-progress {
+  transform-origin: left center;
+  will-change: transform;
 }
 
 .ct-rail {
@@ -153,6 +599,7 @@
 .ct-scroll {
   scrollbar-width: thin;
   scrollbar-color: #36456b transparent;
+  -webkit-overflow-scrolling: touch;
 }
 .ct-scroll::-webkit-scrollbar {
   width: 6px;
@@ -164,8 +611,8 @@
 
 .ct-light-band {
   background:
-    radial-gradient(ellipse at 85% 15%, rgba(124, 92, 255, 0.08), transparent 44%),
-    radial-gradient(ellipse at 12% 85%, rgba(84, 184, 255, 0.07), transparent 40%),
+    radial-gradient(600px circle at 85% 15%, rgba(124, 92, 255, 0.08), transparent 62%),
+    radial-gradient(520px circle at 12% 85%, rgba(84, 184, 255, 0.07), transparent 60%),
     linear-gradient(180deg, #f8f9ff 0%, #f3f5fc 100%);
   color: #0e152b;
 }
@@ -173,13 +620,13 @@
 .ct-white-card {
   background: #ffffff;
   border: 1px solid #e4e8f4;
-  box-shadow: 0 18px 46px rgba(13, 21, 48, 0.07);
-  transition: transform 0.24s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.24s ease, border-color 0.24s ease;
+  box-shadow: 0 14px 36px rgba(13, 21, 48, 0.06);
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.22s ease, border-color 0.22s ease;
 }
 .ct-white-card:hover {
-  transform: translateY(-5px);
+  transform: translateY(-4px);
   border-color: rgba(124, 92, 255, 0.42);
-  box-shadow: 0 24px 56px rgba(84, 68, 196, 0.14);
+  box-shadow: 0 20px 44px rgba(84, 68, 196, 0.13);
 }
 
 .ct-grad-text-dark {
@@ -191,27 +638,71 @@
 
 .ct-subtle-grid {
   background-image:
-    linear-gradient(rgba(146, 120, 255, 0.055) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(146, 120, 255, 0.055) 1px, transparent 1px);
+    linear-gradient(rgba(146, 120, 255, 0.05) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(146, 120, 255, 0.05) 1px, transparent 1px);
   background-size: 48px 48px;
 }
 
 .ct-reveal {
   opacity: 0;
-  transform: translateY(24px);
-  transition: opacity 0.65s cubic-bezier(0.16, 1, 0.3, 1), transform 0.65s cubic-bezier(0.16, 1, 0.3, 1);
-  will-change: opacity, transform;
+  transform: translate3d(0, 22px, 0) scale(0.985);
+  transition: opacity 0.6s cubic-bezier(0.22, 1, 0.36, 1), transform 0.6s cubic-bezier(0.22, 1, 0.36, 1);
 }
 .ct-reveal-visible {
   opacity: 1;
-  transform: translateY(0);
+  transform: translate3d(0, 0, 0) scale(1);
+}
+
+/* Directional scroll reveal variants */
+.ct-reveal-left {
+  opacity: 0;
+  transform: translate3d(-28px, 0, 0);
+  transition: opacity 0.6s cubic-bezier(0.22, 1, 0.36, 1), transform 0.6s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.ct-reveal-left.ct-reveal-visible {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+}
+
+.ct-reveal-right {
+  opacity: 0;
+  transform: translate3d(28px, 0, 0);
+  transition: opacity 0.6s cubic-bezier(0.22, 1, 0.36, 1), transform 0.6s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.ct-reveal-right.ct-reveal-visible {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .ct-float, .ct-enter {
+  .ct-float,
+  .ct-enter,
+  .ct-pop-in,
+  .ct-msg-in,
+  .ct-typing-dot,
+  .ct-reaction-rise,
+  .ct-pulse-ring,
+  .ct-wheel-spin,
+  .ct-page-landing,
+  .ct-page-verify,
+  .ct-page-stranger,
+  .ct-page-interest,
+  .ct-page-forums,
+  .ct-page-friends,
+  .ct-page-profile,
+  .ct-swipe-in-right,
+  .ct-swipe-in-left,
+  .ct-drawer-in,
+  .ct-stage-swap,
+  .ct-scan-line,
+  .ct-marquee-track,
+  .ct-marquee-track-rev,
+  .ct-grad-text-kinetic {
     animation: none;
   }
-  .ct-reveal {
+  .ct-reveal,
+  .ct-reveal-left,
+  .ct-reveal-right {
     opacity: 1;
     transform: none;
     transition: none;

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Ban,
   Check,
@@ -14,7 +14,29 @@ import {
   X,
 } from 'lucide-react';
 import { checkSlang } from '../shared/slangFilter';
+import { getChatVibeTheme, type ChatVibeId } from '../shared/chatActivities';
+import {
+  ChatActivityMessageCard,
+  ChatFunToolbar,
+  FloatingReactionsOverlay,
+  useParsedChatActivities,
+  type BurstItem,
+} from './ChatActivityCards';
 import type { LivePresence, StrangerMessage, StrangerPartner } from '../types';
+
+const VIBE_STORAGE_KEY = 'campustalk_chat_vibe';
+
+function loadSavedVibe(): ChatVibeId {
+  try {
+    const v = window.localStorage.getItem(VIBE_STORAGE_KEY);
+    if (v === 'midnight' || v === 'aurora' || v === 'sakura' || v === 'sunset' || v === 'ocean') {
+      return v;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'midnight';
+}
 
 interface StrangerChatProps {
   title: string;
@@ -75,13 +97,66 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
 }) => {
   const [draft, setDraft] = useState('');
   const [localBlockMsg, setLocalBlockMsg] = useState('');
+  const [vibeId, setVibeId] = useState<ChatVibeId>(loadSavedVibe);
+  const [bursts, setBursts] = useState<BurstItem[]>([]);
+  const [matchPop, setMatchPop] = useState<string | null>(null);
 
   const endRef = useRef<HTMLDivElement>(null);
   const typingTimerRef = useRef<number | null>(null);
+  const seenReactionIdsRef = useRef<Set<string>>(new Set());
+  const prevPartnerUidRef = useRef<string | null>(null);
+  const burstSeqRef = useRef(0);
+
+  const parsed = useParsedChatActivities(messages);
+  const vibe = getChatVibeTheme(vibeId);
+
+  const triggerBurst = useCallback((emoji: string) => {
+    const newItems: BurstItem[] = Array.from({ length: 4 }, (_, idx) => ({
+      key: ++burstSeqRef.current,
+      emoji,
+      leftPct: 18 + Math.random() * 64 + (idx - 1.5) * 4,
+      driftPx: (Math.random() - 0.5) * 44,
+    }));
+    setBursts((prev) => [...prev.slice(-14), ...newItems]);
+    const keys = new Set(newItems.map((n) => n.key));
+    window.setTimeout(() => {
+      setBursts((prev) => prev.filter((item) => !keys.has(item.key)));
+    }, 1750);
+  }, []);
+
+  // Burst floating reactions when incoming reaction events arrive
+  useEffect(() => {
+    for (const r of parsed.reactions) {
+      if (!seenReactionIdsRef.current.has(r.id)) {
+        seenReactionIdsRef.current.add(r.id);
+        if (r.senderUid !== myUid) {
+          triggerBurst(r.emoji);
+        }
+      }
+    }
+  }, [parsed.reactions, myUid, triggerBurst]);
+
+  // Brief animated celebration popup when matched with a new stranger
+  useEffect(() => {
+    const nextUid = partner?.uid || null;
+    if (nextUid && nextUid !== prevPartnerUidRef.current) {
+      setMatchPop(partner?.nickname || 'Stranger');
+      seenReactionIdsRef.current.clear();
+      const t = window.setTimeout(() => setMatchPop(null), 2400);
+      prevPartnerUidRef.current = nextUid;
+      return () => window.clearTimeout(t);
+    }
+    prevPartnerUidRef.current = nextUid;
+  }, [partner?.uid, partner?.nickname]);
+
+  const visibleMessages = useMemo(
+    () => messages.filter((m) => !parsed.hiddenIds.has(m.id)),
+    [messages, parsed.hiddenIds]
+  );
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, partnerTyping]);
+  }, [visibleMessages.length, partnerTyping]);
 
   useEffect(() => {
     return () => {
@@ -89,16 +164,24 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
     };
   }, []);
 
-  const draftCheck = checkSlang(draft);
+  const handleChangeVibe = (next: ChatVibeId) => {
+    setVibeId(next);
+    try {
+      window.localStorage.setItem(VIBE_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const draftCheck = useMemo(() => checkSlang(draft), [draft]);
   const modeWaiting = mode === 'global' ? presence.globalWaiting : presence.interestWaiting;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const text = draft.trim();
     if (!text) return;
-    const check = checkSlang(text);
-    if (check.blocked) {
-      setLocalBlockMsg(check.reason || 'This message contains restricted language.');
+    if (draftCheck.blocked) {
+      setLocalBlockMsg(draftCheck.reason || 'This message contains restricted language.');
       return;
     }
     setLocalBlockMsg('');
@@ -127,7 +210,6 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
       if (sharedInterest) parts.push(`Shared: ${sharedInterest}`);
       return parts.join(' · ') || 'Same university match';
     }
-    // Stranger Chat: strictly respect privacy flags!
     const parts: string[] = [];
     if (partner?.showUniversity && partner.university) {
       parts.push(partner.university);
@@ -139,7 +221,7 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
   })();
 
   return (
-    <div className="space-y-5 ct-enter">
+    <div className="space-y-5">
       {/* Header + Live Presence Counters */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
@@ -173,21 +255,21 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
       </div>
 
       {!wsConnected && (
-        <div className="px-4 py-2.5 rounded-2xl bg-[#ff8eb2]/12 border border-[#ff8eb2]/35 text-xs text-[#ffc4d6] flex items-center gap-2">
+        <div className="ct-pop-in px-4 py-2.5 rounded-2xl bg-[#ff8eb2]/12 border border-[#ff8eb2]/35 text-xs text-[#ffc4d6] flex items-center gap-2">
           <WifiOff className="w-3.5 h-3.5 shrink-0" />
           <span>You are offline — waiting for internet connection…</span>
         </div>
       )}
 
       {actionError && (
-        <div className="px-4 py-2.5 rounded-2xl bg-[#ff8eb2]/10 border border-[#ff8eb2]/30 text-xs text-[#ffc4d6] flex items-center gap-2">
+        <div className="ct-pop-in px-4 py-2.5 rounded-2xl bg-[#ff8eb2]/10 border border-[#ff8eb2]/30 text-xs text-[#ffc4d6] flex items-center gap-2">
           <ShieldAlert className="w-4 h-4 shrink-0" />
           <span>{actionError}</span>
         </div>
       )}
 
       {otherModeNotice && (
-        <div className="px-4 py-3 rounded-2xl bg-[#9278ff]/12 border border-[#9278ff]/35 text-xs text-[#e3dcff] flex flex-wrap items-center justify-between gap-2">
+        <div className="ct-pop-in px-4 py-3 rounded-2xl bg-[#9278ff]/12 border border-[#9278ff]/35 text-xs text-[#e3dcff] flex flex-wrap items-center justify-between gap-2">
           <span>{otherModeNotice}</span>
           {onJumpToOtherMode && (
             <button
@@ -205,19 +287,29 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
       )}
 
       {/* Main Chat / Match Stage */}
-      <div className="ct-card rounded-3xl overflow-hidden min-h-[470px] flex flex-col">
+      <div className="relative ct-card rounded-3xl overflow-hidden min-h-[500px] flex flex-col">
+        {/* Animated Match Celebration Pop-Up */}
+        {matchPop && (
+          <div className="ct-pop-in pointer-events-none absolute top-16 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-2xl ct-glass-panel shadow-2xl border border-[#6ee7c2]/50 flex items-center gap-2 text-xs font-extrabold text-[#9ef3d5] whitespace-nowrap">
+            <Sparkles className="w-4 h-4 text-[#ffd27a]" />
+            <span>Matched with {matchPop}! Say hi or start a game.</span>
+          </div>
+        )}
+
         {/* Idle state */}
         {!isSearching && !partner && (
-          <div className="flex-1 flex flex-col items-center justify-center p-8 sm:p-12 text-center">
-            <div className="w-16 h-16 rounded-3xl bg-gradient-to-br from-[#9278ff]/30 to-[#54b8ff]/25 border border-white/15 flex items-center justify-center text-[#d5caff] mb-5">
-              <Sparkles className="w-7 h-7" />
+          <div className={`ct-stage-swap flex-1 flex flex-col items-center justify-center p-8 sm:p-12 text-center ${vibe.stageClass}`}>
+            <div className="relative mb-6">
+              <div className="w-16 h-16 rounded-3xl bg-gradient-to-br from-[#9278ff]/30 to-[#54b8ff]/25 border border-white/15 flex items-center justify-center text-[#d5caff] shadow-lg">
+                <Sparkles className="w-7 h-7" />
+              </div>
             </div>
             <h2 className="font-display font-extrabold text-xl sm:text-2xl text-white mb-2">
               Ready to meet someone new?
             </h2>
             <p className="text-sm text-[#a8b2ca] max-w-md leading-relaxed mb-2">
               {mode === 'global'
-                ? 'Start an anonymous 1-on-1 chat with a verified student across Bangladesh. Only your nickname shows unless you enable university or interests in Profile.'
+                ? 'Start an anonymous 1-on-1 chat with a verified student across Bangladesh. Play Tic-Tac-Toe, RPS, polls, and icebreakers live inside the chat!'
                 : 'Matches you strictly with students from your own university who share your chosen interest.'}
             </p>
             <p className="text-xs text-[#9ef3d5] mb-6 tabular-nums">
@@ -226,7 +318,7 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
                 : 'Start searching — you will stay spinning until another matching student joins.'}
             </p>
             {endedNotice && (
-              <div className="mb-5 px-4 py-2 rounded-xl bg-white/[0.06] border border-white/12 text-xs text-[#c6d0e8]">
+              <div className="ct-pop-in mb-5 px-4 py-2 rounded-xl bg-white/[0.06] border border-white/12 text-xs text-[#c6d0e8]">
                 {endedNotice}
               </div>
             )}
@@ -241,11 +333,14 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
           </div>
         )}
 
-        {/* Waiting / Spinning state — keeps spinning until paired! */}
+        {/* Waiting / Spinning state with radar pulse rings */}
         {isSearching && !partner && (
-          <div className="flex-1 flex flex-col items-center justify-center p-8 sm:p-12 text-center">
-            <div className="w-16 h-16 rounded-full bg-[#9278ff]/20 border border-[#9278ff]/40 flex items-center justify-center mb-5">
-              <Loader2 className="w-8 h-8 text-[#c8baff] animate-spin" />
+          <div className={`ct-stage-swap flex-1 flex flex-col items-center justify-center p-8 sm:p-12 text-center ${vibe.stageClass}`}>
+            <div className="relative flex items-center justify-center mb-6">
+              <span aria-hidden="true" className="ct-pulse-ring absolute w-24 h-24 rounded-full border border-[#9278ff]/45" />
+              <div className="relative w-16 h-16 rounded-full bg-[#9278ff]/22 border border-[#9278ff]/50 flex items-center justify-center">
+                <Loader2 className="w-8 h-8 text-[#c8baff] animate-spin" />
+              </div>
             </div>
             <h2 className="font-display font-extrabold text-xl text-white mb-2">
               Searching for a match…
@@ -269,10 +364,10 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
 
         {/* Active Matched Conversation */}
         {partner && (
-          <>
-            <div className="px-4 sm:px-5 py-3.5 bg-white/[0.04] border-b border-white/10 flex flex-wrap items-center justify-between gap-3">
+          <div className="ct-stage-swap flex-1 flex flex-col min-h-0">
+            <div className="px-4 sm:px-5 py-3.5 bg-white/[0.045] border-b border-white/10 flex flex-wrap items-center justify-between gap-3 shrink-0">
               <div className="flex items-center gap-3 min-w-0">
-                <div className="w-10 h-10 rounded-full bg-gradient-to-br from-[#b39bff] to-[#58bde3] flex items-center justify-center text-[#090f1f] font-extrabold text-sm shrink-0">
+                <div className="w-10 h-10 rounded-full bg-gradient-to-br from-[#b39bff] to-[#58bde3] flex items-center justify-center text-[#090f1f] font-extrabold text-sm shrink-0 shadow-md">
                   {partner.nickname.slice(0, 1).toUpperCase()}
                 </div>
                 <div className="min-w-0">
@@ -281,7 +376,6 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
                 </div>
               </div>
 
-              {/* Action buttons: Add Friend, Block, Skip */}
               <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                 {alreadyFriend ? (
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-[#9ef3d5] bg-[#6ee7c2]/15 border border-[#6ee7c2]/30">
@@ -330,10 +424,9 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
               </div>
             </div>
 
-            {/* Optional shared interests chips when visible */}
             {((mode === 'interest' && partner.interests.length > 0) ||
               (mode === 'global' && partner.showInterests && partner.interests.length > 0)) && (
-              <div className="px-5 py-2.5 bg-white/[0.02] border-b border-white/10 flex flex-wrap items-center gap-1.5 text-[11px]">
+              <div className="px-5 py-2.5 bg-white/[0.02] border-b border-white/10 flex flex-wrap items-center gap-1.5 text-[11px] shrink-0">
                 <span className="text-[#a8b2ca] mr-1">Interests:</span>
                 {partner.interests.slice(0, 8).map((tag) => (
                   <span key={tag} className="px-2.5 py-0.5 rounded-full bg-[#9278ff]/15 text-[#d5caff] border border-[#9278ff]/25">
@@ -343,20 +436,36 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
               </div>
             )}
 
-            {/* Messages Area */}
-            <div className="flex-1 overflow-y-auto ct-scroll p-5 space-y-2.5 bg-[#020711]/30 max-h-[380px]">
-              <div className="text-center text-[11px] text-[#8e9bb7] py-2">
-                Connected anonymously with <b className="text-[#d5caff]">{partner.nickname}</b>. Skip anytime to find someone new.
+            {/* Messages Area with Dynamic Vibe Theme & Floating Reactions */}
+            <div className={`relative flex-1 overflow-y-auto ct-scroll p-4 sm:p-5 space-y-3 min-h-[260px] max-h-[420px] transition-colors duration-300 ${vibe.stageClass}`}>
+              <FloatingReactionsOverlay bursts={bursts} />
+              <div className="text-center text-[11px] text-[#a0adc8] py-1.5">
+                Connected anonymously with <b className="text-white">{partner.nickname}</b> · Try <b>Games &amp; Fun</b> below!
               </div>
-              {messages.map((m) => {
+
+              {visibleMessages.map((m) => {
                 const mine = m.senderUid === myUid;
+                const activity = parsed.byMessageId.get(m.id);
+                if (activity) {
+                  return (
+                    <div key={m.id} className={`flex ${mine ? 'justify-end' : 'justify-start'}`}>
+                      <ChatActivityMessageCard
+                        activity={activity}
+                        myUid={myUid}
+                        partnerUid={partner.uid}
+                        senderLabel={mine ? 'You' : partner.nickname}
+                        parsed={parsed}
+                        onSendActivity={onSendMessage}
+                        disabled={!wsConnected}
+                      />
+                    </div>
+                  );
+                }
                 return (
-                  <div key={m.id} className={`flex ${mine ? 'justify-end' : 'justify-start'}`}>
+                  <div key={m.id} className={`ct-msg-in flex ${mine ? 'justify-end' : 'justify-start'}`}>
                     <div
-                      className={`max-w-[78%] px-4 py-2.5 rounded-2xl text-sm leading-relaxed break-words ${
-                        mine
-                          ? 'bg-gradient-to-r from-[#7766d9] to-[#536fce] text-white rounded-br-sm'
-                          : 'bg-[#253254] text-[#f3f5ff] rounded-bl-sm'
+                      className={`max-w-[80%] px-4 py-2.5 rounded-2xl text-sm leading-relaxed break-words shadow-sm ${
+                        mine ? `${vibe.myBubble} rounded-br-sm` : `${vibe.otherBubble} rounded-bl-sm`
                       }`}
                     >
                       {m.text}
@@ -364,9 +473,15 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
                   </div>
                 );
               })}
+
               {partnerTyping && (
-                <div className="text-xs text-[#a8b2ca] italic pl-1">
-                  {partner.nickname} is typing…
+                <div className="ct-pop-in flex items-center gap-2 pl-1 pt-1">
+                  <div className="inline-flex items-center gap-1 px-3 py-2 rounded-2xl rounded-bl-sm bg-[#223052]/90">
+                    <span className="ct-typing-dot w-1.5 h-1.5 rounded-full bg-[#b7a7ff]" />
+                    <span className="ct-typing-dot w-1.5 h-1.5 rounded-full bg-[#b7a7ff]" style={{ animationDelay: '0.16s' }} />
+                    <span className="ct-typing-dot w-1.5 h-1.5 rounded-full bg-[#b7a7ff]" style={{ animationDelay: '0.32s' }} />
+                  </div>
+                  <span className="text-[11px] text-[#a8b2ca]">{partner.nickname} is typing</span>
                 </div>
               )}
               <div ref={endRef} />
@@ -374,21 +489,33 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
 
             {/* Slang Warning Strip */}
             {(localBlockMsg || slangWarning) && (
-              <div className="px-4 py-2 bg-[#ff8eb2]/12 border-t border-[#ff8eb2]/30 flex items-center gap-2 text-xs text-[#ffc4d6]">
+              <div className="ct-pop-in px-4 py-2 bg-[#ff8eb2]/12 border-t border-[#ff8eb2]/30 flex items-center gap-2 text-xs text-[#ffc4d6] shrink-0">
                 <ShieldAlert className="w-4 h-4 shrink-0" />
                 <span>{localBlockMsg || slangWarning}</span>
               </div>
             )}
 
+            {/* Fun Games, Polls, Reactions & Vibe Toolbar */}
+            <ChatFunToolbar
+              myUid={myUid}
+              partnerUid={partner.uid}
+              vibeId={vibeId}
+              onChangeVibe={handleChangeVibe}
+              onSendActivity={onSendMessage}
+              onTriggerLocalBurst={triggerBurst}
+              allowGames
+              disabled={!wsConnected}
+            />
+
             {/* Composer */}
-            <form onSubmit={handleSubmit} className="p-3.5 border-t border-white/10 flex items-center gap-2.5 bg-[#0d152a]">
+            <form onSubmit={handleSubmit} className="p-3 sm:p-3.5 border-t border-white/10 flex items-center gap-2.5 bg-[#0d152a] shrink-0">
               <input
                 type="text"
                 value={draft}
                 onChange={(e) => handleChange(e.target.value)}
                 maxLength={800}
                 placeholder="Write a message…"
-                className="flex-1 min-w-0 px-4 py-2.5 rounded-xl bg-white/[0.06] border border-white/12 text-sm text-white placeholder-[#7f8ba8] focus:outline-none focus:border-[#9278ff]"
+                className="flex-1 min-w-0 px-4 py-2.5 rounded-xl bg-white/[0.06] border border-white/12 text-sm text-white placeholder-[#7f8ba8] focus:outline-none focus:border-[#9278ff] transition-colors"
               />
               <button
                 type="submit"
@@ -399,7 +526,7 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
                 <span className="hidden sm:inline">Send</span>
               </button>
             </form>
-          </>
+          </div>
         )}
       </div>
     </div>

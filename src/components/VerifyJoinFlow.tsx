@@ -249,7 +249,7 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
   const nickSlang = checkSlang(nickname);
 
   return (
-    <div className="min-h-[100dvh] py-5 sm:py-10 px-4 sm:px-7 ct-safe-top ct-safe-bottom">
+    <div className="ct-page-verify min-h-[100dvh] py-5 sm:py-10 px-4 sm:px-7 ct-safe-top ct-safe-bottom">
       <div className="max-w-2xl mx-auto">
         <div className="flex items-center justify-between gap-3 mb-6">
           <button
@@ -290,7 +290,7 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
 
         {/* STEP 1: Fast Camera / Any-Photo Scan */}
         {step === 1 && (
-          <div className="ct-card rounded-3xl p-5 sm:p-8 ct-enter">
+          <div className="ct-card rounded-3xl p-5 sm:p-8 ct-swipe-in-left">
             <div className="flex items-start justify-between gap-3 mb-5">
               <div>
                 <h1 className="font-display font-extrabold text-2xl sm:text-4xl text-white tracking-tight">
@@ -375,7 +375,12 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
                     }}
                     className="w-full h-[56vw] max-h-[360px] object-cover"
                   />
-                  <div className="absolute inset-4 sm:inset-8 border-2 border-[#6ee7c2]/80 rounded-2xl pointer-events-none" />
+                  <div className="absolute inset-4 sm:inset-8 border-2 border-[#6ee7c2]/80 rounded-2xl pointer-events-none overflow-hidden">
+                    <div
+                      aria-hidden="true"
+                      className="ct-scan-line absolute left-2 right-2 top-0 h-[3px] rounded-full bg-gradient-to-r from-transparent via-[#6ee7c2] to-transparent shadow-[0_0_14px_rgba(110,231,194,0.85)]"
+                    />
+                  </div>
                 </div>
                 <div className="flex gap-3">
                   <button
@@ -476,7 +481,7 @@ export const VerifyJoinFlow: React.FC<VerifyJoinFlowProps> = ({
 
         {/* STEP 2: Confirm University & Pick Nickname — Enter Straight In! */}
         {step === 2 && result && (
-          <form onSubmit={handleEnter} className="ct-card rounded-3xl p-5 sm:p-8 ct-enter space-y-5">
+          <form onSubmit={handleEnter} className="ct-card rounded-3xl p-5 sm:p-8 ct-swipe-in-right space-y-5">
             <div className="flex items-center gap-3">
               <div className="w-12 h-12 rounded-2xl bg-[#6ee7c2]/20 text-[#6ee7c2] flex items-center justify-center shrink-0">
                 <CheckCircle2 className="w-6 h-6" />

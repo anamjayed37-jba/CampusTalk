@@ -1,15 +1,20 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
   ArrowUpRight,
+  BarChart3,
   Camera,
   Check,
   Compass,
+  Dices,
+  Gamepad2,
   HeartHandshake,
   MessageSquare,
-  X,
+  Palette,
+  Sparkles,
   Users,
+  X,
 } from 'lucide-react';
 import {
   FEATURED_UNIVERSITIES,
@@ -28,12 +33,16 @@ interface LandingPageProps {
 }
 
 type UniFilter = 'all' | 'Public' | 'Private';
+type StoryKey = 'stranger' | 'interest' | 'forums' | 'friends';
+
+const STORY_ORDER: StoryKey[] = ['stranger', 'interest', 'forums', 'friends'];
 
 const Reveal: React.FC<{
   children: React.ReactNode;
   className?: string;
   delayMs?: number;
-}> = ({ children, className = '', delayMs = 0 }) => {
+  variant?: 'up' | 'left' | 'right';
+}> = ({ children, className = '', delayMs = 0, variant = 'up' }) => {
   const ref = useRef<HTMLDivElement>(null);
   const [visible, setVisible] = useState(
     () => typeof window === 'undefined' || typeof IntersectionObserver === 'undefined'
@@ -51,15 +60,14 @@ const Reveal: React.FC<{
           io.disconnect();
         }
       },
-      { threshold: 0.08, rootMargin: '0px 0px -36px 0px' }
+      { threshold: 0.08, rootMargin: '0px 0px -30px 0px' }
     );
     io.observe(node);
 
-    // Safety fallback so nothing ever stays hidden on older mobile WebViews
     const fallback = window.setTimeout(() => {
       setVisible(true);
       io.disconnect();
-    }, 1800);
+    }, 1600);
 
     return () => {
       io.disconnect();
@@ -67,16 +75,29 @@ const Reveal: React.FC<{
     };
   }, [visible]);
 
+  const baseClass =
+    variant === 'left'
+      ? 'ct-reveal-left'
+      : variant === 'right'
+        ? 'ct-reveal-right'
+        : 'ct-reveal';
+
   return (
     <div
       ref={ref}
       style={delayMs ? { transitionDelay: `${delayMs}ms` } : undefined}
-      className={`ct-reveal ${visible ? 'ct-reveal-visible' : ''} ${className}`}
+      className={`${baseClass} ${visible ? 'ct-reveal-visible' : ''} ${className}`}
     >
       {children}
     </div>
   );
 };
+
+function handleSpotlightMove(e: React.MouseEvent<HTMLElement>) {
+  const rect = e.currentTarget.getBoundingClientRect();
+  e.currentTarget.style.setProperty('--mx', `${e.clientX - rect.left}px`);
+  e.currentTarget.style.setProperty('--my', `${e.clientY - rect.top}px`);
+}
 
 export const LandingPage: React.FC<LandingPageProps> = ({
   onStartJoin,
@@ -84,6 +105,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
   onEnterApp,
 }) => {
   const railRef = useRef<HTMLDivElement>(null);
+  const progressRef = useRef<HTMLDivElement>(null);
   const [activeUni, setActiveUni] = useState<FeaturedUniversity | null>(null);
   const [directoryOpen, setDirectoryOpen] = useState(false);
   const [infoModal, setInfoModal] = useState<'about' | 'privacy' | 'guidelines' | null>(null);
@@ -91,8 +113,19 @@ export const LandingPage: React.FC<LandingPageProps> = ({
   const [railPaused, setRailPaused] = useState(false);
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
   const [portraitImages, setPortraitImages] = useState<Record<string, boolean>>({ iub: true });
+
+  // Interactive Hero Stacked Swipe Deck state
   const [heroIndex, setHeroIndex] = useState(0);
   const [heroPaused, setHeroPaused] = useState(false);
+  const [dragOffset, setDragOffset] = useState(0);
+  const [isDragging, setIsDragging] = useState(false);
+  const dragStartXRef = useRef<number | null>(null);
+  const dragMovedRef = useRef(false);
+
+  // Interactive Feature Story Swipe Stage state
+  const [storyKey, setStoryKey] = useState<StoryKey>('stranger');
+  const [storyDir, setStoryDir] = useState<'next' | 'prev'>('next');
+  const storySwipeStartXRef = useRef<number | null>(null);
 
   const heroSlides = useMemo(() => {
     const order = [
@@ -121,15 +154,108 @@ export const LandingPage: React.FC<LandingPageProps> = ({
     });
   }, []);
 
+  const marqueeRowA = useMemo(() => [...heroSlides, ...heroSlides], [heroSlides]);
+  const marqueeRowB = useMemo(() => {
+    const rev = [...heroSlides].reverse();
+    return [...rev, ...rev];
+  }, [heroSlides]);
+
   const primaryAction = isAuthenticated ? onEnterApp : onStartJoin;
 
+  // Silky compositor-only top scroll progress bar (scaleX)
   useEffect(() => {
-    if (heroPaused || heroSlides.length <= 1) return;
+    let rafId = 0;
+    const updateProgress = () => {
+      rafId = 0;
+      const el = progressRef.current;
+      if (!el) return;
+      const max = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+      const pct = Math.min(1, Math.max(0, window.scrollY / max));
+      el.style.transform = `scaleX(${pct})`;
+    };
+    const onScroll = () => {
+      if (!rafId) rafId = window.requestAnimationFrame(updateProgress);
+    };
+    updateProgress();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', onScroll);
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, []);
+
+  // Auto-advance hero stacked deck (paused while dragging, hovering, or hidden tab)
+  useEffect(() => {
+    if (heroPaused || isDragging || heroSlides.length <= 1) return;
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       setHeroIndex((prev) => (prev + 1) % heroSlides.length);
-    }, 3600);
+    }, 3900);
     return () => window.clearInterval(timer);
-  }, [heroPaused, heroSlides.length]);
+  }, [heroPaused, isDragging, heroSlides.length]);
+
+  const goHero = useCallback(
+    (delta: 1 | -1) => {
+      setHeroIndex((prev) => (prev + delta + heroSlides.length) % heroSlides.length);
+    },
+    [heroSlides.length]
+  );
+
+  // Pointer drag-to-swipe handlers for Hero Stacked Deck
+  const handleDeckPointerDown = (e: React.PointerEvent) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if ((e.target as HTMLElement).closest('button[data-deck-ctrl]')) return;
+    dragStartXRef.current = e.clientX;
+    dragMovedRef.current = false;
+    setIsDragging(true);
+    setHeroPaused(true);
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+  };
+
+  const handleDeckPointerMove = (e: React.PointerEvent) => {
+    if (dragStartXRef.current === null) return;
+    const dx = e.clientX - dragStartXRef.current;
+    if (Math.abs(dx) > 6) dragMovedRef.current = true;
+    setDragOffset(Math.max(-180, Math.min(180, dx)));
+  };
+
+  const handleDeckPointerEnd = (e: React.PointerEvent) => {
+    if (dragStartXRef.current === null) return;
+    const dx = e.clientX - dragStartXRef.current;
+    dragStartXRef.current = null;
+    setIsDragging(false);
+    setDragOffset(0);
+    setHeroPaused(false);
+    if (dx < -55) {
+      goHero(1);
+    } else if (dx > 55) {
+      goHero(-1);
+    } else if (!dragMovedRef.current) {
+      setActiveUni(heroSlides[heroIndex]);
+    }
+  };
+
+  // Interactive Story Stage switching & swiping
+  const selectStory = useCallback(
+    (next: StoryKey) => {
+      if (next === storyKey) return;
+      const curIdx = STORY_ORDER.indexOf(storyKey);
+      const nextIdx = STORY_ORDER.indexOf(next);
+      setStoryDir(nextIdx > curIdx ? 'next' : 'prev');
+      setStoryKey(next);
+    },
+    [storyKey]
+  );
+
+  const stepStory = useCallback(
+    (delta: 1 | -1) => {
+      const curIdx = STORY_ORDER.indexOf(storyKey);
+      const nextIdx = (curIdx + delta + STORY_ORDER.length) % STORY_ORDER.length;
+      setStoryDir(delta > 0 ? 'next' : 'prev');
+      setStoryKey(STORY_ORDER[nextIdx]);
+    },
+    [storyKey]
+  );
 
   const filteredUniversities = useMemo(() => {
     if (uniFilter === 'all') return FEATURED_UNIVERSITIES;
@@ -152,7 +278,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
     if (!el || filteredUniversities.length <= 1) return;
 
     const timer = window.setInterval(() => {
-      if (!railRef.current) return;
+      if (document.hidden || !railRef.current) return;
       const node = railRef.current;
       const atEnd = node.scrollLeft + node.clientWidth >= node.scrollWidth - 16;
       if (atEnd) {
@@ -160,7 +286,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       } else {
         node.scrollBy({ left: 286, behavior: 'smooth' });
       }
-    }, 3200);
+    }, 3400);
 
     return () => window.clearInterval(timer);
   }, [railPaused, activeUni, directoryOpen, infoModal, filteredUniversities.length]);
@@ -170,20 +296,124 @@ export const LandingPage: React.FC<LandingPageProps> = ({
     railRef.current?.scrollTo({ left: 0, behavior: 'smooth' });
   };
 
+  const stories: Array<{
+    key: StoryKey;
+    title: string;
+    shortTitle: string;
+    desc: string;
+    cta: string;
+    accentText: string;
+    accentBg: string;
+    icon: React.ReactNode;
+    previewLines: Array<{ from: 'a' | 'b'; text: string }>;
+    meta: string;
+  }> = [
+    {
+      key: 'stranger',
+      title: 'Stranger Chat',
+      shortTitle: 'Stranger',
+      desc: 'Swipe into instant 1-on-1 conversations with verified students from any university across Bangladesh. Drop Tic-Tac-Toe, RPS, or icebreakers anytime.',
+      cta: 'Start chatting',
+      accentText: 'text-[#6246ea]',
+      accentBg: 'bg-[#f1edff] text-[#6246ea]',
+      icon: <HeartHandshake className="w-5 h-5" />,
+      meta: 'All Bangladesh campuses · Anonymous 1:1',
+      previewLines: [
+        { from: 'a', text: 'Wait — which campus are you from?' },
+        { from: 'b', text: 'Guess in 3 tries. Want a quick RPS duel?' },
+        { from: 'a', text: 'Always! Dropping the card now.' },
+      ],
+    },
+    {
+      key: 'interest',
+      title: 'Interest Chat',
+      shortTitle: 'Interests',
+      desc: 'Locked strictly to your own university. Combine up to 8 preset and custom hobbies to match with people who share your exact wavelength.',
+      cta: 'Find a match',
+      accentText: 'text-[#0f9f78]',
+      accentBg: 'bg-[#e6faf3] text-[#0f9f78]',
+      icon: <Compass className="w-5 h-5" />,
+      meta: 'Same campus only · Up to 8 shared hobbies',
+      previewLines: [
+        { from: 'a', text: 'Matched on Late-night Coding & Coffee' },
+        { from: 'b', text: 'Best spot near campus after 8pm?' },
+        { from: 'a', text: 'Tea stall behind the central library!' },
+      ],
+    },
+    {
+      key: 'forums',
+      title: 'University Forums',
+      shortTitle: 'Forums',
+      desc: 'Open anonymous campus boards for 100+ universities. Launch live polls, drop GIFs and emoji bursts — everything resets fresh every 24 hours.',
+      cta: 'Join forums',
+      accentText: 'text-[#4355d6]',
+      accentBg: 'bg-[#eef2ff] text-[#4355d6]',
+      icon: <MessageSquare className="w-5 h-5" />,
+      meta: '100+ universities · Daily 24h auto-reset',
+      previewLines: [
+        { from: 'a', text: 'Poll: Morning class or 2pm lab?' },
+        { from: 'b', text: '72% voted 2pm lab (no surprise).' },
+        { from: 'a', text: 'Who else is surviving finals week?' },
+      ],
+    },
+    {
+      key: 'friends',
+      title: 'Friends',
+      shortTitle: 'Friends',
+      desc: 'Turn great anonymous conversations into lasting private friendships with instant friend requests, live presence, and themeable DM rooms.',
+      cta: 'Build your circle',
+      accentText: 'text-[#1778c2]',
+      accentBg: 'bg-[#e9f5ff] text-[#1778c2]',
+      icon: <Users className="w-5 h-5" />,
+      meta: 'Permanent DMs · Live online status',
+      previewLines: [
+        { from: 'a', text: 'Same canteen table tomorrow at 1?' },
+        { from: 'b', text: 'Count me in — switching room to Aurora!' },
+        { from: 'a', text: 'Rematch in Tic-Tac-Toe first.' },
+      ],
+    },
+  ];
+
+  const activeStory = stories.find((s) => s.key === storyKey) || stories[0];
+
+  // Compute the 3 visible fanned deck cards around heroIndex
+  const deckIndices = useMemo(() => {
+    const len = heroSlides.length;
+    if (len === 0) return [];
+    const list: Array<{ slideIdx: number; depth: number }> = [];
+    const maxDepth = Math.min(2, len - 1);
+    for (let d = maxDepth; d >= 0; d--) {
+      list.push({ slideIdx: (heroIndex + d) % len, depth: d });
+    }
+    return list;
+  }, [heroSlides.length, heroIndex]);
+
   return (
-    <div className="min-h-screen flex flex-col">
+    <div className="min-h-screen flex flex-col ct-page-landing">
+      {/* Silky Scroll Progress Ribbon */}
+      <div
+        ref={progressRef}
+        aria-hidden="true"
+        className="ct-scroll-progress fixed top-0 left-0 right-0 h-[3px] z-50 bg-gradient-to-r from-[#9278ff] via-[#54b8ff] to-[#6ee7c2] pointer-events-none"
+        style={{ transform: 'scaleX(0)' }}
+      />
+
       <main className="flex-1">
-        {/* Band 1: Dark Midnight Hero */}
+        {/* Band 1: Kinetic Dark Midnight Hero with Interactive Swipeable Card Deck */}
         <section className="relative overflow-hidden">
-          <div aria-hidden="true" className="absolute inset-0 ct-subtle-grid opacity-60 pointer-events-none" />
+          <div aria-hidden="true" className="absolute inset-0 ct-subtle-grid opacity-55 pointer-events-none" />
           <div
             aria-hidden="true"
-            className="absolute -top-28 right-0 w-[480px] h-[480px] rounded-full bg-[#9278ff]/18 blur-[120px] pointer-events-none"
+            className="absolute -top-28 -right-12 w-[520px] h-[520px] rounded-full ct-glow-violet opacity-85 pointer-events-none"
+          />
+          <div
+            aria-hidden="true"
+            className="absolute top-36 -left-24 w-[420px] h-[420px] rounded-full ct-glow-cyan opacity-55 pointer-events-none"
           />
 
-          <div className="relative max-w-[1240px] mx-auto px-4 sm:px-7 pt-5 sm:pt-11 pb-16 sm:pb-24">
+          <div className="relative max-w-[1240px] mx-auto px-4 sm:px-7 pt-5 sm:pt-10 pb-14 sm:pb-20">
             {/* Minimal wordmark row */}
-            <div className="flex items-center justify-between gap-4 mb-8 sm:mb-12">
+            <header className="flex items-center justify-between gap-4 mb-9 sm:mb-12">
               <div className="flex items-center gap-2.5 font-display font-extrabold text-[22px] tracking-tight whitespace-nowrap shrink-0">
                 <span className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#9278ff] to-[#54b8ff] flex items-center justify-center shadow-[0_8px_25px_rgba(111,105,255,0.35)]">
                   <MessageSquare className="w-4 h-4 text-white" />
@@ -193,257 +423,196 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 </span>
               </div>
 
-              <button
-                onClick={primaryAction}
-                className="px-4 py-2.5 rounded-xl text-sm font-bold text-[#e6eaff] bg-white/[0.08] border border-white/15 hover:bg-white/14 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-              >
-                {isAuthenticated ? 'Open App →' : 'Scan ID →'}
-              </button>
-            </div>
+              <div className="flex items-center gap-4">
+                <button
+                  onClick={() => setDirectoryOpen(true)}
+                  className="hidden sm:inline-block text-sm font-semibold text-[#c6d0e8] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  Universities
+                </button>
+                <button
+                  onClick={primaryAction}
+                  className="px-4 py-2.5 rounded-xl text-sm font-bold text-[#e6eaff] bg-white/[0.08] border border-white/15 hover:bg-white/16 hover:-translate-y-0.5 transition-all cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  {isAuthenticated ? 'Open App →' : 'Scan ID →'}
+                </button>
+              </div>
+            </header>
 
-            <div className="grid grid-cols-1 lg:grid-cols-[0.95fr_1.05fr] items-center gap-10 lg:gap-12">
-              <div className="max-w-[630px]">
-                <p className="inline-flex items-center gap-2.5 text-sm font-semibold text-[#b9aaff] tracking-wide mb-4">
+            <div className="grid grid-cols-1 lg:grid-cols-[0.96fr_1.04fr] items-center gap-12 lg:gap-14">
+              <div className="max-w-[620px]">
+                <p className="inline-flex items-center gap-2.5 text-sm font-semibold text-[#b9aaff] tracking-wide mb-4 ct-stage-swap">
                   <span className="w-6 h-px bg-[#9278ff]" aria-hidden="true" />
-                  A new kind of campus connection
+                  Bangladesh’s anonymous student network
                 </p>
 
                 <h1
-                  className="font-display font-extrabold text-[#f5f7ff] tracking-[-1.2px] leading-[1.06] mb-5"
-                  style={{ fontSize: 'clamp(36px, 6vw, 68px)', textWrap: 'balance' }}
+                  className="font-display font-extrabold text-[#f5f7ff] tracking-[-1.4px] leading-[1.04] mb-5 ct-stage-swap ct-stagger-1"
+                  style={{ fontSize: 'clamp(38px, 6.2vw, 70px)', textWrap: 'balance' }}
                 >
                   Your campus.
                   <br />
                   Your people.
                   <br />
-                  <span className="ct-grad-text">A little less ordinary.</span>
+                  <span className="ct-grad-text-kinetic">A little less ordinary.</span>
                 </h1>
 
-                <p className="text-[15.5px] sm:text-[17px] text-[#c8d2e8] leading-[1.7] max-w-[580px] mb-7">
-                  A student-verified space to meet new people, join anonymous university discussion forums, and build real friendships across Bangladesh. No email, no password, no login — just scan your Student ID card and step right in.
+                <p className="text-[15.5px] sm:text-[17px] text-[#c8d2e8] leading-[1.7] max-w-[560px] mb-7 ct-stage-swap ct-stagger-2">
+                  Meet verified students across Bangladesh, jump into 24-hour university forums, play live mini-games mid-chat, and build real friendships. Zero email, zero password — scan your Student ID and swipe right in.
                 </p>
 
-                <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-3 mb-7">
+                <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-3 mb-8 ct-stage-swap ct-stagger-3">
                   <button
                     onClick={primaryAction}
-                    className="ct-btn-primary inline-flex items-center justify-center gap-2 px-6 py-4 sm:py-3.5 rounded-2xl text-[15px] font-bold cursor-pointer whitespace-nowrap"
+                    className="ct-btn-primary inline-flex items-center justify-center gap-2 px-7 py-4 sm:py-3.5 rounded-2xl text-[15px] font-bold cursor-pointer whitespace-nowrap group"
                   >
                     <span>{isAuthenticated ? 'Enter CampusTalk' : 'Scan ID & Enter'}</span>
-                    <ArrowRight className="w-4 h-4" />
+                    <ArrowRight className="w-4 h-4 transition-transform group-hover:translate-x-1" />
                   </button>
                   <button
                     onClick={() => setDirectoryOpen(true)}
-                    className="inline-flex items-center justify-center gap-2 px-5 py-4 sm:py-3.5 rounded-2xl text-[15px] font-bold text-[#e6eaff] bg-white/[0.06] border border-white/14 hover:bg-white/12 transition-colors cursor-pointer whitespace-nowrap"
+                    className="inline-flex items-center justify-center gap-2 px-5 py-4 sm:py-3.5 rounded-2xl text-[15px] font-bold text-[#e6eaff] bg-white/[0.06] border border-white/14 hover:bg-white/12 hover:-translate-y-0.5 transition-all cursor-pointer whitespace-nowrap"
                   >
-                    <span>Explore universities</span>
+                    <span>Explore 100+ campuses</span>
                   </button>
                 </div>
 
-                <div className="flex items-center gap-3 text-sm text-[#c6d0e8] mb-8">
-                  <div className="flex -space-x-2 shrink-0">
-                    {['#9076ff', '#54b8ff', '#6ee7c2', '#ff8eb2'].map((c, idx) => (
-                      <span
-                        key={c}
-                        className="w-8 h-8 rounded-full border-2 border-[#090f1f] flex items-center justify-center text-xs font-bold text-[#090f1f]"
-                        style={{ background: c }}
-                      >
-                        {['D', 'B', 'N', 'J'][idx]}
-                      </span>
-                    ))}
-                  </div>
-                  <span>Student ID only · All Bangladesh campuses · Anonymous</span>
-                </div>
-
-                <div className="grid grid-cols-3 gap-4 sm:gap-6 max-w-md pt-5 border-t border-white/10">
+                <div className="grid grid-cols-3 gap-4 sm:gap-6 max-w-md pt-5 border-t border-white/10 ct-stage-swap ct-stagger-4">
                   <div>
-                    <div className="font-display font-extrabold text-2xl text-white tabular-nums">1 : 1</div>
-                    <div className="text-xs sm:text-sm text-[#b3bfd8] mt-0.5">Anonymous chats</div>
+                    <div className="font-display font-extrabold text-2xl sm:text-[26px] text-white tabular-nums">1 : 1</div>
+                    <div className="text-xs sm:text-sm text-[#b3bfd8] mt-0.5">Live chat & games</div>
                   </div>
                   <div>
-                    <div className="font-display font-extrabold text-2xl text-white tabular-nums">100+</div>
+                    <div className="font-display font-extrabold text-2xl sm:text-[26px] text-white tabular-nums">100+</div>
                     <div className="text-xs sm:text-sm text-[#b3bfd8] mt-0.5">BD universities</div>
                   </div>
                   <div>
-                    <div className="font-display font-extrabold text-2xl text-white tabular-nums">24h</div>
+                    <div className="font-display font-extrabold text-2xl sm:text-[26px] text-white tabular-nums">24h</div>
                     <div className="text-xs sm:text-sm text-[#b3bfd8] mt-0.5">Forum resets</div>
                   </div>
                 </div>
               </div>
 
-              {/* Wide Landscape Multi-University Campus Slideshow */}
-              <div className="w-full space-y-3.5">
-                <div className="relative">
-                  {heroSlides[heroIndex]?.image && !brokenImages[heroSlides[heroIndex].slug] && (
-                    <div
-                      aria-hidden="true"
-                      className="absolute -inset-4 sm:-inset-6 rounded-[36px] overflow-hidden pointer-events-none opacity-45 blur-3xl transition-opacity duration-700"
-                    >
-                      <img
-                        src={heroSlides[heroIndex].image}
-                        alt=""
-                        className="w-full h-full object-cover scale-125 transition-all duration-1000"
-                      />
-                    </div>
-                  )}
-                  <div
-                    aria-hidden="true"
-                    className="absolute -inset-px rounded-[25px] sm:rounded-[29px] bg-gradient-to-br from-white/25 via-[#9278ff]/20 to-[#54b8ff]/20 pointer-events-none"
-                  />
+              {/* Interactive Draggable Stacked University Deck */}
+              <div className="w-full space-y-4">
+                <div
+                  className="ct-deck-stage relative mx-auto w-full aspect-[4/3] sm:aspect-[16/10.5] max-w-[600px] cursor-grab active:cursor-grabbing"
+                  onMouseEnter={() => setHeroPaused(true)}
+                  onMouseLeave={() => setHeroPaused(false)}
+                  onPointerDown={handleDeckPointerDown}
+                  onPointerMove={handleDeckPointerMove}
+                  onPointerUp={handleDeckPointerEnd}
+                  onPointerCancel={handleDeckPointerEnd}
+                >
+                  {deckIndices.map(({ slideIdx, depth }) => {
+                    const uni = heroSlides[slideIdx];
+                    const showPhoto = Boolean(uni.image) && !brokenImages[uni.slug];
+                    const isTop = depth === 0;
+                    const isPortrait = Boolean(portraitImages[uni.slug]);
 
-                  <div
-                    className="group relative w-full aspect-[16/9] sm:aspect-[16/9.5] rounded-[24px] sm:rounded-[28px] overflow-hidden border border-white/20 shadow-[0_32px_80px_rgba(0,0,0,0.58),0_0_0_1px_rgba(255,255,255,0.06)] bg-[#0b1224]"
-                    onMouseEnter={() => setHeroPaused(true)}
-                    onMouseLeave={() => setHeroPaused(false)}
-                    onTouchStart={() => setHeroPaused(true)}
-                    onTouchEnd={() => setHeroPaused(false)}
-                  >
-                    <div
-                      className="flex h-full w-full transition-transform duration-700 ease-[cubic-bezier(0.22,1,0.36,1)]"
-                      style={{ transform: `translateX(-${heroIndex * 100}%)` }}
-                    >
-                      {heroSlides.map((uni, idx) => {
-                        const showPhoto = uni.image && !brokenImages[uni.slug];
-                        const isActive = idx === heroIndex;
-                        const isPortrait = Boolean(portraitImages[uni.slug]);
-                        return (
-                          <button
-                            key={uni.slug}
-                            type="button"
-                            onClick={() => setActiveUni(uni)}
-                            aria-label={`View ${uni.name}`}
-                            className="relative w-full h-full shrink-0 text-left cursor-pointer overflow-hidden"
+                    // Smooth fanned depth + live drag physics on top card
+                    const tx = isTop ? dragOffset : depth * 18;
+                    const ty = isTop ? Math.abs(dragOffset) * -0.06 : depth * 10;
+                    const rot = isTop ? dragOffset * 0.055 : depth * 2.2;
+                    const scale = isTop ? 1 - Math.abs(dragOffset) * 0.0004 : 1 - depth * 0.055;
+                    const opacity = isTop ? Math.max(0.55, 1 - Math.abs(dragOffset) / 420) : 1 - depth * 0.24;
+
+                    return (
+                      <div
+                        key={uni.slug}
+                        style={{
+                          zIndex: 30 - depth,
+                          transform: `translate3d(${tx}px, ${ty}px, 0) rotate(${rot}deg) scale(${scale})`,
+                          opacity,
+                          transition:
+                            isTop && isDragging
+                              ? 'none'
+                              : 'transform 0.55s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.45s ease',
+                        }}
+                        className="absolute inset-0 rounded-[26px] sm:rounded-[30px] overflow-hidden border border-white/20 bg-[#0d152a] shadow-[0_26px_64px_rgba(0,0,0,0.52)]"
+                      >
+                        {showPhoto ? (
+                          <img
+                            src={uni.image}
+                            alt={`${uni.name} campus`}
+                            draggable={false}
+                            referrerPolicy="no-referrer"
+                            loading={depth <= 1 ? 'eager' : 'lazy'}
+                            decoding="async"
+                            onLoad={(e) => {
+                              const img = e.currentTarget;
+                              if (
+                                img.naturalHeight > img.naturalWidth * 1.05 &&
+                                !portraitImages[uni.slug]
+                              ) {
+                                setPortraitImages((prev) => ({ ...prev, [uni.slug]: true }));
+                              }
+                            }}
+                            onError={() =>
+                              setBrokenImages((prev) => ({ ...prev, [uni.slug]: true }))
+                            }
+                            className={`w-full h-full pointer-events-none ${
+                              isPortrait ? 'object-contain bg-[#0b1224]' : 'object-cover'
+                            }`}
+                          />
+                        ) : (
+                          <div
+                            className={`w-full h-full bg-gradient-to-br ${uni.gradient} flex items-center justify-center font-display font-extrabold text-6xl text-white/25`}
                           >
-                            {showPhoto ? (
-                              <div
-                                className={`relative w-full h-full transition-all duration-700 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-                                  isActive
-                                    ? 'scale-100 blur-0 brightness-100 opacity-100'
-                                    : 'scale-[0.93] blur-[5px] brightness-75 opacity-65'
-                                }`}
-                              >
-                                <img
-                                  src={uni.image}
-                                  alt=""
-                                  aria-hidden="true"
-                                  referrerPolicy="no-referrer"
-                                  loading={idx < 2 ? 'eager' : 'lazy'}
-                                  className="absolute inset-0 w-full h-full object-cover scale-125 blur-2xl brightness-75 saturate-125"
-                                />
-                                <img
-                                  src={uni.image}
-                                  alt={`${uni.name} campus`}
-                                  referrerPolicy="no-referrer"
-                                  loading={idx < 2 ? 'eager' : 'lazy'}
-                                  onLoad={(e) => {
-                                    const img = e.currentTarget;
-                                    if (img.naturalHeight > img.naturalWidth * 1.05 && !portraitImages[uni.slug]) {
-                                      setPortraitImages((prev) => ({ ...prev, [uni.slug]: true }));
-                                    }
-                                  }}
-                                  onError={() =>
-                                    setBrokenImages((prev) => ({ ...prev, [uni.slug]: true }))
-                                  }
-                                  className={`relative w-full h-full transition-transform duration-[4500ms] ease-out ${
-                                    isPortrait
-                                      ? 'object-contain object-center drop-shadow-[0_14px_34px_rgba(0,0,0,0.65)]'
-                                      : isActive
-                                        ? 'object-cover object-center scale-[1.04]'
-                                        : 'object-cover object-center scale-100'
-                                  }`}
-                                />
-                              </div>
-                            ) : (
-                              <div
-                                className={`w-full h-full bg-gradient-to-br ${uni.gradient} flex items-center justify-center font-display font-extrabold text-6xl text-white/20`}
-                              >
-                                {uni.shortName}
-                              </div>
-                            )}
+                            {uni.shortName}
+                          </div>
+                        )}
 
-                            <div className="absolute inset-0 bg-gradient-to-t from-[#050a18]/92 via-[#060c1d]/20 to-[#060c1d]/25 pointer-events-none" />
-                            <div className="absolute inset-0 pointer-events-none shadow-[inset_0_0_52px_rgba(4,9,22,0.58)]" />
-                            <div className="absolute inset-x-0 bottom-0 h-28 sm:h-32 backdrop-blur-[6px] bg-gradient-to-t from-[#050a18]/78 via-[#070f24]/38 to-transparent [mask-image:linear-gradient(to_top,black_55%,transparent)] pointer-events-none" />
+                        <div className="absolute inset-0 bg-gradient-to-t from-[#050a18]/94 via-[#060c1d]/22 to-[#060c1d]/18 pointer-events-none" />
 
-                            <div className="absolute left-4 right-4 bottom-8 sm:bottom-9">
-                              <div className="min-w-0">
-                                <div className="inline-flex items-center gap-2 text-[11px] font-bold text-[#6ee7c2] mb-1">
-                                  <span>{uni.shortName}</span>
-                                  <span>·</span>
-                                  <span className="text-[#dce4f7]">{uni.type}</span>
-                                </div>
-                                <div className="text-sm sm:text-base font-extrabold text-white drop-shadow-[0_2px_10px_rgba(0,0,0,0.6)] truncate">
-                                  {uni.name}
-                                </div>
-                                <div className="text-xs text-[#dce4f7]/90 truncate mt-0.5 drop-shadow-[0_1px_6px_rgba(0,0,0,0.55)]">
-                                  {uni.location} · {uni.tagline}
-                                </div>
+                        {isTop && (
+                          <div className="absolute left-5 right-5 bottom-5 flex items-end justify-between gap-3">
+                            <div className="min-w-0">
+                              <div className="text-[11px] font-bold text-[#6ee7c2] mb-1">
+                                {uni.shortName} · {uni.type} · {uni.location}
+                              </div>
+                              <div className="font-display font-extrabold text-lg sm:text-xl text-white truncate">
+                                {uni.name}
+                              </div>
+                              <div className="text-xs text-[#d6ddf0] truncate mt-0.5">
+                                {uni.tagline}
                               </div>
                             </div>
-                          </button>
-                        );
-                      })}
-                    </div>
+                            <span className="hidden sm:inline-flex items-center gap-1 text-xs font-bold text-[#e6eaff] shrink-0">
+                              Tap details <ArrowUpRight className="w-3.5 h-3.5" />
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
 
+                {/* Deck Controls & Progress Strip */}
+                <div className="max-w-[600px] mx-auto flex items-center justify-between gap-4 px-1">
+                  <span className="text-xs font-semibold text-[#9eb0d4] whitespace-nowrap">
+                    Drag or swipe cards · {String(heroIndex + 1).padStart(2, '0')} / {heroSlides.length}
+                  </span>
+
+                  <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setHeroIndex((prev) => (prev - 1 + heroSlides.length) % heroSlides.length);
-                      }}
-                      aria-label="Previous university slide"
-                      className="absolute left-2.5 top-1/2 -translate-y-1/2 w-8 h-8 sm:w-9 sm:h-9 rounded-full bg-[#070d1d]/60 backdrop-blur-md border border-white/20 text-white flex items-center justify-center opacity-80 sm:opacity-0 sm:group-hover:opacity-100 hover:bg-[#070d1d]/90 transition-all shadow-lg cursor-pointer"
+                      data-deck-ctrl
+                      onClick={() => goHero(-1)}
+                      aria-label="Previous campus card"
+                      className="w-9 h-9 rounded-full bg-white/[0.07] border border-white/15 text-white flex items-center justify-center hover:bg-white/16 hover:-translate-x-0.5 transition-all cursor-pointer"
                     >
                       <ArrowLeft className="w-4 h-4" />
                     </button>
                     <button
                       type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setHeroIndex((prev) => (prev + 1) % heroSlides.length);
-                      }}
-                      aria-label="Next university slide"
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 w-8 h-8 sm:w-9 sm:h-9 rounded-full bg-[#070d1d]/60 backdrop-blur-md border border-white/20 text-white flex items-center justify-center opacity-80 sm:opacity-0 sm:group-hover:opacity-100 hover:bg-[#070d1d]/90 transition-all shadow-lg cursor-pointer"
+                      data-deck-ctrl
+                      onClick={() => goHero(1)}
+                      aria-label="Next campus card"
+                      className="w-9 h-9 rounded-full bg-white/[0.07] border border-white/15 text-white flex items-center justify-center hover:bg-white/16 hover:translate-x-0.5 transition-all cursor-pointer"
                     >
                       <ArrowRight className="w-4 h-4" />
                     </button>
-
-                    <div className="absolute left-4 right-4 bottom-3 flex items-center justify-center pointer-events-none">
-                      <div className="flex items-center gap-1.5 pointer-events-auto overflow-x-auto max-w-full px-2.5 py-1 rounded-full bg-[#060b18]/45 backdrop-blur-md border border-white/10">
-                        {heroSlides.map((uni, idx) => (
-                          <button
-                            key={uni.slug}
-                            type="button"
-                            onClick={() => setHeroIndex(idx)}
-                            aria-label={`Show ${uni.shortName}`}
-                            className={`h-1.5 rounded-full transition-all duration-300 cursor-pointer shrink-0 ${
-                              idx === heroIndex
-                                ? 'w-5 bg-[#6ee7c2] shadow-[0_0_8px_rgba(110,231,194,0.75)]'
-                                : 'w-1.5 bg-white/40 hover:bg-white/80'
-                            }`}
-                          />
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Contrast Highlight Cards below slideshow — crisp white + deep violet */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="rounded-2xl p-4 bg-white text-[#0e152b] shadow-[0_14px_34px_rgba(0,0,0,0.28)] flex items-center justify-between gap-3">
-                    <div>
-                      <div className="text-xs font-semibold text-[#6246ea]">Anonymous 1-on-1</div>
-                      <div className="text-sm sm:text-[15px] font-bold text-[#0e152b] mt-0.5">Someone who gets your vibe.</div>
-                    </div>
-                    <div className="flex -space-x-2 shrink-0">
-                      <span className="w-7 h-7 rounded-full border-2 border-white bg-gradient-to-br from-[#9278ff] to-[#5d6dff]" />
-                      <span className="w-7 h-7 rounded-full border-2 border-white bg-gradient-to-br from-[#54b8ff] to-[#2e86de]" />
-                      <span className="w-7 h-7 rounded-full border-2 border-white bg-gradient-to-br from-[#6ee7c2] to-[#10b981]" />
-                    </div>
-                  </div>
-
-                  <div className="rounded-2xl p-4 bg-[#141e39]/90 border border-white/15">
-                    <div className="text-xs font-semibold text-[#6ee7c2]">University Forums</div>
-                    <div className="text-sm sm:text-[15px] font-bold text-white mt-0.5">Daily 24h resets · GIFs & emojis.</div>
                   </div>
                 </div>
               </div>
@@ -451,23 +620,60 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           </div>
         </section>
 
-        {/* Band 2: Crisp White Contrast Band — Editorial Illustration + 4 Ways to Connect */}
-        <section className="ct-light-band relative py-16 sm:py-24 overflow-hidden">
+        {/* Dual-Direction Infinite Campus Marquee */}
+        <section
+          aria-label="Universities on CampusTalk"
+          className="ct-marquee-wrap py-5 border-y border-white/10 bg-[#0b1224]/90 overflow-hidden space-y-2.5"
+        >
+          <div className="ct-marquee-track gap-3">
+            {marqueeRowA.map((uni, i) => (
+              <button
+                key={`a-${uni.slug}-${i}`}
+                type="button"
+                onClick={() => setActiveUni(uni)}
+                className="px-4 py-2 rounded-xl border border-white/10 bg-white/[0.03] hover:bg-[#9278ff]/18 hover:border-[#9278ff]/45 transition-colors text-xs sm:text-sm font-semibold text-[#dce4f7] whitespace-nowrap cursor-pointer inline-flex items-center gap-2"
+              >
+                <span className="font-display font-extrabold text-[#b7a7ff]">{uni.shortName}</span>
+                <span className="text-white/30">·</span>
+                <span>{uni.name}</span>
+              </button>
+            ))}
+          </div>
+          <div className="ct-marquee-track-rev gap-3">
+            {marqueeRowB.map((uni, i) => (
+              <button
+                key={`b-${uni.slug}-${i}`}
+                type="button"
+                onClick={() => setActiveUni(uni)}
+                className="px-4 py-2 rounded-xl border border-white/10 bg-white/[0.02] hover:bg-[#54b8ff]/16 hover:border-[#54b8ff]/45 transition-colors text-xs sm:text-sm font-medium text-[#b5c2de] whitespace-nowrap cursor-pointer inline-flex items-center gap-2"
+              >
+                <span className="font-display font-bold text-[#6ee7c2]">{uni.location}</span>
+                <span className="text-white/30">/</span>
+                <span>{uni.shortName}</span>
+                <span className="text-white/30">·</span>
+                <span>{uni.type}</span>
+              </button>
+            ))}
+          </div>
+        </section>
+
+        {/* Band 2: Crisp White Contrast Band — Swipeable Interactive Experience Stage */}
+        <section className="ct-light-band ct-defer relative py-16 sm:py-24 overflow-hidden">
           <div className="max-w-[1240px] mx-auto px-4 sm:px-7">
-            <Reveal>
-              <div className="grid grid-cols-1 lg:grid-cols-[1.08fr_0.92fr] gap-10 lg:gap-14 items-center mb-14">
+            <div className="grid grid-cols-1 lg:grid-cols-[1.06fr_0.94fr] gap-10 lg:gap-14 items-center mb-14">
+              <Reveal variant="left">
                 <div>
                   <p className="inline-flex items-center gap-2.5 text-sm font-semibold text-[#6246ea] mb-3">
                     <span className="w-6 h-px bg-[#7c5cff]" aria-hidden="true" />
                     One space, four ways to connect
                   </p>
-                  <h2 className="font-display font-extrabold text-3xl sm:text-[44px] leading-[1.1] tracking-tight text-[#0e152b] mb-4">
-                    There’s more than one way
+                  <h2 className="font-display font-extrabold text-3xl sm:text-[44px] leading-[1.08] tracking-tight text-[#0e152b] mb-4">
+                    Swipe between vibes.
                     <br />
-                    to <span className="ct-grad-text-dark">find your people.</span>
+                    <span className="ct-grad-text-dark">Never a dull chat.</span>
                   </h2>
-                  <p className="text-[#4a5672] text-[15.5px] sm:text-[17px] leading-relaxed max-w-[580px] mb-6">
-                    Match 1-on-1 across Bangladesh, connect inside your own campus, post anonymously in 24-hour university forums, or keep permanent private conversations with friends you meet along the way.
+                  <p className="text-[#4a5672] text-[15.5px] sm:text-[17px] leading-relaxed max-w-[560px] mb-6">
+                    Switch effortlessly between nationwide Stranger Chat, same-campus Interest Chat, daily 24-hour University Forums, and permanent private Friends messaging.
                   </p>
                   <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm text-[#4f5d7c]">
                     <span className="inline-flex items-center gap-2 font-medium">
@@ -480,96 +686,147 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                     </span>
                     <span className="inline-flex items-center gap-2 font-medium">
                       <Check className="w-4 h-4 text-[#6246ea]" />
-                      Permanent friend chats
+                      Built-in live games
                     </span>
                   </div>
                 </div>
+              </Reveal>
 
-                {/* Custom Editorial Illustration on Crisp White Card */}
+              <Reveal variant="right" delayMs={80}>
                 <div className="relative">
                   <div
                     aria-hidden="true"
-                    className="absolute -inset-3 rounded-[32px] bg-gradient-to-br from-[#9278ff]/20 via-transparent to-[#54b8ff]/20 blur-xl pointer-events-none"
+                    className="absolute -inset-4 rounded-[36px] ct-glow-cyan opacity-45 pointer-events-none"
                   />
                   <div className="relative rounded-[28px] bg-white border border-[#e3e8f6] shadow-[0_24px_60px_rgba(20,28,68,0.1)] p-3 sm:p-4 overflow-hidden">
                     <img
                       src={campusConnectImg}
                       alt="University students connecting via CampusTalk"
                       loading="lazy"
+                      decoding="async"
                       className="w-full h-auto rounded-[20px] object-cover aspect-[4/3]"
                     />
                   </div>
                 </div>
+              </Reveal>
+            </div>
+
+            {/* Interactive Swipeable Mode Explorer */}
+            <Reveal>
+              <div className="rounded-[30px] bg-white border border-[#e2e7f4] shadow-[0_22px_58px_rgba(18,28,68,0.09)] overflow-hidden">
+                {/* Segmented Tab Bar */}
+                <div className="p-2.5 sm:p-3 border-b border-[#ebeff9] bg-[#f7f9ff] flex items-center justify-between gap-3">
+                  <div className="flex gap-1.5 overflow-x-auto ct-rail">
+                    {stories.map((s) => {
+                      const active = s.key === storyKey;
+                      return (
+                        <button
+                          key={s.key}
+                          type="button"
+                          onClick={() => selectStory(s.key)}
+                          className={`px-4 py-2.5 rounded-2xl text-xs sm:text-sm font-bold whitespace-nowrap inline-flex items-center gap-2 transition-all cursor-pointer ${
+                            active
+                              ? 'bg-[#0e152b] text-white shadow-md -translate-y-px'
+                              : 'text-[#52607d] hover:text-[#0e152b] hover:bg-white'
+                          }`}
+                        >
+                          {s.icon}
+                          <span>{s.shortTitle}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="hidden sm:flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => stepStory(-1)}
+                      aria-label="Previous mode"
+                      className="w-9 h-9 rounded-xl border border-[#dde4f2] text-[#0e152b] hover:bg-[#eef2ff] flex items-center justify-center transition-colors cursor-pointer"
+                    >
+                      <ArrowLeft className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => stepStory(1)}
+                      aria-label="Next mode"
+                      className="w-9 h-9 rounded-xl border border-[#dde4f2] text-[#0e152b] hover:bg-[#eef2ff] flex items-center justify-center transition-colors cursor-pointer"
+                    >
+                      <ArrowRight className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Swipeable Live Story Body */}
+                <div
+                  key={activeStory.key}
+                  onTouchStart={(e) => {
+                    storySwipeStartXRef.current = e.touches[0].clientX;
+                  }}
+                  onTouchEnd={(e) => {
+                    if (storySwipeStartXRef.current === null) return;
+                    const dx = e.changedTouches[0].clientX - storySwipeStartXRef.current;
+                    storySwipeStartXRef.current = null;
+                    if (dx < -50) stepStory(1);
+                    else if (dx > 50) stepStory(-1);
+                  }}
+                  className={`${
+                    storyDir === 'next' ? 'ct-swipe-in-right' : 'ct-swipe-in-left'
+                  } p-6 sm:p-10 grid grid-cols-1 lg:grid-cols-[1.05fr_0.95fr] gap-8 items-center`}
+                >
+                  <div className="space-y-4">
+                    <div className="text-xs font-semibold text-[#647391]">{activeStory.meta}</div>
+                    <h3 className="font-display font-extrabold text-2xl sm:text-4xl text-[#0e152b] tracking-tight">
+                      {activeStory.title}
+                    </h3>
+                    <p className="text-sm sm:text-base text-[#4f5d7c] leading-relaxed max-w-lg">
+                      {activeStory.desc}
+                    </p>
+                    <button
+                      onClick={primaryAction}
+                      className="ct-btn-primary inline-flex items-center gap-2 px-6 py-3 rounded-xl text-sm font-bold cursor-pointer mt-2 group"
+                    >
+                      <span>{activeStory.cta}</span>
+                      <ArrowRight className="w-4 h-4 transition-transform group-hover:translate-x-1" />
+                    </button>
+                  </div>
+
+                  {/* Interactive Chat Preview Card */}
+                  <div className="rounded-3xl bg-[#0c1429] border border-[#1d2846] p-5 sm:p-6 shadow-xl space-y-3">
+                    <div className="flex items-center justify-between text-xs text-[#9fb0d4] pb-3 border-b border-white/10">
+                      <span className="font-bold text-white">{activeStory.title}</span>
+                      <span>Live preview</span>
+                    </div>
+                    <div className="space-y-2.5 pt-1">
+                      {activeStory.previewLines.map((line, i) => (
+                        <div
+                          key={`${activeStory.key}-${i}`}
+                          style={{ animationDelay: `${i * 110}ms` }}
+                          className={`ct-msg-in flex ${
+                            line.from === 'b' ? 'justify-end' : 'justify-start'
+                          }`}
+                        >
+                          <div
+                            className={`max-w-[85%] px-4 py-2.5 rounded-2xl text-xs sm:text-sm font-medium leading-relaxed ${
+                              line.from === 'b'
+                                ? 'bg-gradient-to-r from-[#7e64f5] to-[#4f7dff] text-white rounded-br-sm'
+                                : 'bg-[#1c2848] text-[#edf1ff] rounded-bl-sm'
+                            }`}
+                          >
+                            {line.text}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
               </div>
             </Reveal>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-5">
-              {[
-                {
-                  title: 'Stranger Chat',
-                  desc: 'Meet a verified student from any university in Bangladesh anonymously.',
-                  cta: 'Start chatting',
-                  icon: <HeartHandshake className="w-6 h-6" />,
-                  iconBg: 'bg-[#f1edff] text-[#6246ea]',
-                  ctaColor: 'text-[#6246ea]',
-                  delay: 0,
-                },
-                {
-                  title: 'Interest Chat',
-                  desc: 'Match strictly with students from your own university who share your hobbies.',
-                  cta: 'Find a match',
-                  icon: <Compass className="w-6 h-6" />,
-                  iconBg: 'bg-[#e6faf3] text-[#0f9f78]',
-                  ctaColor: 'text-[#0f9f78]',
-                  delay: 70,
-                },
-                {
-                  title: 'University Forums',
-                  desc: 'Anonymous campus boards that auto-reset every 24 hours with GIF and emoji support.',
-                  cta: 'Join forums',
-                  icon: <MessageSquare className="w-6 h-6" />,
-                  iconBg: 'bg-[#eef2ff] text-[#4355d6]',
-                  ctaColor: 'text-[#4355d6]',
-                  delay: 140,
-                },
-                {
-                  title: 'Friends',
-                  desc: 'Instant friend requests and permanent private messages with live online status.',
-                  cta: 'Build your circle',
-                  icon: <Users className="w-6 h-6" />,
-                  iconBg: 'bg-[#e9f5ff] text-[#1778c2]',
-                  ctaColor: 'text-[#1778c2]',
-                  delay: 210,
-                },
-              ].map((card) => (
-                <Reveal key={card.title} delayMs={card.delay}>
-                  <button
-                    onClick={primaryAction}
-                    className="ct-white-card w-full h-full text-left rounded-[26px] p-6 flex flex-col justify-between min-h-[232px] cursor-pointer"
-                  >
-                    <div>
-                      <div className={`w-12 h-12 rounded-2xl ${card.iconBg} flex items-center justify-center mb-5`}>
-                        {card.icon}
-                      </div>
-                      <h3 className="font-display text-xl font-extrabold text-[#0e152b] mb-2">
-                        {card.title}
-                      </h3>
-                      <p className="text-sm text-[#52607d] leading-relaxed">
-                        {card.desc}
-                      </p>
-                    </div>
-                    <span className={`mt-6 text-sm font-bold ${card.ctaColor} inline-flex items-center gap-1.5`}>
-                      {card.cta} <ArrowRight className="w-4 h-4" />
-                    </span>
-                  </button>
-                </Reveal>
-              ))}
-            </div>
           </div>
         </section>
 
         {/* Band 3: Dark Midnight — Universities Rail with Interactive Pop-ups */}
-        <section className="py-16 sm:py-24 border-y border-white/10 bg-gradient-to-b from-[#0b1224] via-[#0d162e] to-[#090f1f]">
+        <section className="ct-defer py-16 sm:py-24 border-y border-white/10 bg-gradient-to-b from-[#0b1224] via-[#0d162e] to-[#090f1f]">
           <div className="max-w-[1240px] mx-auto px-5 sm:px-7">
             <Reveal>
               <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-5 mb-9">
@@ -581,10 +838,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   <h2 className="font-display font-extrabold text-3xl sm:text-[42px] leading-[1.1] tracking-tight text-white mb-2">
                     Many universities.
                     <br />
-                    <span className="ct-grad-text">One student community.</span>
+                    <span className="ct-grad-text-kinetic">One student community.</span>
                   </h2>
                   <p className="text-[#a8b2ca] text-base">
-                    Real campus photos from leading public and private universities across Bangladesh. Tap any card to view details.
+                    Swipe through real campuses across Bangladesh. Tap any card to inspect details.
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
@@ -611,14 +868,14 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                     <button
                       onClick={() => scrollRail(-1)}
                       aria-label="Scroll universities left"
-                      className="w-10 h-10 rounded-full bg-white/[0.06] border border-white/12 text-white flex items-center justify-center hover:bg-white/12 transition-colors cursor-pointer"
+                      className="w-10 h-10 rounded-full bg-white/[0.06] border border-white/12 text-white flex items-center justify-center hover:bg-white/14 transition-colors cursor-pointer"
                     >
                       <ArrowLeft className="w-4 h-4" />
                     </button>
                     <button
                       onClick={() => scrollRail(1)}
                       aria-label="Scroll universities right"
-                      className="w-10 h-10 rounded-full bg-white/[0.06] border border-white/12 text-white flex items-center justify-center hover:bg-white/12 transition-colors cursor-pointer"
+                      className="w-10 h-10 rounded-full bg-white/[0.06] border border-white/12 text-white flex items-center justify-center hover:bg-white/14 transition-colors cursor-pointer"
                     >
                       <ArrowRight className="w-4 h-4" />
                     </button>
@@ -643,7 +900,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   <button
                     key={uni.slug}
                     onClick={() => setActiveUni(uni)}
-                    className="group relative min-w-[270px] max-w-[270px] h-[340px] rounded-[22px] overflow-hidden border border-white/15 bg-[#1a2744] snap-start text-left cursor-pointer shrink-0 transition-transform duration-300 hover:-translate-y-1.5"
+                    className="group relative min-w-[270px] max-w-[270px] h-[340px] rounded-[24px] overflow-hidden border border-white/15 bg-[#1a2744] snap-start text-left cursor-pointer shrink-0 transition-transform duration-300 hover:-translate-y-2"
                   >
                     {showPhoto ? (
                       <img
@@ -651,10 +908,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                         alt={`${uni.name} campus`}
                         referrerPolicy="no-referrer"
                         loading="lazy"
+                        decoding="async"
                         onError={() =>
                           setBrokenImages((prev) => ({ ...prev, [uni.slug]: true }))
                         }
-                        className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
+                        className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-108"
                       />
                     ) : (
                       <div className={`w-full h-full bg-gradient-to-br ${uni.gradient} p-6 flex flex-col justify-between`}>
@@ -678,7 +936,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                         {uni.name}
                       </div>
                       <div className="text-xs text-[#9fb0d4] mt-2 inline-flex items-center gap-1 opacity-90 group-hover:text-[#c8baff] transition-colors">
-                        View campus <ArrowUpRight className="w-3.5 h-3.5" />
+                        View campus <ArrowUpRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
                       </div>
                     </div>
                   </button>
@@ -700,17 +958,17 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           </div>
         </section>
 
-        {/* Band 4: Crisp White Contrast Feature Panel inside Dark Midnight Canvas */}
-        <section className="max-w-[1240px] mx-auto px-4 sm:px-7 py-16 sm:py-24">
+        {/* Band 4: Crisp White Contrast Feature Panel with Live Scan Animation */}
+        <section className="ct-defer max-w-[1240px] mx-auto px-4 sm:px-7 py-16 sm:py-24">
           <Reveal>
             <div className="relative rounded-[32px] bg-white text-[#0e152b] p-6 sm:p-10 lg:p-14 shadow-[0_32px_90px_rgba(0,0,0,0.4)] overflow-hidden">
               <div
                 aria-hidden="true"
-                className="absolute -top-24 -right-24 w-72 h-72 rounded-full bg-[#9278ff]/12 blur-3xl pointer-events-none"
+                className="absolute -top-24 -right-24 w-80 h-80 rounded-full ct-glow-violet opacity-40 pointer-events-none"
               />
               <div
                 aria-hidden="true"
-                className="absolute -bottom-24 -left-24 w-72 h-72 rounded-full bg-[#54b8ff]/12 blur-3xl pointer-events-none"
+                className="absolute -bottom-24 -left-24 w-80 h-80 rounded-full ct-glow-cyan opacity-40 pointer-events-none"
               />
 
               <div className="relative grid grid-cols-1 lg:grid-cols-[1.05fr_0.95fr] gap-10 lg:gap-14 items-center">
@@ -770,14 +1028,19 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   </button>
                 </div>
 
-                {/* Bespoke Student ID Verification Illustration */}
+                {/* Bespoke Student ID Illustration with Live Animated Scanner Sweep */}
                 <div className="flex flex-col items-center">
-                  <div className="w-full max-w-md rounded-[26px] bg-[#f8f9ff] border border-[#e3e8f6] p-4 sm:p-5">
+                  <div className="relative w-full max-w-md rounded-[26px] bg-[#f8f9ff] border border-[#e3e8f6] p-4 sm:p-5 overflow-hidden">
                     <img
                       src={studentIdImg}
                       alt="Scanning a student ID card with a smartphone"
                       loading="lazy"
+                      decoding="async"
                       className="w-full h-auto rounded-[18px] object-cover aspect-[4/3] mix-blend-multiply"
+                    />
+                    <div
+                      aria-hidden="true"
+                      className="ct-scan-line pointer-events-none absolute left-6 right-6 top-6 h-[3px] rounded-full bg-gradient-to-r from-transparent via-[#0ea5a4] to-transparent shadow-[0_0_12px_rgba(14,165,164,0.6)]"
                     />
                   </div>
                   <div className="mt-4 flex flex-wrap items-center justify-center gap-x-4 gap-y-1 text-xs font-medium text-[#52607d]">
@@ -797,27 +1060,28 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           </Reveal>
         </section>
 
-        {/* Band 5: Dark Midnight — Campus Constellation Illustration + Interest Cloud */}
-        <section className="py-16 sm:py-24 bg-gradient-to-b from-transparent via-[#7468ff]/[0.07] to-transparent">
-          <div className="max-w-[1240px] mx-auto px-5 sm:px-7">
-            <Reveal>
-              <div className="grid grid-cols-1 lg:grid-cols-[0.95fr_1.05fr] gap-10 lg:gap-14 items-center">
-                <div className="order-2 lg:order-1">
-                  <div className="relative rounded-[28px] overflow-hidden border border-white/12 bg-[#090f1f] shadow-[0_26px_70px_rgba(0,0,0,0.45)]">
-                    <img
-                      src={campusCommunityImg}
-                      alt="Connected Bangladesh university student communities"
-                      loading="lazy"
-                      className="w-full h-auto object-cover aspect-[16/9]"
-                    />
-                    <div
-                      aria-hidden="true"
-                      className="absolute inset-0 bg-gradient-to-t from-[#090f1f]/60 via-transparent to-transparent pointer-events-none"
-                    />
-                  </div>
+        {/* Band 5: Dark Midnight — Interest Cloud + Spotlight Games Deck */}
+        <section className="ct-defer py-16 sm:py-24 bg-gradient-to-b from-transparent via-[#7468ff]/[0.07] to-transparent">
+          <div className="max-w-[1240px] mx-auto px-5 sm:px-7 space-y-16">
+            <div className="grid grid-cols-1 lg:grid-cols-[0.95fr_1.05fr] gap-10 lg:gap-14 items-center">
+              <Reveal variant="left" className="order-2 lg:order-1">
+                <div className="relative rounded-[28px] overflow-hidden border border-white/12 bg-[#090f1f] shadow-[0_26px_70px_rgba(0,0,0,0.45)]">
+                  <img
+                    src={campusCommunityImg}
+                    alt="Connected Bangladesh university student communities"
+                    loading="lazy"
+                    decoding="async"
+                    className="w-full h-auto object-cover aspect-[16/9]"
+                  />
+                  <div
+                    aria-hidden="true"
+                    className="absolute inset-0 bg-gradient-to-t from-[#090f1f]/60 via-transparent to-transparent pointer-events-none"
+                  />
                 </div>
+              </Reveal>
 
-                <div className="order-1 lg:order-2">
+              <Reveal variant="right" className="order-1 lg:order-2">
+                <div>
                   <p className="inline-flex items-center gap-2.5 text-xs font-semibold text-[#b9aaff] mb-3">
                     <span className="w-6 h-px bg-[#9278ff]" aria-hidden="true" />
                     Find a shared wavelength
@@ -825,7 +1089,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   <h2 className="font-display font-extrabold text-3xl sm:text-[42px] leading-[1.1] tracking-tight text-white mb-3">
                     From “what’s your major?”
                     <br />
-                    to <span className="ct-grad-text">“same here!”</span>
+                    to <span className="ct-grad-text-kinetic">“same here!”</span>
                   </h2>
                   <p className="text-[#a8b2ca] text-base mb-7">
                     Pick up to 8 interests total — mix preset hobbies or add your own custom ones inside your profile to find students who think like you.
@@ -836,13 +1100,13 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                       <button
                         key={item}
                         onClick={primaryAction}
-                        className={`px-4 py-2 rounded-full text-sm text-[#e5e9fb] border transition-colors cursor-pointer ct-float ${
+                        className={`px-4 py-2 rounded-full text-sm text-[#e5e9fb] border transition-all duration-200 cursor-pointer hover:-translate-y-1 hover:scale-[1.04] ${
                           i % 3 === 0
-                            ? 'bg-[#7d70ff]/16 border-[#9278ff]/38 ct-float-delay-2'
+                            ? 'bg-[#7d70ff]/16 border-[#9278ff]/38'
                             : i % 2 === 0
-                            ? 'bg-white/[0.06] border-white/15 ct-float-delay-1'
+                            ? 'bg-white/[0.06] border-white/15'
                             : 'bg-white/[0.05] border-white/15'
-                        } hover:border-[#b7a7ff] hover:bg-[#9278ff]/25`}
+                        } hover:border-[#b7a7ff] hover:bg-[#9278ff]/28`}
                       >
                         {item}
                       </button>
@@ -856,13 +1120,91 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                     Build your profile →
                   </button>
                 </div>
+              </Reveal>
+            </div>
+
+            {/* Interactive Spotlight Showcase: Built-in Games & Vibes (Swipe rail on mobile!) */}
+            <Reveal delayMs={80}>
+              <div className="rounded-[28px] border border-white/12 bg-gradient-to-br from-[#121c38]/92 via-[#0e162c]/95 to-[#171738]/92 p-6 sm:p-8">
+                <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-6">
+                  <div>
+                    <p className="inline-flex items-center gap-2 text-xs font-bold text-[#6ee7c2] uppercase tracking-wider mb-2">
+                      <Sparkles className="w-3.5 h-3.5" />
+                      Built right into every chat
+                    </p>
+                    <h3 className="font-display font-extrabold text-2xl sm:text-3xl text-white">
+                      Never run out of things to say.
+                    </h3>
+                  </div>
+                  <button
+                    onClick={primaryAction}
+                    className="px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold text-white bg-white/[0.07] border border-white/14 hover:bg-white/14 transition-colors cursor-pointer whitespace-nowrap self-start sm:self-auto"
+                  >
+                    Try them live →
+                  </button>
+                </div>
+
+                <div className="flex sm:grid sm:grid-cols-2 lg:grid-cols-3 gap-3.5 overflow-x-auto sm:overflow-visible snap-x snap-mandatory pb-2 sm:pb-0 ct-rail">
+                  {[
+                    {
+                      icon: <Gamepad2 className="w-5 h-5" />,
+                      title: 'Tic-Tac-Toe Arena',
+                      desc: 'Drop a live 3×3 board right inside 1-on-1 Stranger or Friend chats with instant rematch.',
+                      accent: 'bg-[#9278ff]/18 text-[#c8baff] border-[#9278ff]/35',
+                    },
+                    {
+                      icon: <Dices className="w-5 h-5" />,
+                      title: 'Rock Paper Scissors Duel',
+                      desc: 'Hidden simultaneous picks that reveal at once — zero peeking, instant winner banner.',
+                      accent: 'bg-[#54b8ff]/15 text-[#9ad9ff] border-[#54b8ff]/30',
+                    },
+                    {
+                      icon: <BarChart3 className="w-5 h-5" />,
+                      title: 'Quick & Custom Polls',
+                      desc: 'Launch “Would You Rather” debates or custom polls with live animated vote bars in any room.',
+                      accent: 'bg-[#6ee7c2]/15 text-[#9ef3d5] border-[#6ee7c2]/30',
+                    },
+                    {
+                      icon: <Sparkles className="w-5 h-5" />,
+                      title: 'Icebreaker Roulette',
+                      desc: 'One-tap campus conversation starters whenever a chat goes quiet — reroll anytime.',
+                      accent: 'bg-[#ffd27a]/15 text-[#ffe1a6] border-[#ffd27a]/30',
+                    },
+                    {
+                      icon: <HeartHandshake className="w-5 h-5" />,
+                      title: 'Truth, Dare & Trivia',
+                      desc: 'Spin campus-safe prompts or trivia cards with tap-to-reveal hidden answers.',
+                      accent: 'bg-[#ff8eb2]/15 text-[#ffbcd2] border-[#ff8eb2]/30',
+                    },
+                    {
+                      icon: <Palette className="w-5 h-5" />,
+                      title: '5 Vibe Themes & Reactions',
+                      desc: 'Switch chat rooms between Midnight, Aurora, Sakura, Sunset, or Ocean and trigger floating emoji bursts.',
+                      accent: 'bg-[#9278ff]/18 text-[#d7cbff] border-[#9278ff]/35',
+                    },
+                  ].map((feat) => (
+                    <div
+                      key={feat.title}
+                      onMouseMove={handleSpotlightMove}
+                      className="ct-spotlight-card min-w-[260px] sm:min-w-0 snap-start rounded-2xl border border-white/10 bg-white/[0.03] hover:border-[#b7a7ff]/45 hover:-translate-y-1 p-5 flex flex-col gap-2.5"
+                    >
+                      <div className={`w-10 h-10 rounded-xl border flex items-center justify-center ${feat.accent}`}>
+                        {feat.icon}
+                      </div>
+                      <div className="font-bold text-[15px] text-white">{feat.title}</div>
+                      <p className="text-xs sm:text-[13px] text-[#aeb9d4] leading-relaxed">
+                        {feat.desc}
+                      </p>
+                    </div>
+                  ))}
+                </div>
               </div>
             </Reveal>
           </div>
         </section>
 
-        {/* Band 6: Crisp White Final Call to Action */}
-        <section className="max-w-[1240px] mx-auto px-4 sm:px-7 py-12 sm:py-20">
+        {/* Band 6: Crisp White Final Call to Action (Anonymous Vibe Preserved) */}
+        <section className="ct-defer max-w-[1240px] mx-auto px-4 sm:px-7 py-12 sm:py-20">
           <Reveal>
             <div className="relative rounded-[32px] p-8 sm:p-12 bg-white text-[#0e152b] shadow-[0_30px_80px_rgba(0,0,0,0.38)] overflow-hidden flex flex-col md:flex-row md:items-center justify-between gap-7">
               <div
@@ -884,10 +1226,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               <div className="relative flex flex-wrap gap-3 shrink-0">
                 <button
                   onClick={primaryAction}
-                  className="ct-btn-primary inline-flex items-center gap-2 px-7 py-4 rounded-2xl text-sm font-bold cursor-pointer whitespace-nowrap"
+                  className="ct-btn-primary inline-flex items-center gap-2 px-7 py-4 rounded-2xl text-sm font-bold cursor-pointer whitespace-nowrap group"
                 >
                   <span>{isAuthenticated ? 'Open CampusTalk' : 'Scan ID & Enter'}</span>
-                  <ArrowUpRight className="w-4 h-4" />
+                  <ArrowUpRight className="w-4 h-4 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
                 </button>
               </div>
             </div>
@@ -943,7 +1285,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           onClick={() => setInfoModal(null)}
         >
           <div
-            className="w-full max-w-md rounded-3xl p-7 border border-white/15 bg-[#101930] shadow-2xl"
+            className="ct-pop-in ct-glass-panel w-full max-w-md rounded-3xl p-7 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between mb-4">

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Ban,
   Check,
@@ -28,7 +28,29 @@ import {
   saveLocalDmMessages,
 } from '../lib/browserStore';
 import { checkSlang } from '../shared/slangFilter';
+import { getChatVibeTheme, type ChatVibeId } from '../shared/chatActivities';
+import {
+  ChatActivityMessageCard,
+  ChatFunToolbar,
+  FloatingReactionsOverlay,
+  useParsedChatActivities,
+  type BurstItem,
+} from './ChatActivityCards';
 import type { BlockedEntry, DirectMessage, FriendEntry, FriendRequest, PublicProfile } from '../types';
+
+const VIBE_STORAGE_KEY = 'campustalk_chat_vibe';
+
+function loadSavedVibe(): ChatVibeId {
+  try {
+    const v = window.localStorage.getItem(VIBE_STORAGE_KEY);
+    if (v === 'midnight' || v === 'aurora' || v === 'sakura' || v === 'sunset' || v === 'ocean') {
+      return v;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'midnight';
+}
 
 export interface DmLiveEvent {
   type: 'dm:message' | 'dm:deleted' | 'dm:cleared';
@@ -84,8 +106,54 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
   const [showBlocked, setShowBlocked] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [actionError, setActionError] = useState('');
+  const [vibeId, setVibeId] = useState<ChatVibeId>(loadSavedVibe);
+  const [bursts, setBursts] = useState<BurstItem[]>([]);
   const endRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const seenReactionIdsRef = useRef<Set<string>>(new Set());
+  const burstSeqRef = useRef(0);
+
+  const parsed = useParsedChatActivities(messages);
+  const vibe = getChatVibeTheme(vibeId);
+
+  const triggerBurst = useCallback((emoji: string) => {
+    const newItems: BurstItem[] = Array.from({ length: 4 }, (_, idx) => ({
+      key: ++burstSeqRef.current,
+      emoji,
+      leftPct: 18 + Math.random() * 64 + (idx - 1.5) * 4,
+      driftPx: (Math.random() - 0.5) * 44,
+    }));
+    setBursts((prev) => [...prev.slice(-14), ...newItems]);
+    const keys = new Set(newItems.map((n) => n.key));
+    window.setTimeout(() => {
+      setBursts((prev) => prev.filter((item) => !keys.has(item.key)));
+    }, 1750);
+  }, []);
+
+  useEffect(() => {
+    for (const r of parsed.reactions) {
+      if (!seenReactionIdsRef.current.has(r.id)) {
+        seenReactionIdsRef.current.add(r.id);
+        if (r.senderUid !== profile.uid) {
+          triggerBurst(r.emoji);
+        }
+      }
+    }
+  }, [parsed.reactions, profile.uid, triggerBurst]);
+
+  const handleChangeVibe = (next: ChatVibeId) => {
+    setVibeId(next);
+    try {
+      window.localStorage.setItem(VIBE_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const visibleMessages = useMemo(
+    () => messages.filter((m) => !parsed.hiddenIds.has(m.id)),
+    [messages, parsed.hiddenIds]
+  );
 
   useEffect(() => {
     if (selectedFriend && !friends.some((f) => f.uid === selectedFriend.uid)) {
@@ -154,7 +222,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length]);
+  }, [visibleMessages.length]);
 
   const handleStickerPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -212,6 +280,26 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     }
   };
 
+  const sendDmActivity = async (encoded: string) => {
+    if (!activeRoomId || !selectedFriend) return;
+    setActionError('');
+    try {
+      const sent = await sendLiveDmMessage({
+        roomId: activeRoomId,
+        senderUid: profile.uid,
+        senderNickname: profile.nickname,
+        text: encoded.slice(0, 800),
+      });
+      setMessages((prev) => {
+        const next = prev.some((m) => m.id === sent.id) ? prev : [...prev, sent];
+        saveLocalDmMessages(activeRoomId, next);
+        return next;
+      });
+    } catch (err) {
+      setActionError((err as Error)?.message || 'Could not send activity right now.');
+    }
+  };
+
   const handleDeleteMsg = async (msgId: string) => {
     if (!activeRoomId) return;
     setActionError('');
@@ -243,7 +331,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
   const onlineFriendsCount = friends.filter((f) => onlineFriendUids.has(f.uid)).length;
 
   return (
-    <div className="space-y-5 ct-enter">
+    <div className="space-y-5">
       {/* Header (hidden on mobile when actively inside a friend's full-screen chat) */}
       <div className={`${selectedFriend ? 'hidden lg:flex' : 'flex'} flex-wrap items-end justify-between gap-3`}>
         <div>
@@ -417,8 +505,9 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
 
         {/* Private Direct Message Pane */}
         <div
+          key={selectedFriend?.uid || 'none'}
           className={`${
-            selectedFriend ? 'flex' : 'hidden lg:flex'
+            selectedFriend ? 'flex ct-swipe-in-right' : 'hidden lg:flex'
           } ct-card rounded-2xl sm:rounded-3xl overflow-hidden flex-col h-[calc(100dvh-10rem)] lg:h-[580px] min-h-[430px]`}
         >
           {!selectedFriend ? (
@@ -526,21 +615,37 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                 <span>Saved permanently (blocking permanently deletes chat history).</span>
               </div>
 
-              <div className="flex-1 overflow-y-auto ct-scroll p-3.5 sm:p-5 space-y-2.5 bg-[#020711]/30 min-h-0">
+              <div className={`relative flex-1 overflow-y-auto ct-scroll p-3.5 sm:p-5 space-y-2.5 min-h-0 transition-colors duration-300 ${vibe.stageClass}`}>
+                <FloatingReactionsOverlay bursts={bursts} />
                 {loadingMsgs ? (
                   <div className="flex items-center justify-center py-12 gap-2 text-[#a8b2ca]">
                     <Loader2 className="w-5 h-5 text-[#9278ff] animate-spin" />
                     <span className="text-sm">Loading conversation…</span>
                   </div>
-                ) : messages.length === 0 ? (
+                ) : visibleMessages.length === 0 ? (
                   <div className="text-center text-sm text-[#8e9bb7] py-14">
-                    Say hi to {selectedFriend.nickname}!
+                    Say hi to {selectedFriend.nickname} or start a game below!
                   </div>
                 ) : (
-                  messages.map((m) => {
+                  visibleMessages.map((m) => {
                     const mine = m.senderUid === profile.uid;
+                    const activity = parsed.byMessageId.get(m.id);
+                    if (activity) {
+                      return (
+                        <div key={m.id} className={`flex items-end gap-1.5 ${mine ? 'justify-end' : 'justify-start'}`}>
+                          <ChatActivityMessageCard
+                            activity={activity}
+                            myUid={profile.uid}
+                            partnerUid={selectedFriend.uid}
+                            senderLabel={mine ? 'You' : selectedFriend.nickname}
+                            parsed={parsed}
+                            onSendActivity={(enc) => void sendDmActivity(enc)}
+                          />
+                        </div>
+                      );
+                    }
                     return (
-                      <div key={m.id} className={`flex items-end gap-1.5 ${mine ? 'justify-end' : 'justify-start'}`}>
+                      <div key={m.id} className={`ct-msg-in flex items-end gap-1.5 ${mine ? 'justify-end' : 'justify-start'}`}>
                         {mine && (
                           <button
                             type="button"
@@ -553,10 +658,8 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                           </button>
                         )}
                         <div
-                          className={`max-w-[82%] rounded-2xl break-words ${
-                            mine
-                              ? 'bg-gradient-to-r from-[#7766d9] to-[#536fce] text-white rounded-br-sm'
-                              : 'bg-[#253254] text-[#f3f5ff] rounded-bl-sm'
+                          className={`max-w-[82%] rounded-2xl break-words shadow-sm ${
+                            mine ? `${vibe.myBubble} rounded-br-sm` : `${vibe.otherBubble} rounded-bl-sm`
                           } ${m.text ? 'px-4 py-2.5' : 'p-1.5'}`}
                         >
                           {m.mediaUrl && (
@@ -579,14 +682,14 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
               </div>
 
               {(draftCheck.blocked || warning) && (
-                <div className="px-4 py-2 bg-[#ff8eb2]/12 border-t border-[#ff8eb2]/30 flex items-center gap-2 text-xs sm:text-sm text-[#ffc4d6] shrink-0">
+                <div className="ct-pop-in px-4 py-2 bg-[#ff8eb2]/12 border-t border-[#ff8eb2]/30 flex items-center gap-2 text-xs sm:text-sm text-[#ffc4d6] shrink-0">
                   <ShieldAlert className="w-4 h-4 shrink-0" />
                   <span>{draftCheck.reason || warning}</span>
                 </div>
               )}
 
               {mediaPreview && (
-                <div className="px-4 py-2 bg-[#0b1326] border-t border-white/10 flex items-center justify-between gap-3 shrink-0">
+                <div className="ct-pop-in px-4 py-2 bg-[#0b1326] border-t border-white/10 flex items-center justify-between gap-3 shrink-0">
                   <img
                     src={mediaPreview}
                     alt="Sticker preview"
@@ -601,6 +704,16 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                   </button>
                 </div>
               )}
+
+              <ChatFunToolbar
+                myUid={profile.uid}
+                partnerUid={selectedFriend.uid}
+                vibeId={vibeId}
+                onChangeVibe={handleChangeVibe}
+                onSendActivity={(enc) => void sendDmActivity(enc)}
+                onTriggerLocalBurst={triggerBurst}
+                allowGames
+              />
 
               <form onSubmit={sendDm} className="p-3 sm:p-3.5 border-t border-white/10 flex items-center gap-2 bg-[#0d152a] shrink-0">
                 <input

@@ -61,6 +61,17 @@ export const AppShell: React.FC<AppShellProps> = ({
 }) => {
   const [section, setSection] = useState<AppSection>('global');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
+
+  const SECTION_ORDER: AppSection[] = ['global', 'interest', 'forums', 'friends', 'profile'];
+  const activeSectionIdx = Math.max(0, SECTION_ORDER.indexOf(section));
+  const SECTION_ANIM_CLASS: Record<AppSection, string> = {
+    global: 'ct-page-stranger',
+    interest: 'ct-page-interest',
+    forums: 'ct-page-forums',
+    friends: 'ct-page-friends',
+    profile: 'ct-page-profile',
+  };
 
   // Server-synced social state
   const [friends, setFriends] = useState<FriendEntry[]>([]);
@@ -589,7 +600,7 @@ export const AppShell: React.FC<AppShellProps> = ({
       {/* Mobile Drawer */}
       {mobileNavOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div className="w-[276px] h-full bg-[#0b1224] border-r border-white/12 shadow-2xl relative ct-safe-top ct-safe-bottom">
+          <div className="ct-drawer-in w-[276px] h-full bg-[#0b1224] border-r border-white/12 shadow-2xl relative ct-safe-top ct-safe-bottom">
             <button
               onClick={() => setMobileNavOpen(false)}
               aria-label="Close menu"
@@ -599,12 +610,41 @@ export const AppShell: React.FC<AppShellProps> = ({
             </button>
             {sidebarContent}
           </div>
-          <div className="flex-1 bg-black/60 backdrop-blur-sm" onClick={() => setMobileNavOpen(false)} />
+          <div className="flex-1 bg-black/60 backdrop-blur-sm ct-enter" onClick={() => setMobileNavOpen(false)} />
         </div>
       )}
 
-      {/* Main Content Area */}
-      <main className="flex-1 min-w-0 px-3.5 sm:px-7 lg:px-10 py-4 sm:py-7 lg:py-9 pb-24 lg:pb-10 max-w-5xl w-full mx-auto">
+      {/* Main Content Area with Swipe Navigation & Unique Per-Page Transitions */}
+      <main
+        className="flex-1 min-w-0 px-3.5 sm:px-7 lg:px-10 py-4 sm:py-7 lg:py-9 pb-24 lg:pb-10 max-w-5xl w-full mx-auto overflow-x-clip"
+        onTouchStart={(e) => {
+          if (e.touches.length !== 1) return;
+          const target = e.target as HTMLElement;
+          if (
+            target.closest(
+              'input, textarea, select, button, [role="dialog"], .ct-rail, .overflow-x-auto'
+            )
+          ) {
+            swipeStartRef.current = null;
+            return;
+          }
+          swipeStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+        }}
+        onTouchEnd={(e) => {
+          const start = swipeStartRef.current;
+          swipeStartRef.current = null;
+          if (!start || e.changedTouches.length !== 1) return;
+          const dx = e.changedTouches[0].clientX - start.x;
+          const dy = e.changedTouches[0].clientY - start.y;
+          if (Math.abs(dx) < 85 || Math.abs(dx) < Math.abs(dy) * 1.8) return;
+          if (dx < 0 && activeSectionIdx < SECTION_ORDER.length - 1) {
+            setSection(SECTION_ORDER[activeSectionIdx + 1]);
+          } else if (dx > 0 && activeSectionIdx > 0) {
+            setSection(SECTION_ORDER[activeSectionIdx - 1]);
+          }
+        }}
+      >
+        <div key={section} className={SECTION_ANIM_CLASS[section]}>
         {section === 'global' && (
           <StrangerChatPanel
             title="Stranger Chat"
@@ -735,14 +775,22 @@ export const AppShell: React.FC<AppShellProps> = ({
             onResetSession={handleReset}
           />
         )}
+        </div>
       </main>
 
-      {/* Mobile Bottom Navigation Bar (All 5 Sections) */}
+      {/* Mobile Bottom Navigation Bar (All 5 Sections + Sliding Active Indicator) */}
       <nav
         aria-label="Mobile navigation"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-[#0b1224]/95 backdrop-blur-md border-t border-white/12 ct-safe-bottom"
       >
-        <div className="grid grid-cols-5 h-16">
+        <div className="relative grid grid-cols-5 h-16">
+          <span
+            aria-hidden="true"
+            style={{ transform: `translate3d(${activeSectionIdx * 100}%, 0, 0)` }}
+            className="pointer-events-none absolute top-0 left-0 w-1/5 flex justify-center transition-transform duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]"
+          >
+            <span className="w-9 h-[3px] rounded-full bg-gradient-to-r from-[#9278ff] via-[#54b8ff] to-[#6ee7c2]" />
+          </span>
           {(
             [
               ...topNavItems,
@@ -769,9 +817,6 @@ export const AppShell: React.FC<AppShellProps> = ({
                     active ? 'text-[#c8baff]' : 'text-[#8d9bb9]'
                   }`}
                 >
-                  {active && (
-                    <span className="absolute top-0 left-1/2 -translate-x-1/2 w-8 h-0.5 rounded-full bg-gradient-to-r from-[#9278ff] to-[#54b8ff]" />
-                  )}
                   <span className="relative">
                     {item.icon}
                     {Boolean(item.badge) && (
@@ -790,8 +835,8 @@ export const AppShell: React.FC<AppShellProps> = ({
 
       {/* Instant 3-Second Friend Request Popup Notification (persists in Friends tab until accepted/declined) */}
       {reqToast && (
-        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[60] w-[calc(100%-2rem)] max-w-sm ct-enter">
-          <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-[#141e3b]/95 backdrop-blur-md border border-[#9278ff]/55 shadow-2xl">
+        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[60] w-[calc(100%-2rem)] max-w-sm ct-pop-in">
+          <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-2xl ct-glass-panel border border-[#9278ff]/55 shadow-2xl">
             <div className="min-w-0">
               <div className="text-sm font-bold text-white truncate">
                 {reqToast.fromNickname} sent a friend request

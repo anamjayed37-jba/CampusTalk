@@ -25,7 +25,7 @@ export const UniversityDetailModal: React.FC<UniversityDetailModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg rounded-3xl overflow-hidden border border-white/15 bg-[#101930] shadow-2xl"
+        className="ct-pop-in ct-glass-panel w-full max-w-lg rounded-3xl overflow-hidden shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="relative h-56 overflow-hidden">
@@ -123,7 +123,7 @@ export const DirectoryModal: React.FC<DirectoryModalProps> = ({ open, onClose, o
       onClick={onClose}
     >
       <div
-        className="w-full max-w-4xl max-h-[86vh] flex flex-col rounded-3xl border border-white/15 bg-[#0f1730] shadow-2xl overflow-hidden"
+        className="ct-pop-in ct-glass-panel w-full max-w-4xl max-h-[86vh] flex flex-col rounded-3xl shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="p-6 border-b border-white/10 flex items-start justify-between gap-4">
