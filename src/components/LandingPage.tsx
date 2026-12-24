@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
   ArrowRight,
@@ -15,6 +16,8 @@ import {
   Lock,
   MessageSquare,
   Palette,
+  Pause,
+  Play,
   RefreshCw,
   ShieldCheck,
   Sparkles,
@@ -117,17 +120,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({
   const [uniFilter, setUniFilter] = useState<UniFilter>('all');
   const [railPaused, setRailPaused] = useState(false);
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
-  const [portraitImages, setPortraitImages] = useState<Record<string, boolean>>({ iub: true });
 
-  // Interactive Hero Stacked Swipe Deck state
+  // Automatic Hero Campus Showcase state
   const [heroIndex, setHeroIndex] = useState(0);
   const [heroPaused, setHeroPaused] = useState(false);
-  const [dragOffset, setDragOffset] = useState(0);
-  const [isDragging, setIsDragging] = useState(false);
-  const dragStartXRef = useRef<number | null>(null);
-  const dragStartYRef = useRef<number | null>(null);
-  const dragAxisRef = useRef<'x' | 'y' | null>(null);
-  const dragMovedRef = useRef(false);
 
   // Interactive Feature Story Swipe Stage state
   const [storyKey, setStoryKey] = useState<StoryKey>('stranger');
@@ -142,11 +138,16 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 
   useEffect(() => {
     if (!infoModal) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setInfoModal(null);
     };
     document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      document.removeEventListener('keydown', onKey);
+    };
   }, [infoModal]);
 
   const heroSlides = useMemo(() => {
@@ -206,15 +207,16 @@ export const LandingPage: React.FC<LandingPageProps> = ({
     };
   }, []);
 
-  // Auto-advance hero stacked deck (paused while dragging, hovering, or hidden tab)
+  // Auto-advance hero campus showcase (paused while hovering, manually paused, modal open, or hidden tab)
+  const showcaseBlocked = heroPaused || Boolean(activeUni) || directoryOpen || Boolean(infoModal);
   useEffect(() => {
-    if (heroPaused || isDragging || heroSlides.length <= 1) return;
+    if (showcaseBlocked || heroSlides.length <= 1) return;
     const timer = window.setInterval(() => {
       if (document.hidden) return;
       setHeroIndex((prev) => (prev + 1) % heroSlides.length);
-    }, 3900);
+    }, 4200);
     return () => window.clearInterval(timer);
-  }, [heroPaused, isDragging, heroSlides.length]);
+  }, [showcaseBlocked, heroSlides.length]);
 
   const goHero = useCallback(
     (delta: 1 | -1) => {
@@ -222,58 +224,6 @@ export const LandingPage: React.FC<LandingPageProps> = ({
     },
     [heroSlides.length]
   );
-
-  // Horizontal-intent safe pointer drag-to-swipe handlers (never blocks vertical mobile scroll!)
-  const handleDeckPointerDown = (e: React.PointerEvent) => {
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
-    if ((e.target as HTMLElement).closest('button[data-deck-ctrl]')) return;
-    dragStartXRef.current = e.clientX;
-    dragStartYRef.current = e.clientY;
-    dragAxisRef.current = null;
-    dragMovedRef.current = false;
-    setHeroPaused(true);
-  };
-
-  const handleDeckPointerMove = (e: React.PointerEvent) => {
-    if (dragStartXRef.current === null || dragStartYRef.current === null) return;
-    const dx = e.clientX - dragStartXRef.current;
-    const dy = e.clientY - dragStartYRef.current;
-
-    if (!dragAxisRef.current) {
-      if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
-      if (Math.abs(dx) > Math.abs(dy)) {
-        dragAxisRef.current = 'x';
-        setIsDragging(true);
-        e.currentTarget.setPointerCapture?.(e.pointerId);
-      } else {
-        dragAxisRef.current = 'y';
-        return;
-      }
-    }
-
-    if (dragAxisRef.current !== 'x') return;
-    dragMovedRef.current = true;
-    setDragOffset(Math.max(-180, Math.min(180, dx)));
-  };
-
-  const handleDeckPointerEnd = (e: React.PointerEvent) => {
-    if (dragStartXRef.current === null) return;
-    const dx = e.clientX - dragStartXRef.current;
-    const axis = dragAxisRef.current;
-    dragStartXRef.current = null;
-    dragStartYRef.current = null;
-    dragAxisRef.current = null;
-    setIsDragging(false);
-    setDragOffset(0);
-    setHeroPaused(false);
-    if (axis === 'x' && dx < -55) {
-      goHero(1);
-    } else if (axis === 'x' && dx > 55) {
-      goHero(-1);
-    } else if (!dragMovedRef.current && axis !== 'y') {
-      setActiveUni(heroSlides[heroIndex]);
-    }
-  };
 
   // Interactive Story Stage switching & swiping
   const selectStory = useCallback(
@@ -352,7 +302,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       key: 'stranger',
       title: 'Stranger Chat',
       shortTitle: 'Stranger',
-      desc: 'Swipe into instant 1-on-1 conversations with verified students from any university across Bangladesh. Drop Tic-Tac-Toe, RPS, or icebreakers anytime.',
+      desc: 'Jump into instant 1-on-1 conversations with verified students from any university across Bangladesh. Play Tic-Tac-Toe, RPS Duel, or write your own Truth, Dare & Trivia.',
       cta: 'Start chatting',
       accentText: 'text-[#6246ea]',
       accentBg: 'bg-[#f1edff] text-[#6246ea]',
@@ -416,17 +366,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 
   const activeStory = stories.find((s) => s.key === storyKey) || stories[0];
 
-  // Compute the 3 visible fanned deck cards around heroIndex
-  const deckIndices = useMemo(() => {
-    const len = heroSlides.length;
-    if (len === 0) return [];
-    const list: Array<{ slideIdx: number; depth: number }> = [];
-    const maxDepth = Math.min(2, len - 1);
-    for (let d = maxDepth; d >= 0; d--) {
-      list.push({ slideIdx: (heroIndex + d) % len, depth: d });
-    }
-    return list;
-  }, [heroSlides.length, heroIndex]);
+  const activeHeroUni = heroSlides[heroIndex] || heroSlides[0];
 
   return (
     <div className="min-h-screen flex flex-col ct-page-landing">
@@ -533,51 +473,34 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 </div>
               </div>
 
-              {/* Interactive Draggable Stacked University Deck */}
-              <div className="w-full space-y-4">
+              {/* Automatic Full-Campus Showcase (smooth crossfade + subtle zoom, zero edge bleed) */}
+              <div
+                className="w-full max-w-[620px] mx-auto space-y-3.5"
+                onMouseEnter={() => setHeroPaused(true)}
+                onMouseLeave={() => setHeroPaused(false)}
+              >
                 <div
-                  tabIndex={0}
                   role="region"
                   aria-roledescription="carousel"
-                  aria-label="Featured Bangladesh universities deck"
-                  onKeyDown={(e) => {
-                    if (e.key === 'ArrowRight') goHero(1);
-                    else if (e.key === 'ArrowLeft') goHero(-1);
-                  }}
-                  className="ct-deck-stage relative mx-auto w-full aspect-[4/3] sm:aspect-[16/10.5] max-w-[600px] cursor-grab active:cursor-grabbing focus:outline-none focus-visible:ring-2 focus-visible:ring-[#9278ff] rounded-[28px]"
-                  onMouseEnter={() => setHeroPaused(true)}
-                  onMouseLeave={() => setHeroPaused(false)}
-                  onPointerDown={handleDeckPointerDown}
-                  onPointerMove={handleDeckPointerMove}
-                  onPointerUp={handleDeckPointerEnd}
-                  onPointerCancel={handleDeckPointerEnd}
+                  aria-label="Featured Bangladesh university campuses"
+                  className="ct-hero-showcase-clip relative w-full aspect-[4/3] sm:aspect-[16/10] rounded-[24px] overflow-hidden bg-[#070d1d] isolate shadow-[0_28px_70px_rgba(0,0,0,0.5)]"
                 >
-                  {deckIndices.map(({ slideIdx, depth }) => {
-                    const uni = heroSlides[slideIdx];
+                  {/* Crossfading full-bleed campus layers */}
+                  {heroSlides.map((uni, idx) => {
+                    const isActive = idx === heroIndex;
+                    const isAdjacent =
+                      idx === (heroIndex + 1) % heroSlides.length ||
+                      idx === (heroIndex - 1 + heroSlides.length) % heroSlides.length;
+                    if (!isActive && !isAdjacent) return null;
                     const showPhoto = Boolean(uni.image) && !brokenImages[uni.slug];
-                    const isTop = depth === 0;
-                    const isPortrait = Boolean(portraitImages[uni.slug]);
-
-                    // Smooth fanned depth + live drag physics on top card
-                    const tx = isTop ? dragOffset : depth * 18;
-                    const ty = isTop ? Math.abs(dragOffset) * -0.06 : depth * 10;
-                    const rot = isTop ? dragOffset * 0.055 : depth * 2.2;
-                    const scale = isTop ? 1 - Math.abs(dragOffset) * 0.0004 : 1 - depth * 0.055;
-                    const opacity = isTop ? Math.max(0.55, 1 - Math.abs(dragOffset) / 420) : 1 - depth * 0.24;
 
                     return (
                       <div
                         key={uni.slug}
-                        style={{
-                          zIndex: 30 - depth,
-                          transform: `translate3d(${tx}px, ${ty}px, 0) rotate(${rot}deg) scale(${scale})`,
-                          opacity,
-                          transition:
-                            isTop && isDragging
-                              ? 'none'
-                              : 'transform 0.55s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.45s ease',
-                        }}
-                        className="absolute inset-0 rounded-[26px] sm:rounded-[30px] overflow-hidden border border-white/20 bg-[#0d152a] shadow-[0_26px_64px_rgba(0,0,0,0.52)]"
+                        aria-hidden={!isActive}
+                        className={`absolute inset-0 transition-opacity duration-700 ease-out ${
+                          isActive ? 'opacity-100 z-10' : 'opacity-0 z-0 pointer-events-none'
+                        }`}
                       >
                         {showPhoto ? (
                           <img
@@ -585,22 +508,13 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                             alt={`${uni.name} campus`}
                             draggable={false}
                             referrerPolicy="no-referrer"
-                            loading={depth <= 1 ? 'eager' : 'lazy'}
+                            loading={isActive ? 'eager' : 'lazy'}
                             decoding="async"
-                            onLoad={(e) => {
-                              const img = e.currentTarget;
-                              if (
-                                img.naturalHeight > img.naturalWidth * 1.05 &&
-                                !portraitImages[uni.slug]
-                              ) {
-                                setPortraitImages((prev) => ({ ...prev, [uni.slug]: true }));
-                              }
-                            }}
                             onError={() =>
                               setBrokenImages((prev) => ({ ...prev, [uni.slug]: true }))
                             }
-                            className={`w-full h-full pointer-events-none ${
-                              isPortrait ? 'object-contain bg-[#0b1224]' : 'object-cover'
+                            className={`block w-full h-full object-cover object-center ${
+                              isActive ? 'ct-hero-kenburns' : ''
                             }`}
                           />
                         ) : (
@@ -610,54 +524,108 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                             {uni.shortName}
                           </div>
                         )}
-
-                        <div className="absolute inset-0 bg-gradient-to-t from-[#050a18]/94 via-[#060c1d]/22 to-[#060c1d]/18 pointer-events-none" />
-
-                        {isTop && (
-                          <div className="absolute left-5 right-5 bottom-5 flex items-end justify-between gap-3">
-                            <div className="min-w-0">
-                              <div className="text-[11px] font-bold text-[#6ee7c2] mb-1">
-                                {uni.shortName} · {uni.type} · {uni.location}
-                              </div>
-                              <div className="font-display font-extrabold text-lg sm:text-xl text-white truncate">
-                                {uni.name}
-                              </div>
-                              <div className="text-xs text-[#d6ddf0] truncate mt-0.5">
-                                {uni.tagline}
-                              </div>
-                            </div>
-                            <span className="hidden sm:inline-flex items-center gap-1 text-xs font-bold text-[#e6eaff] shrink-0">
-                              Tap details <ArrowUpRight className="w-3.5 h-3.5" />
-                            </span>
-                          </div>
-                        )}
                       </div>
                     );
                   })}
-                </div>
 
-                {/* Deck Controls & Progress Strip */}
-                <div className="max-w-[600px] mx-auto flex items-center justify-between gap-4 px-1">
-                  <span className="text-xs font-semibold text-[#9eb0d4] whitespace-nowrap">
-                    Drag or swipe cards · {String(heroIndex + 1).padStart(2, '0')} / {heroSlides.length}
-                  </span>
+                  {/* Seamless dark bottom scrim for guaranteed contrast & clean bottom edge */}
+                  <div
+                    aria-hidden="true"
+                    className="ct-hero-scrim absolute inset-x-0 -bottom-px h-[58%] z-20 pointer-events-none"
+                  />
 
-                  <div className="flex items-center gap-2">
+                  {/* Subtle top vignette */}
+                  <div
+                    aria-hidden="true"
+                    className="absolute inset-x-0 top-0 h-20 z-20 bg-gradient-to-b from-[#070d1d]/45 to-transparent pointer-events-none"
+                  />
+
+                  {/* Active campus caption + clickable details trigger */}
+                  {activeHeroUni && (
                     <button
                       type="button"
-                      data-deck-ctrl
+                      onClick={() => setActiveUni(activeHeroUni)}
+                      className="group absolute inset-0 z-30 flex items-end p-5 sm:p-6 text-left cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#9278ff] rounded-[24px]"
+                    >
+                      <div
+                        key={activeHeroUni.slug}
+                        className="ct-stage-swap w-full flex items-end justify-between gap-4"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-[11px] sm:text-xs font-semibold text-[#6ee7c2] mb-1">
+                            {activeHeroUni.shortName} · {activeHeroUni.type} · {activeHeroUni.location}
+                          </div>
+                          <div className="font-display font-extrabold text-lg sm:text-[22px] text-white leading-snug truncate">
+                            {activeHeroUni.name}
+                          </div>
+                          <div className="text-xs sm:text-[13px] text-[#d6ddf0] truncate mt-0.5">
+                            {activeHeroUni.tagline}
+                          </div>
+                        </div>
+                        <span className="hidden sm:inline-flex items-center gap-1 text-xs font-bold text-[#e6eaff] group-hover:text-white shrink-0 pb-0.5">
+                          Details
+                          <ArrowUpRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+                        </span>
+                      </div>
+                    </button>
+                  )}
+
+                  {/* Hairline auto-advance progress bar flush inside bottom edge */}
+                  <div
+                    aria-hidden="true"
+                    className="absolute inset-x-0 bottom-0 h-[3px] z-30 bg-white/10 pointer-events-none overflow-hidden"
+                  >
+                    <div
+                      key={`${heroIndex}-${showcaseBlocked ? 'p' : 'r'}`}
+                      className={`h-full w-full origin-left bg-gradient-to-r from-[#9278ff] via-[#54b8ff] to-[#6ee7c2] ${
+                        showcaseBlocked ? 'scale-x-0' : 'ct-slide-progress'
+                      }`}
+                    />
+                  </div>
+
+                  {/* Crisp inset border ring rendered ABOVE slides so zero subpixel image edge bleeds */}
+                  <div
+                    aria-hidden="true"
+                    className="absolute inset-0 z-40 rounded-[24px] ring-1 ring-inset ring-white/15 pointer-events-none"
+                  />
+                </div>
+
+                {/* Minimal Auto-Showcase Footer Row */}
+                <div className="flex items-center justify-between gap-4 px-1">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span className="text-xs font-semibold text-[#9eb0d4] tabular-nums whitespace-nowrap">
+                      {String(heroIndex + 1).padStart(2, '0')} / {heroSlides.length}
+                    </span>
+                    <span aria-hidden="true" className="text-white/20">
+                      ·
+                    </span>
+                    <span className="text-xs text-[#a8b6d4] truncate">
+                      {activeHeroUni?.shortName} campus showcase
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setHeroPaused((p) => !p)}
+                      aria-label={heroPaused ? 'Resume automatic transition' : 'Pause automatic transition'}
+                      className="w-9 h-9 rounded-full bg-white/[0.06] border border-white/14 text-[#e6eaff] flex items-center justify-center hover:bg-white/14 transition-colors cursor-pointer"
+                    >
+                      {heroPaused ? <Play className="w-3.5 h-3.5 ml-0.5" /> : <Pause className="w-3.5 h-3.5" />}
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => goHero(-1)}
-                      aria-label="Previous campus card"
-                      className="w-9 h-9 rounded-full bg-white/[0.07] border border-white/15 text-white flex items-center justify-center hover:bg-white/16 hover:-translate-x-0.5 transition-all cursor-pointer"
+                      aria-label="Previous campus"
+                      className="w-9 h-9 rounded-full bg-white/[0.06] border border-white/14 text-white flex items-center justify-center hover:bg-white/14 transition-colors cursor-pointer"
                     >
                       <ArrowLeft className="w-4 h-4" />
                     </button>
                     <button
                       type="button"
-                      data-deck-ctrl
                       onClick={() => goHero(1)}
-                      aria-label="Next campus card"
-                      className="w-9 h-9 rounded-full bg-white/[0.07] border border-white/15 text-white flex items-center justify-center hover:bg-white/16 hover:translate-x-0.5 transition-all cursor-pointer"
+                      aria-label="Next campus"
+                      className="w-9 h-9 rounded-full bg-white/[0.06] border border-white/14 text-white flex items-center justify-center hover:bg-white/14 transition-colors cursor-pointer"
                     >
                       <ArrowRight className="w-4 h-4" />
                     </button>
@@ -1208,20 +1176,20 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                     },
                     {
                       icon: <BarChart3 className="w-5 h-5" />,
-                      title: 'Quick & Custom Polls',
-                      desc: 'Launch “Would You Rather” debates or custom polls with live animated vote bars in any room.',
+                      title: 'Custom Forum Polls',
+                      desc: 'Inside University Forums, write your own question with up to 5 answer options and watch live animated vote bars.',
                       accent: 'bg-[#6ee7c2]/15 text-[#9ef3d5] border-[#6ee7c2]/30',
                     },
                     {
                       icon: <Sparkles className="w-5 h-5" />,
-                      title: 'Icebreaker Roulette',
-                      desc: 'One-tap campus conversation starters whenever a chat goes quiet — reroll anytime.',
+                      title: 'Custom Trivia Quiz',
+                      desc: 'Challenge anyone with your own trivia question and a hidden answer that stays concealed until tapped.',
                       accent: 'bg-[#ffd27a]/15 text-[#ffe1a6] border-[#ffd27a]/30',
                     },
                     {
                       icon: <HeartHandshake className="w-5 h-5" />,
-                      title: 'Truth, Dare & Trivia',
-                      desc: 'Spin campus-safe prompts or trivia cards with tap-to-reveal hidden answers.',
+                      title: 'Your Own Truth or Dare',
+                      desc: 'No recycled prompts — type your own Truth question or Dare challenge straight into the chat.',
                       accent: 'bg-[#ff8eb2]/15 text-[#ffbcd2] border-[#ff8eb2]/30',
                     },
                     {
@@ -1291,10 +1259,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                         Interactive preview · Try tapping
                       </p>
                       <h3 className="font-display font-extrabold text-2xl sm:text-3xl text-white">
-                        Drop a quick debate in any chat.
+                        Drop a custom poll in any forum.
                       </h3>
                       <p className="text-sm text-[#aeb9d4] leading-relaxed">
-                        Vote on a sample campus poll below to see the exact live animated bar you get inside Stranger Chat, Friends, and University Forums.
+                        Inside University Forums, ask your own question with up to 5 answer options. Vote on this preview to see the live animated bars.
                       </p>
                       <button
                         type="button"
@@ -1311,7 +1279,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                       className="ct-popup-fade rounded-2xl border border-white/12 bg-[#0a1226]/90 p-5 space-y-3 shadow-xl"
                     >
                       <div className="flex items-center justify-between text-xs text-[#9ad9ff] font-bold">
-                        <span>Quick Poll</span>
+                        <span>Forum Poll</span>
                         <span className="tabular-nums text-[#a8b2ca]">
                           {picked ? 'You voted' : 'Tap an option'}
                         </span>
@@ -1441,7 +1409,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 },
                 {
                   q: 'Can I play mini-games and change chat themes on mobile?',
-                  a: 'Yes! Open the Games & Fun bar inside any chat to launch Tic-Tac-Toe, Rock-Paper-Scissors, Quick or Custom Polls, Icebreakers, Truth/Dare/Trivia, floating emoji bursts, and 5 color vibe themes.',
+                  a: 'Yes! Open the Games & Fun bar to play Tic-Tac-Toe and Rock-Paper-Scissors in 1-on-1 chats, write your own Truth, Dare & Trivia questions, switch between 5 color vibe themes, send emoji bursts, or create custom polls with up to 5 options inside University Forums.',
                 },
                 {
                   q: 'Why does the app ask to leave a chat when internet turns off?',
@@ -1557,48 +1525,50 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       />
 
       {/* Info Modal (About / Privacy / Community guidelines) */}
-      {infoModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={infoModal === 'guidelines' ? 'Community guidelines' : infoModal}
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#050914]/84 ct-backdrop-fade"
-          onClick={() => setInfoModal(null)}
-        >
+      {infoModal &&
+        createPortal(
           <div
-            className="ct-popup-fade ct-glass-panel w-full max-w-md rounded-3xl p-7 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label={infoModal === 'guidelines' ? 'Community guidelines' : infoModal}
+            className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-[#050914]/84 ct-backdrop-fade"
+            onClick={() => setInfoModal(null)}
           >
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-xl font-extrabold text-white capitalize">
-                {infoModal === 'guidelines' ? 'Community guidelines' : infoModal}
-              </h3>
-              <button
-                onClick={() => setInfoModal(null)}
-                aria-label="Close modal"
-                className="w-9 h-9 rounded-full bg-white/5 border border-white/10 text-white flex items-center justify-center hover:bg-white/10 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
+            <div
+              className="ct-popup-fade ct-glass-panel w-full max-w-md max-h-[85dvh] overflow-y-auto ct-scroll rounded-3xl p-7 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between mb-4">
+                <h3 className="text-xl font-extrabold text-white capitalize">
+                  {infoModal === 'guidelines' ? 'Community guidelines' : infoModal}
+                </h3>
+                <button
+                  onClick={() => setInfoModal(null)}
+                  aria-label="Close modal"
+                  className="w-9 h-9 rounded-full bg-white/5 border border-white/10 text-white flex items-center justify-center hover:bg-white/10 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              {infoModal === 'about' && (
+                <p className="text-sm text-[#c6d0e8] leading-relaxed">
+                  CampusTalk connects verified university students across Bangladesh through anonymous Stranger Chat, same-university Interest Chat, University Discussion Forums (auto-reset every 24 hours with GIFs & emojis), customizable profiles, and permanent private Friends messaging.
+                </p>
+              )}
+              {infoModal === 'privacy' && (
+                <p className="text-sm text-[#c6d0e8] leading-relaxed">
+                  We never store your face photo, Student ID image, email, or password. Your Student ID card is only checked once as quick proof you are a student. All profile info, friends, and chats stay saved until you clear cookies/history, delete them, or block a user. Forum messages reset every 24 hours.
+                </p>
+              )}
+              {infoModal === 'guidelines' && (
+                <p className="text-sm text-[#c6d0e8] leading-relaxed">
+                  Treat every student with respect. CampusTalk enforces an automatic English slang and profanity filter on all chats, forums, nicknames, bios, and custom hobbies. You can skip, unfriend, or block any user instantly at any time.
+                </p>
+              )}
             </div>
-            {infoModal === 'about' && (
-              <p className="text-sm text-[#c6d0e8] leading-relaxed">
-                CampusTalk connects verified university students across Bangladesh through anonymous Stranger Chat, same-university Interest Chat, University Discussion Forums (auto-reset every 24 hours with GIFs & emojis), customizable profiles, and permanent private Friends messaging.
-              </p>
-            )}
-            {infoModal === 'privacy' && (
-              <p className="text-sm text-[#c6d0e8] leading-relaxed">
-                We never store your face photo, Student ID image, email, or password. Your Student ID card is only checked once as quick proof you are a student. All profile info, friends, and chats stay saved until you clear cookies/history, delete them, or block a user. Forum messages reset every 24 hours.
-              </p>
-            )}
-            {infoModal === 'guidelines' && (
-              <p className="text-sm text-[#c6d0e8] leading-relaxed">
-                Treat every student with respect. CampusTalk enforces an automatic English slang and profanity filter on all chats, forums, nicknames, bios, and custom hobbies. You can skip, unfriend, or block any user instantly at any time.
-              </p>
-            )}
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

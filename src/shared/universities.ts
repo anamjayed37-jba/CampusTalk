@@ -164,7 +164,7 @@ export const FEATURED_UNIVERSITIES: FeaturedUniversity[] = [
     shortName: 'KUET',
     type: 'Public',
     location: 'Khulna',
-    tagline: 'Green fields, engineering labs & innovation',
+    tagline: 'Durbar Bangla, campus nights & engineering spirit',
     description:
       'Connect with fellow engineers, architects, and builders from KUET’s scenic green campus in Khulna.',
     image: '/assets/campuses/kuet.jpg',
@@ -176,7 +176,7 @@ export const FEATURED_UNIVERSITIES: FeaturedUniversity[] = [
     shortName: 'RUET',
     type: 'Public',
     location: 'Rajshahi',
-    tagline: 'Auditorium gardens, cyclists & engineering spirit',
+    tagline: 'Shaheed Minar, green lawns & engineering spirit',
     description:
       'Meet verified engineering and architecture students across RUET’s classic Rajshahi campus.',
     image: '/assets/campuses/ruet.jpg',
@@ -224,7 +224,7 @@ export const FEATURED_UNIVERSITIES: FeaturedUniversity[] = [
     shortName: 'CU',
     type: 'Public',
     location: 'Chattogram',
-    tagline: 'Shuttle train, hillside library & red-brick steps',
+    tagline: 'Hilltop Shaheed Minar, shuttle train & green trails',
     description:
       'Meet students from Bangladesh’s iconic hilltop campus across arts, sciences, law, business, and engineering.',
     image: '/assets/campuses/cu.jpg',

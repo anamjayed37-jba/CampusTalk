@@ -309,7 +309,7 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
             </h2>
             <p className="text-sm text-[#a8b2ca] max-w-md leading-relaxed mb-2">
               {mode === 'global'
-                ? 'Start an anonymous 1-on-1 chat with a verified student across Bangladesh. Play Tic-Tac-Toe, RPS, polls, and icebreakers live inside the chat!'
+                ? 'Start an anonymous 1-on-1 chat with a verified student across Bangladesh. Play Tic-Tac-Toe, RPS Duel, or write your own Truth, Dare & Trivia live!'
                 : 'Matches you strictly with students from your own university who share your chosen interest.'}
             </p>
             <p className="text-xs text-[#9ef3d5] mb-6 tabular-nums">
@@ -495,7 +495,7 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
               </div>
             )}
 
-            {/* Fun Games, Polls, Reactions & Vibe Toolbar */}
+            {/* Fun Games, Custom Prompts, Reactions & Vibe Toolbar */}
             <ChatFunToolbar
               myUid={myUid}
               partnerUid={partner.uid}
@@ -504,6 +504,7 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
               onSendActivity={onSendMessage}
               onTriggerLocalBurst={triggerBurst}
               allowGames
+              allowPolls={false}
               disabled={!wsConnected}
             />
 

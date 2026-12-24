@@ -5,25 +5,24 @@ import {
   Eye,
   Gamepad2,
   Hand,
+  HelpCircle,
   Palette,
-  RefreshCw,
+  Plus,
   RotateCcw,
   Send,
   SmilePlus,
-  Sparkles,
+  Trash2,
   Trophy,
   X,
 } from 'lucide-react';
 import {
   CHAT_VIBE_THEMES,
+  CT_ACTIVITY_PREFIX,
   QUICK_REACTION_EMOJIS,
   computeTttState,
   decodeActivity,
   encodeActivity,
   makeActivityId,
-  pickRandomIcebreaker,
-  pickRandomPoll,
-  pickRandomTod,
   rpsEmoji,
   rpsWinner,
   type ChatActivityPayload,
@@ -44,7 +43,7 @@ export interface ParsedActivitiesResult {
   hiddenIds: Set<string>;
   tttMoves: Map<string, Array<{ senderUid: string; i: number }>>;
   rpsPicks: Map<string, Map<string, RpsChoice>>;
-  pollVotes: Map<string, Map<string, 'a' | 'b'>>;
+  pollVotes: Map<string, Map<string, number>>;
   reactions: Array<{ id: string; emoji: string; senderUid: string }>;
 }
 
@@ -54,12 +53,17 @@ export function useParsedChatActivities(messages: GenericChatMessage[]): ParsedA
     const hiddenIds = new Set<string>();
     const tttMoves = new Map<string, Array<{ senderUid: string; i: number }>>();
     const rpsPicks = new Map<string, Map<string, RpsChoice>>();
-    const pollVotes = new Map<string, Map<string, 'a' | 'b'>>();
+    const pollVotes = new Map<string, Map<string, number>>();
     const reactions: Array<{ id: string; emoji: string; senderUid: string }> = [];
 
     for (const m of messages) {
+      if (!m.text?.startsWith(CT_ACTIVITY_PREFIX)) continue;
       const act = decodeActivity(m.text);
-      if (!act) continue;
+      if (!act) {
+        // Hide deprecated or unrecognized activity packets (e.g. removed icebreakers)
+        hiddenIds.add(m.id);
+        continue;
+      }
       byMessageId.set(m.id, act);
 
       if (act.t === 'ttt_m') {
@@ -76,7 +80,7 @@ export function useParsedChatActivities(messages: GenericChatMessage[]): ParsedA
         rpsPicks.set(act.id, map);
       } else if (act.t === 'poll_v') {
         hiddenIds.add(m.id);
-        const map = pollVotes.get(act.id) || new Map<string, 'a' | 'b'>();
+        const map = pollVotes.get(act.id) || new Map<string, number>();
         map.set(m.senderUid, act.pick);
         pollVotes.set(act.id, map);
       } else if (act.t === 'react') {
@@ -131,6 +135,14 @@ interface ActivityCardProps {
   disabled?: boolean;
 }
 
+const POLL_BAR_COLORS = [
+  'from-[#7c66f5]/42 to-[#54b8ff]/28',
+  'from-[#ff7aa8]/36 to-[#9278ff]/28',
+  'from-[#10b981]/36 to-[#38bdf8]/26',
+  'from-[#f59e0b]/36 to-[#ec4899]/26',
+  'from-[#06b6d4]/36 to-[#6366f1]/28',
+];
+
 export const ChatActivityMessageCard: React.FC<ActivityCardProps> = ({
   activity,
   myUid,
@@ -142,52 +154,49 @@ export const ChatActivityMessageCard: React.FC<ActivityCardProps> = ({
 }) => {
   const [revealAnswer, setRevealAnswer] = useState(false);
 
-  if (activity.t === 'ice') {
-    return (
-      <div className="ct-pop-in w-full max-w-[300px] sm:max-w-[340px] rounded-2xl border border-[#b7a7ff]/35 bg-gradient-to-br from-[#231d47]/95 via-[#182246]/95 to-[#12263f]/95 p-4 shadow-xl space-y-2.5">
-        <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-[#c8baff]">
-          <span className="inline-flex items-center gap-1.5">
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>Icebreaker · {activity.cat}</span>
-          </span>
-        </div>
-        <p className="text-sm sm:text-[15px] font-semibold text-white leading-relaxed">
-          “{activity.q}”
-        </p>
-        <div className="flex items-center justify-between pt-1">
-          <span className="text-[11px] text-[#a8b2ca]">
-            {senderLabel ? `Started by ${senderLabel}` : 'Tap to roll another'}
-          </span>
-          <button
-            type="button"
-            disabled={disabled}
-            onClick={() => {
-              const next = pickRandomIcebreaker(activity.q);
-              onSendActivity(encodeActivity({ t: 'ice', cat: next.cat, q: next.q }));
-            }}
-            className="inline-flex items-center gap-1 text-[11px] font-bold text-[#9ef3d5] hover:text-white transition-colors cursor-pointer disabled:opacity-40"
-          >
-            <RefreshCw className="w-3 h-3" />
-            <span>Next</span>
-          </button>
-        </div>
-      </div>
-    );
-  }
-
   if (activity.t === 'tod') {
     const meta =
       activity.kind === 'truth'
-        ? { label: 'Truth', color: 'text-[#7dd3fc]', border: 'border-[#38bdf8]/35', bg: 'from-[#102944]/95 to-[#1b1f42]/95' }
+        ? {
+            label: 'Truth',
+            color: 'text-[#7dd3fc]',
+            border: 'border-[#38bdf8]/35',
+            bg: 'from-[#102944]/95 to-[#1b1f42]/95',
+          }
         : activity.kind === 'dare'
-          ? { label: 'Dare', color: 'text-[#ff9fbd]', border: 'border-[#ff8eb2]/35', bg: 'from-[#361630]/95 to-[#1c1a3e]/95' }
-          : { label: 'Trivia', color: 'text-[#ffd27a]', border: 'border-[#ffd27a]/35', bg: 'from-[#332414]/95 to-[#192040]/95' };
+          ? {
+              label: 'Dare',
+              color: 'text-[#ff9fbd]',
+              border: 'border-[#ff8eb2]/35',
+              bg: 'from-[#361630]/95 to-[#1c1a3e]/95',
+            }
+          : {
+              label: 'Trivia',
+              color: 'text-[#ffd27a]',
+              border: 'border-[#ffd27a]/35',
+              bg: 'from-[#332414]/95 to-[#192040]/95',
+            };
 
     return (
-      <div className={`ct-pop-in w-full max-w-[300px] sm:max-w-[340px] rounded-2xl border ${meta.border} bg-gradient-to-br ${meta.bg} p-4 shadow-xl space-y-2.5`}>
-        <div className={`inline-flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wider ${meta.color}`}>
-          <Dices className="w-3.5 h-3.5" />
-          <span>{meta.label}</span>
+      <div
+        className={`ct-pop-in w-full max-w-[300px] sm:max-w-[340px] rounded-2xl border ${meta.border} bg-gradient-to-br ${meta.bg} p-4 shadow-xl space-y-2.5`}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span
+            className={`inline-flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wider ${meta.color}`}
+          >
+            {activity.kind === 'trivia' ? (
+              <HelpCircle className="w-3.5 h-3.5" />
+            ) : (
+              <Dices className="w-3.5 h-3.5" />
+            )}
+            <span>{meta.label}</span>
+          </span>
+          {senderLabel && (
+            <span className="text-[10.5px] text-[#a8b2ca] truncate max-w-[140px]">
+              by {senderLabel}
+            </span>
+          )}
         </div>
         <p className="text-sm sm:text-[15px] font-semibold text-white leading-relaxed">
           {activity.q}
@@ -215,24 +224,23 @@ export const ChatActivityMessageCard: React.FC<ActivityCardProps> = ({
   }
 
   if (activity.t === 'poll') {
-    const votes = parsed.pollVotes.get(activity.id) || new Map<string, 'a' | 'b'>();
-    let countA = 0;
-    let countB = 0;
+    const votes = parsed.pollVotes.get(activity.id) || new Map<string, number>();
+    const counts = activity.o.map(() => 0);
+    let total = 0;
     votes.forEach((v) => {
-      if (v === 'a') countA += 1;
-      else countB += 1;
+      if (v >= 0 && v < counts.length) {
+        counts[v] += 1;
+        total += 1;
+      }
     });
-    const total = countA + countB;
-    const pctA = total > 0 ? Math.round((countA / total) * 100) : 0;
-    const pctB = total > 0 ? 100 - pctA : 0;
     const myVote = votes.get(myUid);
 
     return (
-      <div className="ct-pop-in w-full max-w-[300px] sm:max-w-[345px] rounded-2xl border border-[#54b8ff]/35 bg-gradient-to-br from-[#122444]/95 to-[#1a1c3f]/95 p-4 shadow-xl space-y-3">
+      <div className="ct-pop-in w-full max-w-[300px] sm:max-w-[355px] rounded-2xl border border-[#54b8ff]/35 bg-gradient-to-br from-[#122444]/95 to-[#1a1c3f]/95 p-4 shadow-xl space-y-3">
         <div className="flex items-center justify-between text-[11px] font-bold text-[#9ad9ff]">
           <span className="inline-flex items-center gap-1.5">
             <BarChart3 className="w-3.5 h-3.5" />
-            <span>Quick Poll</span>
+            <span>Forum Poll</span>
           </span>
           <span className="tabular-nums text-[#a8b2ca]">
             {total} vote{total === 1 ? '' : 's'}
@@ -242,20 +250,18 @@ export const ChatActivityMessageCard: React.FC<ActivityCardProps> = ({
           {activity.q}
         </div>
         <div className="space-y-2">
-          {(
-            [
-              { key: 'a' as const, label: activity.a, count: countA, pct: pctA },
-              { key: 'b' as const, label: activity.b, count: countB, pct: pctB },
-            ]
-          ).map((opt) => {
-            const picked = myVote === opt.key;
+          {activity.o.map((label, idx) => {
+            const count = counts[idx];
+            const pct = total > 0 ? Math.round((count / total) * 100) : 0;
+            const picked = myVote === idx;
+            const barClass = POLL_BAR_COLORS[idx % POLL_BAR_COLORS.length];
             return (
               <button
-                key={opt.key}
+                key={`${activity.id}-${idx}`}
                 type="button"
                 disabled={disabled}
                 onClick={() =>
-                  onSendActivity(encodeActivity({ t: 'poll_v', id: activity.id, pick: opt.key }))
+                  onSendActivity(encodeActivity({ t: 'poll_v', id: activity.id, pick: idx }))
                 }
                 className={`relative w-full text-left overflow-hidden rounded-xl border px-3.5 py-2.5 text-xs sm:text-sm font-semibold transition-all cursor-pointer disabled:opacity-50 ${
                   picked
@@ -266,19 +272,15 @@ export const ChatActivityMessageCard: React.FC<ActivityCardProps> = ({
                 {total > 0 && (
                   <span
                     aria-hidden="true"
-                    className={`absolute inset-0 origin-left transition-transform duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-                      opt.key === 'a'
-                        ? 'bg-gradient-to-r from-[#7c66f5]/38 to-[#54b8ff]/26'
-                        : 'bg-gradient-to-r from-[#ff7aa8]/32 to-[#9278ff]/26'
-                    }`}
-                    style={{ transform: `scaleX(${opt.pct / 100})` }}
+                    className={`absolute inset-0 origin-left transition-transform duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] bg-gradient-to-r ${barClass}`}
+                    style={{ transform: `scaleX(${pct / 100})` }}
                   />
                 )}
                 <span className="relative flex items-center justify-between gap-2">
-                  <span className="truncate">{opt.label}</span>
+                  <span className="truncate">{label}</span>
                   {total > 0 && (
                     <span className="tabular-nums text-[11px] font-extrabold text-white shrink-0">
-                      {opt.pct}%
+                      {pct}%
                     </span>
                   )}
                 </span>
@@ -286,6 +288,9 @@ export const ChatActivityMessageCard: React.FC<ActivityCardProps> = ({
             );
           })}
         </div>
+        {senderLabel && (
+          <div className="text-[10.5px] text-[#9eb0d4]">Asked by {senderLabel}</div>
+        )}
       </div>
     );
   }
@@ -465,7 +470,9 @@ export const ChatActivityMessageCard: React.FC<ActivityCardProps> = ({
                     }`}
                   >
                     <span className="text-2xl">{rpsEmoji(choice)}</span>
-                    <span className="text-[10px] font-bold text-[#dce3f5] capitalize">{choice}</span>
+                    <span className="text-[10px] font-bold text-[#dce3f5] capitalize">
+                      {choice}
+                    </span>
                   </button>
                 );
               })}
@@ -487,8 +494,11 @@ interface ChatFunToolbarProps {
   onSendActivity: (encoded: string) => void;
   onTriggerLocalBurst?: (emoji: string) => void;
   allowGames?: boolean;
+  allowPolls?: boolean;
   disabled?: boolean;
 }
+
+type ToolbarMenu = 'play' | 'react' | 'vibe' | 'poll' | 'tod' | 'trivia' | null;
 
 export const ChatFunToolbar: React.FC<ChatFunToolbarProps> = ({
   myUid,
@@ -498,18 +508,29 @@ export const ChatFunToolbar: React.FC<ChatFunToolbarProps> = ({
   onSendActivity,
   onTriggerLocalBurst,
   allowGames = true,
+  allowPolls = false,
   disabled = false,
 }) => {
-  const [openMenu, setOpenMenu] = useState<'play' | 'react' | 'vibe' | 'poll' | null>(null);
+  const [openMenu, setOpenMenu] = useState<ToolbarMenu>(null);
+
+  // Forum-only custom poll state (1 question + 2 to 5 user-written options)
   const [pollQ, setPollQ] = useState('');
-  const [pollA, setPollA] = useState('');
-  const [pollB, setPollB] = useState('');
-  const [pollError, setPollError] = useState('');
+  const [pollOptions, setPollOptions] = useState<string[]>(['', '']);
+  const [formError, setFormError] = useState('');
+
+  // Custom Truth / Dare state
+  const [todKind, setTodKind] = useState<'truth' | 'dare'>('truth');
+  const [todText, setTodText] = useState('');
+
+  // Custom Trivia Quiz state
+  const [triviaQ, setTriviaQ] = useState('');
+  const [triviaA, setTriviaA] = useState('');
+
   const toolbarRef = useRef<HTMLDivElement>(null);
 
   const close = () => {
     setOpenMenu(null);
-    setPollError('');
+    setFormError('');
   };
 
   useEffect(() => {
@@ -517,13 +538,13 @@ export const ChatFunToolbar: React.FC<ChatFunToolbarProps> = ({
     const onPointerDown = (e: PointerEvent) => {
       if (toolbarRef.current && !toolbarRef.current.contains(e.target as Node)) {
         setOpenMenu(null);
-        setPollError('');
+        setFormError('');
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setOpenMenu(null);
-        setPollError('');
+        setFormError('');
       }
     };
     document.addEventListener('pointerdown', onPointerDown);
@@ -536,32 +557,77 @@ export const ChatFunToolbar: React.FC<ChatFunToolbarProps> = ({
 
   const sendPoll = (e: React.FormEvent) => {
     e.preventDefault();
-    const q = pollQ.trim().slice(0, 140);
-    const a = pollA.trim().slice(0, 60);
-    const b = pollB.trim().slice(0, 60);
-    if (!q || !a || !b) return;
-    const check = checkSlang(`${q} ${a} ${b}`);
-    if (check.blocked) {
-      setPollError(check.reason || 'Restricted language is not allowed in polls.');
+    const q = pollQ.trim().slice(0, 120);
+    const opts = pollOptions.map((o) => o.trim().slice(0, 45)).filter(Boolean);
+    if (!q || opts.length < 2) {
+      setFormError('Write a question and at least 2 answer options.');
       return;
     }
-    onSendActivity(encodeActivity({ t: 'poll', id: makeActivityId(), q, a, b }));
+    const check = checkSlang(`${q} ${opts.join(' ')}`);
+    if (check.blocked) {
+      setFormError(check.reason || 'Restricted language is not allowed in polls.');
+      return;
+    }
+    onSendActivity(encodeActivity({ t: 'poll', id: makeActivityId(), q, o: opts.slice(0, 5) }));
     setPollQ('');
-    setPollA('');
-    setPollB('');
-    setPollError('');
+    setPollOptions(['', '']);
     close();
   };
 
+  const sendTod = (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = todText.trim().slice(0, 200);
+    if (!q) {
+      setFormError(`Write your own ${todKind} first.`);
+      return;
+    }
+    const check = checkSlang(q);
+    if (check.blocked) {
+      setFormError(check.reason || 'Restricted language is not allowed.');
+      return;
+    }
+    onSendActivity(encodeActivity({ t: 'tod', kind: todKind, q }));
+    setTodText('');
+    close();
+  };
+
+  const sendTrivia = (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = triviaQ.trim().slice(0, 180);
+    const a = triviaA.trim().slice(0, 100);
+    if (!q || !a) {
+      setFormError('Write both your trivia question and the answer.');
+      return;
+    }
+    const check = checkSlang(`${q} ${a}`);
+    if (check.blocked) {
+      setFormError(check.reason || 'Restricted language is not allowed.');
+      return;
+    }
+    onSendActivity(encodeActivity({ t: 'tod', kind: 'trivia', q, a }));
+    setTriviaQ('');
+    setTriviaA('');
+    close();
+  };
+
+  const filledOptionCount = pollOptions.filter((o) => o.trim().length > 0).length;
+
   return (
-    <div ref={toolbarRef} data-no-swipe className="relative px-3 sm:px-4 py-2 border-t border-white/10 bg-[#0a1226]/95 flex items-center justify-between gap-2 shrink-0">
+    <div
+      ref={toolbarRef}
+      data-no-swipe
+      className="relative px-3 sm:px-4 py-2 border-t border-white/10 bg-[#0a1226]/95 flex items-center justify-between gap-2 shrink-0"
+    >
       <div className="flex items-center gap-1.5 overflow-x-auto ct-rail">
         <button
           type="button"
           disabled={disabled}
-          onClick={() => setOpenMenu((m) => (m === 'play' ? null : 'play'))}
+          onClick={() => {
+            setFormError('');
+            setOpenMenu((m) => (m === 'play' ? null : 'play'));
+          }}
           className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition-all cursor-pointer shrink-0 disabled:opacity-40 ${
-            openMenu === 'play'
+            openMenu === 'play' || openMenu === 'tod' || openMenu === 'trivia' || openMenu === 'poll'
               ? 'bg-[#9278ff]/30 border-[#b7a7ff]/70 text-white'
               : 'bg-white/[0.05] border-white/12 text-[#d7cbff] hover:bg-white/[0.1]'
           }`}
@@ -569,6 +635,25 @@ export const ChatFunToolbar: React.FC<ChatFunToolbarProps> = ({
           <Gamepad2 className="w-3.5 h-3.5" />
           <span>Games &amp; Fun</span>
         </button>
+
+        {allowPolls && (
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => {
+              setFormError('');
+              setOpenMenu((m) => (m === 'poll' ? null : 'poll'));
+            }}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-bold border transition-all cursor-pointer shrink-0 disabled:opacity-40 ${
+              openMenu === 'poll'
+                ? 'bg-[#54b8ff]/25 border-[#54b8ff]/65 text-white'
+                : 'bg-white/[0.05] border-white/12 text-[#9ad9ff] hover:bg-white/[0.1]'
+            }`}
+          >
+            <BarChart3 className="w-3.5 h-3.5" />
+            <span>Poll</span>
+          </button>
+        )}
 
         <button
           type="button"
@@ -598,31 +683,20 @@ export const ChatFunToolbar: React.FC<ChatFunToolbarProps> = ({
         </button>
       </div>
 
-      {/* Quick one-tap Icebreaker shortcut */}
-      <button
-        type="button"
-        disabled={disabled}
-        onClick={() => {
-          const item = pickRandomIcebreaker();
-          onSendActivity(encodeActivity({ t: 'ice', cat: item.cat, q: item.q }));
-          close();
-        }}
-        title="Send random icebreaker question"
-        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold text-[#ffd27a] bg-[#ffd27a]/10 border border-[#ffd27a]/25 hover:bg-[#ffd27a]/20 transition-colors cursor-pointer shrink-0 disabled:opacity-40"
-      >
-        <Sparkles className="w-3.5 h-3.5" />
-        <span className="hidden sm:inline">Icebreaker</span>
-      </button>
-
       {/* Pop-Up: Games & Activities Menu */}
       {openMenu === 'play' && (
-        <div role="dialog" aria-label="Chat activities menu" className="ct-popup-fade ct-glass-panel absolute bottom-[calc(100%+8px)] left-3 right-3 sm:right-auto sm:w-[330px] rounded-2xl p-3.5 shadow-2xl z-30 space-y-2.5">
+        <div
+          role="dialog"
+          aria-label="Chat activities menu"
+          className="ct-popup-fade ct-glass-panel absolute bottom-[calc(100%+8px)] left-3 right-3 sm:right-auto sm:w-[330px] rounded-2xl p-3.5 shadow-2xl z-30 space-y-2.5"
+        >
           <div className="flex items-center justify-between">
             <span className="text-xs font-extrabold text-white">Launch an activity</span>
             <button
               type="button"
               onClick={close}
-              className="w-6 h-6 rounded-lg bg-white/10 text-white flex items-center justify-center cursor-pointer"
+              aria-label="Close menu"
+              className="w-7 h-7 rounded-lg bg-white/10 text-white flex items-center justify-center cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -664,81 +738,182 @@ export const ChatFunToolbar: React.FC<ChatFunToolbarProps> = ({
             <button
               type="button"
               onClick={() => {
-                const item = pickRandomIcebreaker();
-                onSendActivity(encodeActivity({ t: 'ice', cat: item.cat, q: item.q }));
-                close();
-              }}
-              className="text-left p-2.5 rounded-xl bg-[#54b8ff]/14 border border-[#54b8ff]/30 hover:bg-[#54b8ff]/25 transition-colors cursor-pointer"
-            >
-              <div className="text-sm font-bold text-white">Icebreaker</div>
-              <div className="text-[11px] text-[#9ad9ff]">Random prompt</div>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const poll = pickRandomPoll();
-                onSendActivity(
-                  encodeActivity({
-                    t: 'poll',
-                    id: makeActivityId(),
-                    q: poll.q,
-                    a: poll.a,
-                    b: poll.b,
-                  })
-                );
-                close();
-              }}
-              className="text-left p-2.5 rounded-xl bg-[#6ee7c2]/14 border border-[#6ee7c2]/30 hover:bg-[#6ee7c2]/24 transition-colors cursor-pointer"
-            >
-              <div className="text-sm font-bold text-white">Quick Poll</div>
-              <div className="text-[11px] text-[#9ef3d5]">Would you rather</div>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const kinds: Array<'truth' | 'dare' | 'trivia'> = ['truth', 'dare', 'trivia'];
-                const pick = pickRandomTod(kinds[Math.floor(Math.random() * kinds.length)]);
-                onSendActivity(encodeActivity({ t: 'tod', ...pick }));
-                close();
+                setFormError('');
+                setOpenMenu('tod');
               }}
               className="text-left p-2.5 rounded-xl bg-[#ffd27a]/14 border border-[#ffd27a]/30 hover:bg-[#ffd27a]/24 transition-colors cursor-pointer"
             >
               <div className="text-sm font-bold text-white">Truth / Dare</div>
-              <div className="text-[11px] text-[#ffe1a6]">Random spin</div>
+              <div className="text-[11px] text-[#ffe1a6]">Write your own</div>
             </button>
             <button
               type="button"
               onClick={() => {
-                const pick = pickRandomTod('trivia');
-                onSendActivity(encodeActivity({ t: 'tod', ...pick }));
-                close();
+                setFormError('');
+                setOpenMenu('trivia');
               }}
               className="text-left p-2.5 rounded-xl bg-white/[0.06] border border-white/15 hover:bg-white/[0.12] transition-colors cursor-pointer"
             >
               <div className="text-sm font-bold text-white">Trivia Quiz</div>
-              <div className="text-[11px] text-[#c6d0e8]">Tap to reveal</div>
+              <div className="text-[11px] text-[#c6d0e8]">Custom Q &amp; answer</div>
             </button>
+            {allowPolls && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFormError('');
+                  setOpenMenu('poll');
+                }}
+                className="col-span-2 text-left p-2.5 rounded-xl bg-[#54b8ff]/14 border border-[#54b8ff]/32 hover:bg-[#54b8ff]/24 transition-colors cursor-pointer flex items-center justify-between gap-2"
+              >
+                <div>
+                  <div className="text-sm font-bold text-white">Create Forum Poll</div>
+                  <div className="text-[11px] text-[#9ad9ff]">
+                    Your question + up to 5 options
+                  </div>
+                </div>
+                <BarChart3 className="w-4 h-4 text-[#9ad9ff] shrink-0" />
+              </button>
+            )}
           </div>
-          <button
-            type="button"
-            onClick={() => setOpenMenu('poll')}
-            className="w-full py-2 rounded-xl text-xs font-bold text-[#dce3f5] bg-white/[0.06] border border-white/12 hover:bg-white/[0.12] transition-colors cursor-pointer"
-          >
-            + Create custom poll
-          </button>
         </div>
       )}
 
-      {/* Pop-Up: Custom Poll Creator */}
-      {openMenu === 'poll' && (
+      {/* Pop-Up: Custom Truth / Dare Composer */}
+      {openMenu === 'tod' && (
         <form
           role="dialog"
-          aria-label="Create a live poll"
-          onSubmit={sendPoll}
-          className="ct-popup-fade ct-glass-panel absolute bottom-[calc(100%+8px)] left-3 right-3 sm:right-auto sm:w-[330px] rounded-2xl p-3.5 shadow-2xl z-30 space-y-2.5"
+          aria-label="Send a custom Truth or Dare"
+          onSubmit={sendTod}
+          className="ct-popup-fade ct-glass-panel absolute bottom-[calc(100%+8px)] left-3 right-3 sm:right-auto sm:w-[340px] rounded-2xl p-3.5 shadow-2xl z-30 space-y-2.5"
         >
           <div className="flex items-center justify-between">
-            <span className="text-xs font-extrabold text-white">Create a live poll</span>
+            <span className="text-xs font-extrabold text-white">Write a Truth or Dare</span>
+            <button
+              type="button"
+              onClick={close}
+              aria-label="Close Truth or Dare composer"
+              className="w-7 h-7 rounded-lg bg-white/10 text-white flex items-center justify-center cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#070d1d] border border-white/10">
+            {(['truth', 'dare'] as const).map((k) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => {
+                  setTodKind(k);
+                  setFormError('');
+                }}
+                className={`py-1.5 rounded-lg text-xs font-bold capitalize transition-colors cursor-pointer ${
+                  todKind === k
+                    ? k === 'truth'
+                      ? 'bg-[#38bdf8]/25 text-[#9ad9ff] border border-[#38bdf8]/40'
+                      : 'bg-[#ff8eb2]/25 text-[#ffc4d6] border border-[#ff8eb2]/40'
+                    : 'text-[#9eb0d4] hover:text-white border border-transparent'
+                }`}
+              >
+                {k}
+              </button>
+            ))}
+          </div>
+          <textarea
+            value={todText}
+            onChange={(e) => {
+              setTodText(e.target.value);
+              if (formError) setFormError('');
+            }}
+            rows={2}
+            maxLength={200}
+            placeholder={
+              todKind === 'truth'
+                ? 'Type your own truth question…'
+                : 'Type your own fun dare…'
+            }
+            className="w-full rounded-xl bg-[#070d1d] border border-white/15 px-3 py-2.5 text-base sm:text-xs text-white placeholder-[#7f8ba8] focus:outline-none focus:border-[#9278ff] resize-none"
+          />
+          {formError && <p className="text-[11px] font-semibold text-[#ff9fbd]">{formError}</p>}
+          <button
+            type="submit"
+            disabled={!todText.trim()}
+            className="ct-btn-primary w-full py-2.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45"
+          >
+            <Send className="w-3.5 h-3.5" />
+            <span>Send {todKind === 'truth' ? 'Truth' : 'Dare'}</span>
+          </button>
+        </form>
+      )}
+
+      {/* Pop-Up: Custom Trivia Quiz Composer */}
+      {openMenu === 'trivia' && (
+        <form
+          role="dialog"
+          aria-label="Send a custom Trivia Quiz"
+          onSubmit={sendTrivia}
+          className="ct-popup-fade ct-glass-panel absolute bottom-[calc(100%+8px)] left-3 right-3 sm:right-auto sm:w-[340px] rounded-2xl p-3.5 shadow-2xl z-30 space-y-2.5"
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-extrabold text-white">Write a Trivia Quiz</span>
+            <button
+              type="button"
+              onClick={close}
+              aria-label="Close Trivia composer"
+              className="w-7 h-7 rounded-lg bg-white/10 text-white flex items-center justify-center cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <textarea
+            value={triviaQ}
+            onChange={(e) => {
+              setTriviaQ(e.target.value);
+              if (formError) setFormError('');
+            }}
+            rows={2}
+            maxLength={180}
+            placeholder="Ask your own trivia question…"
+            className="w-full rounded-xl bg-[#070d1d] border border-white/15 px-3 py-2.5 text-base sm:text-xs text-white placeholder-[#7f8ba8] focus:outline-none focus:border-[#9278ff] resize-none"
+          />
+          <input
+            type="text"
+            value={triviaA}
+            onChange={(e) => {
+              setTriviaA(e.target.value);
+              if (formError) setFormError('');
+            }}
+            maxLength={100}
+            placeholder="Correct answer (hidden until tapped)"
+            className="w-full rounded-xl bg-[#070d1d] border border-white/15 px-3 py-2.5 text-base sm:text-xs text-white placeholder-[#7f8ba8] focus:outline-none focus:border-[#9278ff]"
+          />
+          {formError && <p className="text-[11px] font-semibold text-[#ff9fbd]">{formError}</p>}
+          <button
+            type="submit"
+            disabled={!triviaQ.trim() || !triviaA.trim()}
+            className="ct-btn-primary w-full py-2.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45"
+          >
+            <Send className="w-3.5 h-3.5" />
+            <span>Drop Trivia</span>
+          </button>
+        </form>
+      )}
+
+      {/* Pop-Up: Forum-Only Custom Poll Creator (1 Question + up to 5 Options) */}
+      {allowPolls && openMenu === 'poll' && (
+        <form
+          role="dialog"
+          aria-label="Create a forum poll"
+          onSubmit={sendPoll}
+          className="ct-popup-fade ct-glass-panel absolute bottom-[calc(100%+8px)] left-3 right-3 sm:right-auto sm:w-[350px] max-h-[65dvh] overflow-y-auto ct-scroll rounded-2xl p-3.5 shadow-2xl z-30 space-y-2.5"
+        >
+          <div className="flex items-center justify-between">
+            <div>
+              <div className="text-xs font-extrabold text-white">Create Forum Poll</div>
+              <div className="text-[10.5px] text-[#9eb0d4]">
+                Add 2 to 5 answer options
+              </div>
+            </div>
             <button
               type="button"
               onClick={close}
@@ -753,43 +928,62 @@ export const ChatFunToolbar: React.FC<ChatFunToolbarProps> = ({
             value={pollQ}
             onChange={(e) => {
               setPollQ(e.target.value);
-              if (pollError) setPollError('');
+              if (formError) setFormError('');
             }}
             maxLength={120}
-            placeholder="Ask a question…"
+            placeholder="Write your poll question…"
             className="w-full rounded-xl bg-[#070d1d] border border-white/15 px-3 py-2.5 text-base sm:text-xs text-white placeholder-[#7f8ba8] focus:outline-none focus:border-[#9278ff]"
           />
-          <div className="grid grid-cols-2 gap-2">
-            <input
-              type="text"
-              value={pollA}
-              onChange={(e) => {
-                setPollA(e.target.value);
-                if (pollError) setPollError('');
-              }}
-              maxLength={50}
-              placeholder="Option A"
-              className="rounded-xl bg-[#070d1d] border border-white/15 px-3 py-2.5 text-base sm:text-xs text-white placeholder-[#7f8ba8] focus:outline-none focus:border-[#9278ff]"
-            />
-            <input
-              type="text"
-              value={pollB}
-              onChange={(e) => {
-                setPollB(e.target.value);
-                if (pollError) setPollError('');
-              }}
-              maxLength={50}
-              placeholder="Option B"
-              className="rounded-xl bg-[#070d1d] border border-white/15 px-3 py-2.5 text-base sm:text-xs text-white placeholder-[#7f8ba8] focus:outline-none focus:border-[#9278ff]"
-            />
+          <div className="space-y-2">
+            {pollOptions.map((val, idx) => (
+              <div key={idx} className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={val}
+                  onChange={(e) => {
+                    const next = [...pollOptions];
+                    next[idx] = e.target.value;
+                    setPollOptions(next);
+                    if (formError) setFormError('');
+                  }}
+                  maxLength={45}
+                  placeholder={`Option ${idx + 1}`}
+                  className="flex-1 min-w-0 rounded-xl bg-[#070d1d] border border-white/15 px-3 py-2 text-base sm:text-xs text-white placeholder-[#7f8ba8] focus:outline-none focus:border-[#9278ff]"
+                />
+                {pollOptions.length > 2 && (
+                  <button
+                    type="button"
+                    aria-label={`Remove option ${idx + 1}`}
+                    onClick={() => {
+                      setPollOptions(pollOptions.filter((_, i) => i !== idx));
+                      if (formError) setFormError('');
+                    }}
+                    className="w-9 h-9 rounded-xl bg-white/[0.06] border border-white/10 text-[#a8b2ca] hover:text-[#ff9fbd] hover:border-[#ff8eb2]/40 flex items-center justify-center shrink-0 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            ))}
           </div>
-          {pollError && (
-            <p className="text-[11px] font-semibold text-[#ff9fbd]">{pollError}</p>
+
+          {pollOptions.length < 5 && (
+            <button
+              type="button"
+              onClick={() => setPollOptions((prev) => [...prev, ''])}
+              className="w-full py-2 rounded-xl text-xs font-bold text-[#9ad9ff] bg-[#54b8ff]/10 border border-dashed border-[#54b8ff]/35 hover:bg-[#54b8ff]/18 inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Add option ({pollOptions.length}/5)</span>
+            </button>
           )}
+
+          {formError && <p className="text-[11px] font-semibold text-[#ff9fbd]">{formError}</p>}
+
           <button
             type="submit"
-            disabled={!pollQ.trim() || !pollA.trim() || !pollB.trim()}
-            className="ct-btn-primary w-full py-2.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            disabled={!pollQ.trim() || filledOptionCount < 2}
+            className="ct-btn-primary w-full py-2.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45"
           >
             <Send className="w-3.5 h-3.5" />
             <span>Drop Poll</span>
@@ -799,7 +993,11 @@ export const ChatFunToolbar: React.FC<ChatFunToolbarProps> = ({
 
       {/* Pop-Up: Reaction Bursts */}
       {openMenu === 'react' && (
-        <div role="dialog" aria-label="Send emoji reaction burst" className="ct-popup-fade ct-glass-panel absolute bottom-[calc(100%+8px)] left-3 max-w-[calc(100%-1.5rem)] overflow-x-auto rounded-2xl p-2 shadow-2xl z-30 flex items-center gap-1">
+        <div
+          role="dialog"
+          aria-label="Send emoji reaction burst"
+          className="ct-popup-fade ct-glass-panel absolute bottom-[calc(100%+8px)] left-3 max-w-[calc(100%-1.5rem)] overflow-x-auto rounded-2xl p-2 shadow-2xl z-30 flex items-center gap-1"
+        >
           {QUICK_REACTION_EMOJIS.map((emoji) => (
             <button
               key={emoji}
@@ -819,13 +1017,18 @@ export const ChatFunToolbar: React.FC<ChatFunToolbarProps> = ({
 
       {/* Pop-Up: Chat Vibe Theme Switcher */}
       {openMenu === 'vibe' && (
-        <div role="dialog" aria-label="Choose chat theme" className="ct-popup-fade ct-glass-panel absolute bottom-[calc(100%+8px)] left-3 max-w-[calc(100%-1.5rem)] rounded-2xl p-3 shadow-2xl z-30 space-y-2 w-[230px]">
+        <div
+          role="dialog"
+          aria-label="Choose chat theme"
+          className="ct-popup-fade ct-glass-panel absolute bottom-[calc(100%+8px)] left-3 max-w-[calc(100%-1.5rem)] rounded-2xl p-3 shadow-2xl z-30 space-y-2 w-[230px]"
+        >
           <div className="flex items-center justify-between">
             <span className="text-xs font-extrabold text-white">Chat vibe</span>
             <button
               type="button"
               onClick={close}
-              className="w-6 h-6 rounded-lg bg-white/10 text-white flex items-center justify-center cursor-pointer"
+              aria-label="Close theme picker"
+              className="w-7 h-7 rounded-lg bg-white/10 text-white flex items-center justify-center cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
             </button>

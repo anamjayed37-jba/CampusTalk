@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { X, Search, MapPin, ArrowUpRight, GraduationCap } from 'lucide-react';
 import {
   UNIVERSITY_DIRECTORY,
@@ -19,25 +20,30 @@ export const UniversityDetailModal: React.FC<UniversityDetailModalProps> = ({
 }) => {
   useEffect(() => {
     if (!university) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      document.removeEventListener('keydown', onKey);
+    };
   }, [university, onClose]);
 
   if (!university) return null;
 
-  return (
+  return createPortal(
     <div
       role="dialog"
       aria-modal="true"
       aria-label={university.name}
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#050914]/84 ct-backdrop-fade"
+      className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-[#050914]/84 ct-backdrop-fade"
       onClick={onClose}
     >
       <div
-        className="ct-popup-fade ct-glass-panel w-full max-w-lg rounded-3xl overflow-hidden shadow-2xl"
+        className="ct-popup-fade ct-glass-panel w-full max-w-lg max-h-[88dvh] overflow-y-auto ct-scroll rounded-3xl shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="relative h-56 overflow-hidden">
@@ -102,7 +108,8 @@ export const UniversityDetailModal: React.FC<UniversityDetailModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };
 
@@ -129,25 +136,30 @@ export const DirectoryModal: React.FC<DirectoryModalProps> = ({ open, onClose, o
 
   useEffect(() => {
     if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      document.removeEventListener('keydown', onKey);
+    };
   }, [open, onClose]);
 
   if (!open) return null;
 
-  return (
+  return createPortal(
     <div
       role="dialog"
       aria-modal="true"
       aria-label="Bangladesh University Directory"
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#050914]/86 ct-backdrop-fade"
+      className="fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-4 bg-[#050914]/86 ct-backdrop-fade"
       onClick={onClose}
     >
       <div
-        className="ct-popup-fade ct-glass-panel w-full max-w-4xl max-h-[86vh] flex flex-col rounded-3xl shadow-2xl overflow-hidden"
+        className="ct-popup-fade ct-glass-panel w-full max-w-4xl max-h-[86dvh] flex flex-col rounded-3xl shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="p-6 border-b border-white/10 flex items-start justify-between gap-4">
@@ -233,6 +245,7 @@ export const DirectoryModal: React.FC<DirectoryModalProps> = ({ open, onClose, o
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

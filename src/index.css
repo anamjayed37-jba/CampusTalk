@@ -336,7 +336,7 @@
   }
 }
 .ct-page-landing {
-  animation: ctPageLanding 0.5s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: ctPageLanding 0.5s cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 /* 2. Verify / Scan Page: smooth aperture rise (pure GPU transform+opacity) */
@@ -351,7 +351,7 @@
   }
 }
 .ct-page-verify {
-  animation: ctPageVerify 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: ctPageVerify 0.42s cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 /* 3. Stranger Chat: crisp tilted deck swipe in */
@@ -366,7 +366,7 @@
   }
 }
 .ct-page-stranger {
-  animation: ctPageStranger 0.42s cubic-bezier(0.16, 1.08, 0.32, 1) both;
+  animation: ctPageStranger 0.42s cubic-bezier(0.16, 1.08, 0.32, 1) backwards;
 }
 
 /* 4. Interest Chat: elastic spring bloom */
@@ -385,7 +385,7 @@
   }
 }
 .ct-page-interest {
-  animation: ctPageInterest 0.44s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: ctPageInterest 0.44s cubic-bezier(0.16, 1, 0.3, 1) backwards;
 }
 
 /* 5. University Forums: crisp diagonal glide (pure GPU transform+opacity) */
@@ -400,7 +400,7 @@
   }
 }
 .ct-page-forums {
-  animation: ctPageForums 0.38s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: ctPageForums 0.38s cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 /* 6. Friends Page: silk lateral drawer glide */
@@ -415,7 +415,7 @@
   }
 }
 .ct-page-friends {
-  animation: ctPageFriends 0.38s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: ctPageFriends 0.38s cubic-bezier(0.16, 1, 0.3, 1) backwards;
 }
 
 /* 7. Profile Page: subtle 3D perspective card rise */
@@ -431,7 +431,7 @@
 }
 .ct-page-profile {
   transform-origin: center top;
-  animation: ctPageProfile 0.46s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: ctPageProfile 0.46s cubic-bezier(0.16, 1, 0.3, 1) backwards;
 }
 
 /* Directional swipe utilities (sub-views, steps, tabs) */
@@ -446,7 +446,7 @@
   }
 }
 .ct-swipe-in-right {
-  animation: ctSwipeInRight 0.36s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: ctSwipeInRight 0.36s cubic-bezier(0.16, 1, 0.3, 1) backwards;
 }
 
 @keyframes ctSwipeInLeft {
@@ -460,7 +460,7 @@
   }
 }
 .ct-swipe-in-left {
-  animation: ctSwipeInLeft 0.36s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: ctSwipeInLeft 0.36s cubic-bezier(0.16, 1, 0.3, 1) backwards;
 }
 
 @keyframes ctDrawerIn {
@@ -474,7 +474,7 @@
   }
 }
 .ct-drawer-in {
-  animation: ctDrawerIn 0.28s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: ctDrawerIn 0.28s cubic-bezier(0.16, 1, 0.3, 1) backwards;
 }
 
 @keyframes ctStageSwap {
@@ -488,7 +488,7 @@
   }
 }
 .ct-stage-swap {
-  animation: ctStageSwap 0.34s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: ctStageSwap 0.34s cubic-bezier(0.16, 1, 0.3, 1) backwards;
 }
 
 /* Smooth Fade-In Pop-Ups & Backdrops (used on every modal, popover & sheet) */
@@ -599,12 +599,31 @@
   opacity: 1;
 }
 
-/* Swipeable stacked card deck polish */
-.ct-deck-stage {
-  perspective: 1200px;
-  touch-action: pan-y;
-  user-select: none;
-  -webkit-user-select: none;
+/* Automatic hero campus showcase — GPU-only gentle zoom & progress fill */
+@keyframes ct-kenburns {
+  from {
+    transform: scale(1);
+  }
+  to {
+    transform: scale(1.055);
+  }
+}
+.ct-hero-kenburns {
+  animation: ct-kenburns 4.8s ease-out both;
+  will-change: transform;
+}
+
+@keyframes ct-slide-fill {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+.ct-slide-progress {
+  animation: ct-slide-fill 4.2s linear both;
+  will-change: transform;
 }
 
 .ct-scroll-progress {
@@ -727,7 +746,9 @@
   .ct-scan-line,
   .ct-marquee-track,
   .ct-marquee-track-rev,
-  .ct-grad-text-kinetic {
+  .ct-grad-text-kinetic,
+  .ct-hero-kenburns,
+  .ct-slide-progress {
     animation: none;
   }
   .ct-reveal,
@@ -737,4 +758,18 @@
     transform: none;
     transition: none;
   }
+}
+
+.ct-hero-showcase-clip {
+  -webkit-mask-image: -webkit-radial-gradient(white, black);
+}
+
+.ct-hero-scrim {
+  background: linear-gradient(
+    to top,
+    #070d1d 0%,
+    rgba(7, 13, 29, 0.88) 28%,
+    rgba(7, 13, 29, 0.35) 62%,
+    rgba(7, 13, 29, 0) 100%
+  );
 }

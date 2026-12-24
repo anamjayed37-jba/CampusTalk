@@ -508,9 +508,16 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
     if (!activeSlug || isForumRestricted) return;
     const act = decodeActivity(encoded);
     if (act && act.t === 'poll') {
-      const check = checkSlang(`${act.q} ${act.a} ${act.b}`);
+      const check = checkSlang(`${act.q} ${act.o.join(' ')}`);
       if (check.blocked) {
         setWarning(check.reason || 'This poll contains restricted language.');
+        return;
+      }
+    }
+    if (act && act.t === 'tod') {
+      const check = checkSlang(`${act.q} ${act.a || ''}`);
+      if (check.blocked) {
+        setWarning(check.reason || 'This prompt contains restricted language.');
         return;
       }
     }
@@ -955,7 +962,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
                 </div>
               )}
 
-              {/* Forum Fun Toolbar: Polls, Icebreakers, Truth/Dare/Trivia, Reactions & Vibe Themes */}
+              {/* Forum Fun Toolbar: Custom Polls (up to 5 options), Custom Truth/Dare/Trivia, Reactions & Vibe Themes */}
               <ChatFunToolbar
                 myUid={profile.uid}
                 vibeId={vibeId}
@@ -963,6 +970,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
                 onSendActivity={(enc) => void sendForumActivity(enc)}
                 onTriggerLocalBurst={triggerBurst}
                 allowGames={false}
+                allowPolls
                 disabled={sending}
               />
 

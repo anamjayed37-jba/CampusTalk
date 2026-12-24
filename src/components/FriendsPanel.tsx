@@ -284,9 +284,13 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
     if (!activeRoomId || !selectedFriend) return;
     const act = decodeActivity(encoded);
     if (act && act.t === 'poll') {
-      const check = checkSlang(`${act.q} ${act.a} ${act.b}`);
+      setWarning('Polls are only available inside university forums.');
+      return;
+    }
+    if (act && act.t === 'tod') {
+      const check = checkSlang(`${act.q} ${act.a || ''}`);
       if (check.blocked) {
-        setWarning(check.reason || 'This poll contains restricted language.');
+        setWarning(check.reason || 'This prompt contains restricted language.');
         return;
       }
     }
@@ -722,6 +726,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
                 onSendActivity={(enc) => void sendDmActivity(enc)}
                 onTriggerLocalBurst={triggerBurst}
                 allowGames
+                allowPolls={false}
               />
 
               <form onSubmit={sendDm} className="p-3 sm:p-3.5 border-t border-white/10 flex items-center gap-2 bg-[#0d152a] shrink-0">
