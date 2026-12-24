@@ -457,7 +457,7 @@ export const FriendsPanel: React.FC<FriendsPanelProps> = ({
           {friends.length === 0 ? (
             <div className="p-6 text-center text-sm text-[#8e9bb7]">
               <Users className="w-8 h-8 mx-auto mb-2.5 opacity-50" />
-              No friends yet. Add someone during Stranger Chat, Interest Chat, or University Forums!
+              No friends yet. Add someone from Stranger Chat, Interest Chat, or University Forums.
             </div>
           ) : (
             friends.map((f) => {

@@ -51,6 +51,11 @@
     touch-action: manipulation;
   }
 
+  button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible {
+    outline: 2px solid rgba(146, 120, 255, 0.78);
+    outline-offset: 2px;
+  }
+
   /* Prevent iOS Safari zoom on input focus & ensure readable mobile text */
   @media (max-width: 640px) {
     input, select, textarea {

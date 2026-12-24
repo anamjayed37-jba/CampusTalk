@@ -309,9 +309,9 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       icon: <HeartHandshake className="w-5 h-5" />,
       meta: 'All Bangladesh campuses · Anonymous 1:1',
       previewLines: [
-        { from: 'a', text: 'Wait — which campus are you from?' },
-        { from: 'b', text: 'Guess in 3 tries. Want a quick RPS duel?' },
-        { from: 'a', text: 'Always! Dropping the card now.' },
+        { from: 'a', text: 'Hey! Which campus are you from?' },
+        { from: 'b', text: 'Guess in 3 tries! Want to play an RPS duel?' },
+        { from: 'a', text: 'You’re on! Dropping the card now.' },
       ],
     },
     {
@@ -326,8 +326,8 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       meta: 'Same campus only · Up to 8 shared hobbies',
       previewLines: [
         { from: 'a', text: 'Matched on Late-night Coding & Coffee' },
-        { from: 'b', text: 'Best spot near campus after 8pm?' },
-        { from: 'a', text: 'Tea stall behind the central library!' },
+        { from: 'b', text: 'Best tea stall near campus after 8pm?' },
+        { from: 'a', text: 'Right behind the central library!' },
       ],
     },
     {
@@ -341,9 +341,9 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       icon: <MessageSquare className="w-5 h-5" />,
       meta: '100+ universities · Daily 24h auto-reset',
       previewLines: [
-        { from: 'a', text: 'Poll: Morning class or 2pm lab?' },
-        { from: 'b', text: '72% voted 2pm lab (no surprise).' },
-        { from: 'a', text: 'Who else is surviving finals week?' },
+        { from: 'a', text: 'Poll: 8am lecture or 2pm lab?' },
+        { from: 'b', text: '72% voted 2pm lab.' },
+        { from: 'a', text: 'How is finals week going for everyone?' },
       ],
     },
     {
@@ -357,9 +357,9 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       icon: <Users className="w-5 h-5" />,
       meta: 'Permanent DMs · Live online status',
       previewLines: [
-        { from: 'a', text: 'Same canteen table tomorrow at 1?' },
-        { from: 'b', text: 'Count me in — switching room to Aurora!' },
-        { from: 'a', text: 'Rematch in Tic-Tac-Toe first.' },
+        { from: 'a', text: 'Same canteen table tomorrow at 1pm?' },
+        { from: 'b', text: 'Deal! Switching this chat to Aurora theme.' },
+        { from: 'a', text: 'Tic-Tac-Toe rematch first?' },
       ],
     },
   ];
@@ -438,7 +438,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 </h1>
 
                 <p className="text-[15.5px] sm:text-[17px] text-[#c8d2e8] leading-[1.7] max-w-[560px] mb-7 ct-stage-swap ct-stagger-2">
-                  Meet verified students across Bangladesh, jump into 24-hour university forums, play live mini-games mid-chat, and build real friendships. Zero email, zero password — scan your Student ID and swipe right in.
+                  Meet verified students across Bangladesh, jump into 24-hour university forums, play live mini-games mid-chat, and build real friendships — zero email, zero password.
                 </p>
 
                 <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-3 mb-8 ct-stage-swap ct-stagger-3">
@@ -1222,25 +1222,25 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               {(() => {
                 const samplePolls = [
                   {
-                    q: 'Best late-night hangout fuel after a long semester day?',
-                    a: 'Tong chai & singara',
-                    b: 'Iced latte & brownie',
-                    baseA: 68,
-                    baseB: 32,
+                    q: 'What keeps you going during late-night study sessions?',
+                    a: 'Chai & singara from the stall',
+                    b: 'Iced latte & brownies',
+                    baseA: 72,
+                    baseB: 28,
                   },
                   {
-                    q: 'Which campus superpower would you pick first?',
+                    q: 'Pick one campus superpower for the semester:',
                     a: 'Never miss the campus bus',
-                    b: 'Always find a quiet library seat',
-                    baseA: 46,
-                    baseB: 54,
+                    b: 'Guaranteed quiet library seat',
+                    baseA: 48,
+                    baseB: 52,
                   },
                   {
                     q: 'Group project survival mode — be honest:',
-                    a: 'Do it all early by myself',
-                    b: 'Finish the slides at 2 AM',
-                    baseA: 59,
-                    baseB: 41,
+                    a: 'Finish it solo early',
+                    b: 'Make the slides at 2am',
+                    baseA: 57,
+                    baseB: 43,
                   },
                 ];
                 const poll = samplePolls[samplePollIdx % samplePolls.length];

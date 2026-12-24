@@ -1535,6 +1535,10 @@ const heartbeatTimer = setInterval(() => {
   }
 }, HEARTBEAT_INTERVAL_MS);
 
+wss.on('error', (err) => {
+  console.error('[ws] server error:', err);
+});
+
 wss.on('close', () => {
   clearInterval(heartbeatTimer);
   clearInterval(forumCleanupTimer);
@@ -1846,7 +1850,29 @@ async function start() {
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      plugins: [
+        {
+          name: 'disable-vite-hmr-ws-client',
+          enforce: 'post',
+          transform(code, id) {
+            if (
+              id.includes('vite/dist/client/client.mjs') ||
+              id.includes('vite/dist/client/bundledDevClient.mjs')
+            ) {
+              return code.replace(
+                /transport\.connect\(createHMRHandler\(handleMessage\)\);?/g,
+                '/* HMR WebSocket disabled in middleware mode */'
+              );
+            }
+            return null;
+          },
+        },
+      ],
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);

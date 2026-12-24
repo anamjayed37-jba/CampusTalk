@@ -1201,7 +1201,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
           University Forums
         </h1>
         <p className="text-sm sm:text-[15px] text-[#b3bfd8] mt-1 leading-relaxed">
-          Join anonymous group discussions for any university in Bangladesh. Forum messages and GIFs reset automatically every 24 hours.
+          Open anonymous campus discussions and live polls for 100+ universities — everything resets fresh every 24 hours.
         </p>
       </div>
 
@@ -1209,7 +1209,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
       <div className="p-4 rounded-2xl bg-[#54b8ff]/[0.08] border border-[#54b8ff]/25 flex items-start gap-3">
         <Clock className="w-5 h-5 text-[#54b8ff] shrink-0 mt-0.5" />
         <div className="text-sm text-[#d4ecff] leading-relaxed">
-          <strong>Daily fresh start:</strong> Only University Forum discussions reset every 24 hours. Your private Friends messages stay saved in this browser until you delete them or clear cookies.
+          <strong>Daily fresh start:</strong> Only University Forum discussions reset every 24 hours. Your private Friends messages stay saved until you delete them or clear cookies.
         </div>
       </div>
 

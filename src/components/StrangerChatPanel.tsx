@@ -309,8 +309,8 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
             </h2>
             <p className="text-sm text-[#a8b2ca] max-w-md leading-relaxed mb-2">
               {mode === 'global'
-                ? 'Start an anonymous 1-on-1 chat with a verified student across Bangladesh. Play Tic-Tac-Toe, RPS Duel, or write your own Truth, Dare & Trivia live!'
-                : 'Matches you strictly with students from your own university who share your chosen interest.'}
+                ? 'Meet a verified student from any university in Bangladesh — play Tic-Tac-Toe, RPS Duel, or drop your own Truth, Dare & Trivia.'
+                : 'Matches strictly with students from your own university who share your interests.'}
             </p>
             <p className="text-xs text-[#9ef3d5] mb-6 tabular-nums">
               {modeWaiting > 0
@@ -347,8 +347,8 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
             </h2>
             <p className="text-sm text-[#a8b2ca] max-w-sm mb-3 leading-relaxed">
               {mode === 'interest'
-                ? 'Waiting for another student from your university with matching interests. This keeps searching automatically until a pair is available.'
-                : 'Waiting for another verified student to join Stranger Chat. This keeps searching automatically until paired.'}
+                ? 'Waiting for another student from your university with matching interests.'
+                : 'Waiting for another verified student to jump into Stranger Chat.'}
             </p>
             <div className="text-xs text-[#b7a7ff] tabular-nums mb-6">
               {presence.waitingCount} waiting · {presence.onlineCount} online right now
