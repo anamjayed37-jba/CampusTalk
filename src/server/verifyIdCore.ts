@@ -287,7 +287,7 @@ export function cleanupVerifyCache(now = Date.now()) {
 
 export const sharedVerifyLimiter = new SlidingRateLimiter();
 let activeVerifyCount = 0;
-const MAX_VERIFY_CONCURRENCY = 20;
+const MAX_VERIFY_CONCURRENCY = 40;
 
 export function normalizeStudentId(rawId: string): string {
   return bengaliToLatinDigits(rawId)
@@ -591,7 +591,7 @@ export async function verifyStudentIdRequest(params: {
   const { imageBase64, mimeType, clientIp, apiKey, sessionSecret } = params;
   const resolvedApiKey = apiKey || getEnvVar('GEMINI_API_KEY');
 
-  if (!sharedVerifyLimiter.allow(`verify:${clientIp}`, 25, 10 * 60_000)) {
+  if (!sharedVerifyLimiter.allow(`verify:${clientIp}`, 500, 10 * 60_000)) {
     return {
       status: 429,
       body: {

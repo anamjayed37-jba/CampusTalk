@@ -61,7 +61,7 @@ export class ApiError extends Error {
 async function apiRequest<T>(
   path: string,
   options: RequestInit = {},
-  timeoutMs = 15_000
+  timeoutMs = 20_000
 ): Promise<T> {
   const headers = new Headers(options.headers);
   if (!headers.has('Content-Type') && options.body) {
@@ -128,7 +128,7 @@ export const api = {
     );
   },
   async getMe(): Promise<SessionResponse> {
-    const data = await apiRequest<SessionResponse>('/api/auth/me', {}, 6_000);
+    const data = await apiRequest<SessionResponse>('/api/auth/me', {}, 12_000);
     setSessionToken(data.sessionToken);
     return data;
   },

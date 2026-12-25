@@ -16,7 +16,12 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { db } from './firebase';
+import {
+  db,
+  isFirestoreQuotaError,
+  isFirestoreQuotaPaused,
+  tripFirestoreQuotaPause,
+} from './firebase';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { checkSlang } from '../shared/slangFilter';
 import type { LivePresence, PublicProfile, StrangerMessage, StrangerPartner, VoiceSignal } from '../types';
@@ -478,7 +483,7 @@ export class FirestoreRealtimeClient {
 
     const hbJitter = Math.floor(Math.random() * 2500);
     this.heartbeatTimer = window.setInterval(() => {
-      if (!this.active) return;
+      if (!this.active || isFirestoreQuotaPaused()) return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         this.goOffline();
         return;
@@ -681,6 +686,10 @@ export class FirestoreRealtimeClient {
         this.applyPresenceEntries(entries);
       },
       (err) => {
+        if (isFirestoreQuotaError(err)) {
+          tripFirestoreQuotaPause();
+          return;
+        }
         console.error('Firestore presence error (switching to HTTPS REST fallback):', err);
         if (typeof navigator !== 'undefined' && navigator.onLine === false) {
           this.goOffline();
@@ -796,7 +805,7 @@ export class FirestoreRealtimeClient {
   }
 
   private async writePresenceViaRest(keepalive = false) {
-    if (!this.active) return;
+    if (!this.active || isFirestoreQuotaPaused()) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       this.goOffline();
       return;
@@ -805,7 +814,7 @@ export class FirestoreRealtimeClient {
     const queueMode = this.currentQueueMode || 'none';
     const docPath = `projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/livePresence/${this.profile.uid}`;
     const controller = new AbortController();
-    const timer = keepalive ? null : window.setTimeout(() => controller.abort(), 5_000);
+    const timer = keepalive ? null : window.setTimeout(() => controller.abort(), 10_000);
     try {
       const resp = await fetch(`${FIRESTORE_REST_BASE}:commit?key=${encodeURIComponent(firebaseConfig.apiKey)}`, {
         method: 'POST',
@@ -839,14 +848,16 @@ export class FirestoreRealtimeClient {
           if (!Number.isNaN(serverMs)) this.calibrateServerClock(serverMs);
         }
         this.markOnline();
+      } else if (resp.status === 429) {
+        tripFirestoreQuotaPause();
       } else if (!keepalive) {
         this.consecutiveWriteFailures += 1;
-        if (this.consecutiveWriteFailures >= 2) this.goOffline();
+        if (this.consecutiveWriteFailures >= 3) this.goOffline();
       }
     } catch {
       if (!keepalive) {
         this.consecutiveWriteFailures += 1;
-        if (this.consecutiveWriteFailures >= 2) this.goOffline();
+        if (this.consecutiveWriteFailures >= 3) this.goOffline();
       }
     } finally {
       if (timer !== null) window.clearTimeout(timer);
@@ -854,13 +865,13 @@ export class FirestoreRealtimeClient {
   }
 
   private async fetchPresenceViaRest() {
-    if (!this.active) return;
+    if (!this.active || isFirestoreQuotaPaused()) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       this.goOffline();
       return;
     }
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 5_000);
+    const timer = window.setTimeout(() => controller.abort(), 10_000);
     try {
       const resp = await fetch(`${FIRESTORE_REST_BASE}:runQuery?key=${encodeURIComponent(firebaseConfig.apiKey)}`, {
         method: 'POST',
@@ -888,6 +899,10 @@ export class FirestoreRealtimeClient {
         }),
         signal: controller.signal,
       });
+      if (resp.status === 429) {
+        tripFirestoreQuotaPause();
+        return;
+      }
       if (!resp.ok) return;
       const rows = (await resp.json()) as Array<{
         readTime?: string;
@@ -923,14 +938,14 @@ export class FirestoreRealtimeClient {
       this.applyPresenceEntries(entries);
     } catch {
       this.consecutiveWriteFailures += 1;
-      if (this.consecutiveWriteFailures >= 2) this.goOffline();
+      if (this.consecutiveWriteFailures >= 3) this.goOffline();
     } finally {
       window.clearTimeout(timer);
     }
   }
 
   private async writePresence() {
-    if (!this.active) return;
+    if (!this.active || isFirestoreQuotaPaused()) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       this.goOffline();
       return;
@@ -947,7 +962,11 @@ export class FirestoreRealtimeClient {
         lastSeenAt: serverTimestamp(),
       });
       this.markOnline();
-    } catch {
+    } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        tripFirestoreQuotaPause();
+        return;
+      }
       // Immediately retry over plain HTTPS REST if SDK write stalls/fails
       void this.writePresenceViaRest();
     }
@@ -955,6 +974,10 @@ export class FirestoreRealtimeClient {
 
   async joinQueue(mode: RealtimeMode, interest: string) {
     if (!this.active) return;
+    if (isFirestoreQuotaPaused()) {
+      this.cb.onQueueLeft();
+      return;
+    }
     const myEpoch = ++this.queueEpoch;
     await this.leaveRoom('left', false);
     if (!this.active || this.queueEpoch !== myEpoch) return;
@@ -994,6 +1017,12 @@ export class FirestoreRealtimeClient {
     try {
       await setDoc(doc(db, 'liveQueues', this.profile.uid), myQueueDoc);
     } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        tripFirestoreQuotaPause();
+        this.stopQueueWatch();
+        this.cb.onQueueLeft();
+        return;
+      }
       console.error('Could not join Firestore queue:', err);
       return;
     }
@@ -1042,6 +1071,7 @@ export class FirestoreRealtimeClient {
   private async tryPair(myEpoch: number) {
     if (
       !this.active ||
+      isFirestoreQuotaPaused() ||
       !this.currentQueueMode ||
       this.queueEpoch !== myEpoch ||
       this.currentRoomId ||
@@ -1198,6 +1228,12 @@ export class FirestoreRealtimeClient {
         void this.enterRoom(roomId);
       }
     } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        tripFirestoreQuotaPause();
+        this.stopQueueWatch();
+        this.cb.onQueueLeft();
+        return;
+      }
       // Contention with another matcher is harmless; next poll retries cleanly
       console.debug('Queue pairing retry:', err);
     } finally {
@@ -1361,6 +1397,7 @@ export class FirestoreRealtimeClient {
       this.lastSentMutePayload = `${roomId}:${payload}`;
     }
     const trimmed = payload.slice(0, 12000);
+    if (isFirestoreQuotaPaused()) return;
     try {
       const ref = await addDoc(collection(db, `liveRooms/${roomId}/signals`), {
         senderUid: this.profile.uid,
@@ -1374,6 +1411,10 @@ export class FirestoreRealtimeClient {
         void deleteDoc(ref).catch(() => {});
       }
     } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        tripFirestoreQuotaPause();
+        return;
+      }
       console.error('Send voice signal error:', err);
     }
   }
@@ -1389,6 +1430,7 @@ export class FirestoreRealtimeClient {
       this.cb.onSlangBlocked(slang.reason || 'This message contains restricted language.');
       return;
     }
+    if (isFirestoreQuotaPaused()) return;
     this.lastMsgSentAt = now;
     try {
       await addDoc(collection(db, `liveRooms/${this.currentRoomId}/messages`), {
@@ -1398,6 +1440,10 @@ export class FirestoreRealtimeClient {
         createdAt: serverTimestamp(),
       });
     } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        tripFirestoreQuotaPause();
+        return;
+      }
       console.error('Send live message error:', err);
     }
   }

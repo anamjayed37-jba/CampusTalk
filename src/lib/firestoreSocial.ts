@@ -13,7 +13,13 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { db } from './firebase';
+import {
+  db,
+  isFirestoreQuotaError,
+  isFirestoreQuotaPaused,
+  QUOTA_PAUSED_USER_MESSAGE,
+  tripFirestoreQuotaPause,
+} from './firebase';
 import { checkSlang } from '../shared/slangFilter';
 import { clearLocalDmMessages } from './browserStore';
 import type {
@@ -50,6 +56,13 @@ export function subscribeLiveSocial(
   let incomingRequests: FriendRequest[] = [];
   let outgoingRequests: FriendRequest[] = [];
 
+  const handleErr = (err: unknown) => {
+    if (isFirestoreQuotaError(err)) {
+      tripFirestoreQuotaPause();
+    }
+    onError?.(err);
+  };
+
   const emit = () => {
     onUpdate({
       friends: [...friends].sort((a, b) => a.nickname.localeCompare(b.nickname)),
@@ -75,7 +88,7 @@ export function subscribeLiveSocial(
       });
       emit();
     },
-    (err) => onError?.(err)
+    (err) => handleErr(err)
   );
 
   const unsubBlocked = onSnapshot(
@@ -91,7 +104,7 @@ export function subscribeLiveSocial(
       });
       emit();
     },
-    (err) => onError?.(err)
+    (err) => handleErr(err)
   );
 
   const unsubIncoming = onSnapshot(
@@ -122,7 +135,7 @@ export function subscribeLiveSocial(
         .filter((r) => Boolean(r.fromUid));
       emit();
     },
-    (err) => onError?.(err)
+    (err) => handleErr(err)
   );
 
   const unsubOutgoing = onSnapshot(
@@ -153,7 +166,7 @@ export function subscribeLiveSocial(
         .filter((r) => Boolean(r.toUid));
       emit();
     },
-    (err) => onError?.(err)
+    (err) => handleErr(err)
   );
 
   return () => {
@@ -315,7 +328,12 @@ export function subscribeLiveDmMessages(
         });
       onMessages(list);
     },
-    (err) => onError?.(err)
+    (err) => {
+      if (isFirestoreQuotaError(err)) {
+        tripFirestoreQuotaPause();
+      }
+      onError?.(err);
+    }
   );
 }
 
@@ -363,7 +381,19 @@ export async function sendLiveDmMessage(params: {
     payload.mediaMime = mediaMime;
   }
 
-  const ref = await addDoc(collection(db, 'liveDmRooms', params.roomId, 'messages'), payload);
+  if (isFirestoreQuotaPaused()) {
+    throw new Error(QUOTA_PAUSED_USER_MESSAGE);
+  }
+  let ref;
+  try {
+    ref = await addDoc(collection(db, 'liveDmRooms', params.roomId, 'messages'), payload);
+  } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      tripFirestoreQuotaPause();
+      throw new Error(QUOTA_PAUSED_USER_MESSAGE);
+    }
+    throw err;
+  }
   return {
     id: ref.id,
     senderUid: params.senderUid,

@@ -51,8 +51,8 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const MAX_WS_PAYLOAD_BYTES = 16 * 1024;
-const MAX_TOTAL_WS_CLIENTS = 10_000;
-const MAX_WS_PER_IP = 80;
+const MAX_TOTAL_WS_CLIENTS = 50_000;
+const MAX_WS_PER_IP = 1_000;
 const PRESENCE_BROADCAST_INTERVAL_MS = 450;
 const HEARTBEAT_INTERVAL_MS = 30_000;
 const SKIP_COOLDOWN_MS = 12_000;
@@ -248,7 +248,7 @@ app.get('/api/health', (_req, res) => {
 
 app.get('/api/presence', (req, res) => {
   const ip = getClientIp(req);
-  if (!generalReadLimiter.allow(`presence:${ip}`, 120, 60_000)) {
+  if (!generalReadLimiter.allow(`presence:${ip}`, 1_500, 60_000)) {
     return res.status(429).json({ error: 'Too many requests. Please slow down.' });
   }
   res.json(getPresenceSnapshot());
@@ -276,7 +276,7 @@ app.post('/api/auth/enter', async (req, res) => {
     return res.status(403).json({ error: 'Cross-origin request rejected.' });
   }
   const ip = getClientIp(req);
-  if (!authRateLimiter.allow(`enter:${ip}`, 30, 10 * 60_000)) {
+  if (!authRateLimiter.allow(`enter:${ip}`, 600, 10 * 60_000)) {
     return res.status(429).json({ error: 'Too many requests. Please wait a moment and try again.' });
   }
 
@@ -1904,6 +1904,9 @@ async function start() {
     });
   }
 
+  // Prevent premature 502 drops behind Cloudflare, Cloud Run, and mobile carrier proxies
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`CampusTalk server listening on http://localhost:${PORT}`);
   });

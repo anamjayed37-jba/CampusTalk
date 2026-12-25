@@ -32,6 +32,11 @@ import {
   unfriendLiveUser,
   unblockLiveUser,
 } from '../lib/firestoreSocial';
+import {
+  QUOTA_PAUSED_USER_MESSAGE,
+  resetFirestoreQuotaPause,
+  subscribeQuotaPause,
+} from '../lib/firebase';
 import type {
   AppSection,
   BlockedEntry,
@@ -102,7 +107,10 @@ export const AppShell: React.FC<AppShellProps> = ({
   // Works identically across all Wi-Fi networks, cellular ISPs, browsers, and Messenger/WhatsApp WebViews.
   const rtRef = useRef<FirestoreRealtimeClient | null>(null);
   const [wsConnected, setWsConnected] = useState(true);
+  const [quotaPaused, setQuotaPaused] = useState(false);
   const [actionError, setActionError] = useState('');
+
+  useEffect(() => subscribeQuotaPause(setQuotaPaused), []);
   const [presence, setPresence] = useState<LivePresence>({
     onlineCount: 1,
     waitingCount: 0,
@@ -691,6 +699,26 @@ export const AppShell: React.FC<AppShellProps> = ({
           }
         }}
       >
+        {quotaPaused && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mb-4 ct-popup-fade rounded-2xl border border-[#ffd27a]/45 bg-[#2a1f10]/95 px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 text-xs text-[#ffe7b8] shadow-xl"
+          >
+            <span className="flex-1 min-w-[200px] leading-relaxed">{QUOTA_PAUSED_USER_MESSAGE}</span>
+            <button
+              type="button"
+              onClick={() => {
+                resetFirestoreQuotaPause();
+                window.location.reload();
+              }}
+              className="px-3 py-1.5 rounded-lg bg-[#ffd27a]/20 border border-[#ffd27a]/45 text-white font-bold hover:bg-[#ffd27a]/35 transition-colors cursor-pointer shrink-0"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
         {section !== 'voice' && matchMode === 'voice' && partner && (
           <div className="mb-4 ct-popup-fade rounded-2xl border border-[#6ee7c2]/45 bg-[#0c1a2e]/95 px-4 py-3 flex flex-wrap items-center justify-between gap-2 shadow-xl">
             <button

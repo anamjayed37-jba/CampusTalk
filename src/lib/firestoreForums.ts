@@ -11,7 +11,13 @@ import {
   serverTimestamp,
   setDoc,
 } from 'firebase/firestore';
-import { db } from './firebase';
+import {
+  db,
+  isFirestoreQuotaError,
+  isFirestoreQuotaPaused,
+  QUOTA_PAUSED_USER_MESSAGE,
+  tripFirestoreQuotaPause,
+} from './firebase';
 import { checkSlang } from '../shared/slangFilter';
 import type { ForumMessage } from '../types';
 
@@ -136,6 +142,9 @@ export function subscribeGlobalForumMessages(
       onMessages(list);
     },
     (err) => {
+      if (isFirestoreQuotaError(err)) {
+        tripFirestoreQuotaPause();
+      }
       onError?.(err);
     }
   );
@@ -193,7 +202,19 @@ export async function postGlobalForumMessage(params: {
     docData.mediaMime = validatedMediaMime;
   }
 
-  const ref = await addDoc(collection(db, 'liveForums', params.slug, 'messages'), docData);
+  if (isFirestoreQuotaPaused()) {
+    throw new Error(QUOTA_PAUSED_USER_MESSAGE);
+  }
+  let ref;
+  try {
+    ref = await addDoc(collection(db, 'liveForums', params.slug, 'messages'), docData);
+  } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      tripFirestoreQuotaPause();
+      throw new Error(QUOTA_PAUSED_USER_MESSAGE);
+    }
+    throw err;
+  }
   return {
     id: ref.id,
     universitySlug: params.slug,
@@ -215,13 +236,25 @@ export async function fetchGlobalForumRecentCount(slug: string): Promise<{
   count: number;
   lastActivityAt: number;
 }> {
+  if (isFirestoreQuotaPaused()) {
+    return { count: 0, lastActivityAt: 0 };
+  }
   const cutoff = Date.now() - FIRESTORE_FORUM_TTL_MS;
   const q = query(
     collection(db, 'liveForums', slug, 'messages'),
     orderBy('createdAtMs', 'desc'),
     limit(25)
   );
-  const snap = await getDocs(q);
+  let snap;
+  try {
+    snap = await getDocs(q);
+  } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      tripFirestoreQuotaPause();
+      return { count: 0, lastActivityAt: 0 };
+    }
+    throw err;
+  }
   let count = 0;
   let lastActivityAt = 0;
   snap.docs.forEach((d) => {
