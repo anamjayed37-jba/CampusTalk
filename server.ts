@@ -164,7 +164,7 @@ app.set('trust proxy', 1);
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('Permissions-Policy', 'camera=(self), microphone=()');
+  res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self)');
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   if (req.path.startsWith('/api/') && !req.path.startsWith('/api/media/')) {
@@ -1835,6 +1835,13 @@ wss.on('connection', (ws, req) => {
       schedulePresenceBroadcast();
     }
   });
+});
+
+// Explicit Google Search Console verification route (mirrors public/google68fa379b7fb8744a.html)
+app.get('/google68fa379b7fb8744a.html', (_req, res) => {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.send('google-site-verification: google68fa379b7fb8744a.html');
 });
 
 // ---------------------------------------------------------------------------
