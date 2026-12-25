@@ -20,15 +20,47 @@ export const FORUM_BAN_DURATION_MS = 60 * 60 * 1000; // 1 hour forum-specific ba
 const INTERNAL_REPORT_DELETE_THRESHOLD = 5;
 export const MAX_FORUM_GIF_FIRESTORE_BYTES = 650 * 1024; // 650 KB binary -> fits comfortably inside Firestore 1 MiB doc limit
 
-function isValidGifDataUrl(dataUrl: string): boolean {
-  if (!/^data:image\/gif;base64,[A-Za-z0-9+/=]+$/.test(dataUrl)) return false;
-  if (dataUrl.length < 24 || dataUrl.length > 920_000) return false;
+type AllowedForumMediaMime = 'image/gif' | 'image/webp' | 'image/png' | 'image/jpeg';
+
+function detectForumMediaMime(dataUrl: string): AllowedForumMediaMime | null {
+  const m = dataUrl.match(/^data:(image\/(?:gif|webp|png|jpeg));base64,([A-Za-z0-9+/=]+)$/);
+  if (!m) return null;
+  if (dataUrl.length < 24 || dataUrl.length > 920_000) return null;
+  const declared = m[1] as AllowedForumMediaMime;
+  const b64 = m[2];
   try {
-    const b64 = dataUrl.split(',')[1];
-    const head = atob(b64.slice(0, 12));
-    return head.startsWith('GIF87a') || head.startsWith('GIF89a');
+    const head = atob(b64.slice(0, 24));
+    if (declared === 'image/gif' && (head.startsWith('GIF87a') || head.startsWith('GIF89a'))) {
+      return 'image/gif';
+    }
+    if (
+      declared === 'image/webp' &&
+      head.length >= 12 &&
+      head.slice(0, 4) === 'RIFF' &&
+      head.slice(8, 12) === 'WEBP'
+    ) {
+      return 'image/webp';
+    }
+    if (
+      declared === 'image/png' &&
+      head.length >= 4 &&
+      head.charCodeAt(0) === 0x89 &&
+      head.slice(1, 4) === 'PNG'
+    ) {
+      return 'image/png';
+    }
+    if (
+      declared === 'image/jpeg' &&
+      head.length >= 3 &&
+      head.charCodeAt(0) === 0xff &&
+      head.charCodeAt(1) === 0xd8 &&
+      head.charCodeAt(2) === 0xff
+    ) {
+      return 'image/jpeg';
+    }
+    return null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -63,8 +95,17 @@ function mapDocToForumMessage(
     senderLabel: String(data.senderLabel || 'Anon'),
     isAnonymousAlias: Boolean(data.isAnonymousAlias),
     text: String(data.text || ''),
-    ...(typeof data.mediaUrl === 'string' && data.mediaUrl.startsWith('data:image/gif;base64,')
-      ? { mediaUrl: data.mediaUrl, mediaMime: 'image/gif' }
+    ...(typeof data.mediaUrl === 'string' &&
+    /^data:image\/(?:gif|webp|png|jpeg);base64,/.test(data.mediaUrl)
+      ? {
+          mediaUrl: data.mediaUrl,
+          mediaMime:
+            data.mediaMime === 'image/webp' ||
+            data.mediaMime === 'image/png' ||
+            data.mediaMime === 'image/jpeg'
+              ? data.mediaMime
+              : 'image/gif',
+        }
       : {}),
     createdAt: createdAtMs,
     expiresAt: expiresAtMs,
@@ -112,7 +153,7 @@ export async function postGlobalForumMessage(params: {
   const cleanMedia = params.mediaBase64 ? params.mediaBase64.replace(/\s+/g, '') : '';
 
   if (!cleanText && !cleanMedia) {
-    throw new Error('Write a message, emoji, or attach a GIF.');
+    throw new Error('Write a message, emoji, GIF, or sticker.');
   }
   if (cleanText) {
     const slang = checkSlang(cleanText);
@@ -120,20 +161,16 @@ export async function postGlobalForumMessage(params: {
       throw new Error(slang.reason || 'This message contains restricted language.');
     }
   }
+  let validatedMediaMime: AllowedForumMediaMime | undefined;
   if (cleanMedia) {
-    if (!cleanMedia.startsWith('data:image/gif;base64,')) {
-      throw new Error(
-        'Only GIF files can be uploaded in University Forums. Images (PNG, JPG, WebP) are not allowed.'
-      );
-    }
     if (cleanMedia.length > 920_000) {
-      throw new Error('GIF must be under 650 KB for fast global sharing.');
+      throw new Error('GIF or sticker must be under 650 KB for fast global sharing.');
     }
-    if (!isValidGifDataUrl(cleanMedia)) {
-      throw new Error(
-        'Only real GIF files can be uploaded in University Forums. Images (PNG, JPG, WebP) are not allowed.'
-      );
+    const detected = detectForumMediaMime(cleanMedia);
+    if (!detected) {
+      throw new Error('Only GIF, WebP, PNG, and JPG stickers are supported in University Forums.');
     }
+    validatedMediaMime = detected;
   }
 
   const now = Date.now();
@@ -151,9 +188,9 @@ export async function postGlobalForumMessage(params: {
     expiresAtMs,
     createdAt: serverTimestamp(),
   };
-  if (cleanMedia) {
+  if (cleanMedia && validatedMediaMime) {
     docData.mediaUrl = cleanMedia;
-    docData.mediaMime = 'image/gif';
+    docData.mediaMime = validatedMediaMime;
   }
 
   const ref = await addDoc(collection(db, 'liveForums', params.slug, 'messages'), docData);
@@ -164,7 +201,7 @@ export async function postGlobalForumMessage(params: {
     senderLabel,
     isAnonymousAlias: params.hideNickname,
     text: cleanText,
-    ...(cleanMedia ? { mediaUrl: cleanMedia, mediaMime: 'image/gif' } : {}),
+    ...(cleanMedia && validatedMediaMime ? { mediaUrl: cleanMedia, mediaMime: validatedMediaMime } : {}),
     createdAt: now,
     expiresAt: expiresAtMs,
   };

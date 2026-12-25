@@ -220,7 +220,7 @@
     },
     "LiveForumMessage": {
       "title": "Global 24-Hour University Forum Message",
-      "description": "Anonymous university forum message (text, emoji, or GIF-only) visible across all networks and auto-expired after 24 hours.",
+      "description": "Anonymous university forum message (text, emoji, GIF, or keyboard sticker) visible across all networks and auto-expired after 24 hours.",
       "type": "object",
       "properties": {
         "universitySlug": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -229,7 +229,7 @@
         "isAnonymousAlias": { "type": "boolean" },
         "text": { "type": "string", "maxLength": 800 },
         "mediaUrl": { "type": "string", "maxLength": 920000 },
-        "mediaMime": { "type": "string", "enum": ["image/gif"] },
+        "mediaMime": { "type": "string", "enum": ["image/gif", "image/webp", "image/png", "image/jpeg"] },
         "createdAtMs": { "type": "integer" },
         "expiresAtMs": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" }
@@ -378,7 +378,7 @@
     },
     "/liveForums/{slug}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/LiveForumMessage" },
-      "description": "24-hour anonymous university forum messages (text, emojis, GIF-only)."
+      "description": "24-hour anonymous university forum messages (text, emojis, GIFs, and keyboard stickers)."
     },
     "/liveForums/{slug}/messages/{messageId}/reports/{reporterUid}": {
       "schema": { "$ref": "#/entities/LiveForumMessageReport" },

@@ -479,12 +479,17 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 onMouseEnter={() => setHeroPaused(true)}
                 onMouseLeave={() => setHeroPaused(false)}
               >
-                <div
-                  role="region"
-                  aria-roledescription="carousel"
-                  aria-label="Featured Bangladesh university campuses"
-                  className="ct-hero-showcase-clip relative w-full aspect-[4/3] sm:aspect-[16/10] rounded-[24px] overflow-hidden bg-[#070d1d] isolate shadow-[0_28px_70px_rgba(0,0,0,0.5)]"
-                >
+                <div className="relative ct-depth-float-slow">
+                  <div
+                    aria-hidden="true"
+                    className="hidden sm:block absolute -inset-x-2 inset-y-2.5 translate-y-2 rounded-[28px] bg-gradient-to-br from-[#9278ff]/22 via-[#54b8ff]/12 to-[#6ee7c2]/16 border border-white/10 pointer-events-none"
+                  />
+                  <div
+                    role="region"
+                    aria-roledescription="carousel"
+                    aria-label="Featured Bangladesh university campuses"
+                    className="ct-hero-showcase-clip relative w-full aspect-[4/3] sm:aspect-[16/10] rounded-[24px] overflow-hidden bg-[#070d1d] isolate shadow-[0_32px_80px_rgba(0,0,0,0.58)]"
+                  >
                   {/* Crossfading full-bleed campus layers */}
                   {heroSlides.map((uni, idx) => {
                     const isActive = idx === heroIndex;
@@ -584,10 +589,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   </div>
 
                   {/* Crisp inset border ring rendered ABOVE slides so zero subpixel image edge bleeds */}
-                  <div
-                    aria-hidden="true"
-                    className="absolute inset-0 z-40 rounded-[24px] ring-1 ring-inset ring-white/15 pointer-events-none"
-                  />
+                    <div
+                      aria-hidden="true"
+                      className="absolute inset-0 z-40 rounded-[24px] ring-1 ring-inset ring-white/15 pointer-events-none"
+                    />
+                  </div>
                 </div>
 
                 {/* Minimal Auto-Showcase Footer Row */}
@@ -714,7 +720,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                     aria-hidden="true"
                     className="absolute -inset-4 rounded-[36px] ct-glow-cyan opacity-45 pointer-events-none"
                   />
-                  <div className="relative rounded-[28px] bg-white border border-[#e3e8f6] shadow-[0_24px_60px_rgba(20,28,68,0.1)] p-3 sm:p-4 overflow-hidden">
+                  <div className="ct-depth-light ct-depth-float-alt relative rounded-[28px] bg-white border border-[#e3e8f6] p-3 sm:p-4 overflow-hidden">
                     <img
                       src={campusConnectImg}
                       alt="University students connecting via CampusTalk"
@@ -729,7 +735,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 
             {/* Interactive Swipeable Mode Explorer */}
             <Reveal>
-              <div className="rounded-[30px] bg-white border border-[#e2e7f4] shadow-[0_22px_58px_rgba(18,28,68,0.09)] overflow-hidden">
+              <div className="ct-depth-light rounded-[30px] bg-white border border-[#e2e7f4] overflow-hidden">
                 {/* Segmented Tab Bar */}
                 <div className="p-2.5 sm:p-3 border-b border-[#ebeff9] bg-[#f7f9ff] flex items-center justify-between gap-3">
                   <div className="flex gap-1.5 overflow-x-auto ct-rail">
@@ -808,7 +814,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   </div>
 
                   {/* Interactive Chat Preview Card */}
-                  <div className="rounded-3xl bg-[#0c1429] border border-[#1d2846] p-5 sm:p-6 shadow-xl space-y-3">
+                  <div className="ct-depth-card ct-depth-float rounded-3xl bg-[#0c1429] border border-[#1d2846] p-5 sm:p-6 space-y-3">
                     <div className="flex items-center justify-between text-xs text-[#9fb0d4] pb-3 border-b border-white/10">
                       <span className="font-bold text-white">{activeStory.title}</span>
                       <span>Live preview</span>
@@ -916,7 +922,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   <button
                     key={uni.slug}
                     onClick={() => setActiveUni(uni)}
-                    className="group relative min-w-[270px] max-w-[270px] h-[340px] rounded-[24px] overflow-hidden border border-white/15 bg-[#1a2744] snap-start text-left cursor-pointer shrink-0 transition-transform duration-300 hover:-translate-y-2"
+                    className="ct-depth-card group relative min-w-[270px] max-w-[270px] h-[340px] rounded-[24px] overflow-hidden border border-white/15 bg-[#1a2744] snap-start text-left cursor-pointer shrink-0"
                   >
                     {showPhoto ? (
                       <img
@@ -977,7 +983,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
         {/* Band 4: Crisp White Contrast Feature Panel with Live Scan Animation */}
         <section className="ct-defer max-w-[1240px] mx-auto px-4 sm:px-7 py-16 sm:py-24">
           <Reveal>
-            <div className="relative rounded-[32px] bg-white text-[#0e152b] p-6 sm:p-10 lg:p-14 shadow-[0_32px_90px_rgba(0,0,0,0.4)] overflow-hidden">
+            <div className="ct-depth-section relative rounded-[32px] bg-white text-[#0e152b] p-6 sm:p-10 lg:p-14 overflow-hidden">
               <div
                 aria-hidden="true"
                 className="absolute -top-24 -right-24 w-80 h-80 rounded-full ct-glow-violet opacity-40 pointer-events-none"
@@ -1046,7 +1052,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 
                 {/* Bespoke Student ID Illustration with Live Animated Scanner Sweep */}
                 <div className="flex flex-col items-center">
-                  <div className="relative w-full max-w-md rounded-[26px] bg-[#f8f9ff] border border-[#e3e8f6] p-4 sm:p-5 overflow-hidden">
+                  <div className="ct-depth-card-light ct-depth-float-slow relative w-full max-w-md rounded-[26px] bg-[#f8f9ff] border border-[#e3e8f6] p-4 sm:p-5 overflow-hidden">
                     <img
                       src={studentIdImg}
                       alt="Scanning a student ID card with a smartphone"
@@ -1081,7 +1087,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           <div className="max-w-[1240px] mx-auto px-5 sm:px-7 space-y-16">
             <div className="grid grid-cols-1 lg:grid-cols-[0.95fr_1.05fr] gap-10 lg:gap-14 items-center">
               <Reveal variant="left" className="order-2 lg:order-1">
-                <div className="relative rounded-[28px] overflow-hidden border border-white/12 bg-[#090f1f] shadow-[0_26px_70px_rgba(0,0,0,0.45)]">
+                <div className="ct-depth-card ct-depth-float-alt relative rounded-[28px] overflow-hidden border border-white/12 bg-[#090f1f]">
                   <img
                     src={campusCommunityImg}
                     alt="Connected Bangladesh university student communities"
@@ -1141,7 +1147,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 
             {/* Interactive Spotlight Showcase: Built-in Games & Vibes (Swipe rail on mobile!) */}
             <Reveal delayMs={80}>
-              <div className="rounded-[28px] border border-white/12 bg-gradient-to-br from-[#121c38]/92 via-[#0e162c]/95 to-[#171738]/92 p-6 sm:p-8">
+              <div className="ct-depth-section rounded-[28px] border border-white/12 bg-gradient-to-br from-[#121c38]/92 via-[#0e162c]/95 to-[#171738]/92 p-6 sm:p-8">
                 <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-6">
                   <div>
                     <p className="inline-flex items-center gap-2 text-xs font-bold text-[#6ee7c2] uppercase tracking-wider mb-2">
@@ -1202,7 +1208,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                     <div
                       key={feat.title}
                       onMouseMove={handleSpotlightMove}
-                      className="ct-spotlight-card min-w-[260px] sm:min-w-0 snap-start rounded-2xl border border-white/10 bg-white/[0.03] hover:border-[#b7a7ff]/45 hover:-translate-y-1 p-5 flex flex-col gap-2.5"
+                      className="ct-spotlight-card ct-depth-card min-w-[260px] sm:min-w-0 snap-start rounded-2xl border border-white/10 bg-white/[0.03] hover:border-[#b7a7ff]/45 p-5 flex flex-col gap-2.5"
                     >
                       <div className={`w-10 h-10 rounded-xl border flex items-center justify-center ${feat.accent}`}>
                         {feat.icon}
@@ -1252,7 +1258,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 const pctB = 100 - pctA;
 
                 return (
-                  <div className="rounded-[28px] border border-[#54b8ff]/25 bg-gradient-to-br from-[#0f1f3d]/95 via-[#111c39]/95 to-[#1b173c]/95 p-6 sm:p-8 grid grid-cols-1 lg:grid-cols-[0.95fr_1.05fr] gap-7 items-center">
+                  <div className="ct-depth-section rounded-[28px] border border-[#54b8ff]/25 bg-gradient-to-br from-[#0f1f3d]/95 via-[#111c39]/95 to-[#1b173c]/95 p-6 sm:p-8 grid grid-cols-1 lg:grid-cols-[0.95fr_1.05fr] gap-7 items-center">
                     <div className="space-y-3">
                       <p className="inline-flex items-center gap-2 text-xs font-bold text-[#7dd3fc]">
                         <BarChart3 className="w-3.5 h-3.5" />
@@ -1276,7 +1282,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 
                     <div
                       key={samplePollIdx}
-                      className="ct-popup-fade rounded-2xl border border-white/12 bg-[#0a1226]/90 p-5 space-y-3 shadow-xl"
+                      className="ct-popup-fade ct-depth-card ct-depth-float rounded-2xl border border-white/12 bg-[#0a1226]/90 p-5 space-y-3"
                     >
                       <div className="flex items-center justify-between text-xs text-[#9ad9ff] font-bold">
                         <span>Forum Poll</span>
@@ -1365,10 +1371,12 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   desc: 'Automatic English profanity filtering keeps chats, polls, and nicknames clean. Block or leave any conversation in one tap.',
                   tint: 'text-[#6ee7c2] bg-[#6ee7c2]/14 border-[#6ee7c2]/30',
                 },
-              ].map((card) => (
+              ].map((card, i) => (
                 <div
                   key={card.title}
-                  className="rounded-3xl border border-white/12 bg-white/[0.035] p-6 space-y-3"
+                  className={`ct-depth-card ${
+                    i % 2 === 1 ? 'ct-depth-float-alt' : 'ct-depth-float'
+                  } rounded-3xl border border-white/12 bg-white/[0.035] p-6 space-y-3`}
                 >
                   <div className={`w-11 h-11 rounded-2xl border flex items-center justify-center ${card.tint}`}>
                     {card.icon}
@@ -1452,7 +1460,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
         {/* Band 6: Crisp White Final Call to Action (Anonymous Vibe Preserved) */}
         <section className="ct-defer max-w-[1240px] mx-auto px-4 sm:px-7 py-12 sm:py-20">
           <Reveal>
-            <div className="relative rounded-[32px] p-8 sm:p-12 bg-white text-[#0e152b] shadow-[0_30px_80px_rgba(0,0,0,0.38)] overflow-hidden flex flex-col md:flex-row md:items-center justify-between gap-7">
+            <div className="ct-depth-section relative rounded-[32px] p-8 sm:p-12 bg-white text-[#0e152b] overflow-hidden flex flex-col md:flex-row md:items-center justify-between gap-7">
               <div
                 aria-hidden="true"
                 className="absolute right-0 top-0 bottom-0 w-1/2 bg-gradient-to-l from-[#f0edff] via-[#f6f8ff]/60 to-transparent pointer-events-none"

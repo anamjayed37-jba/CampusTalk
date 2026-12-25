@@ -455,49 +455,63 @@ export async function compressImageForScan(file: Blob | File | string): Promise<
 }
 
 /**
- * Helper to read a GIF or sticker from mobile gallery/downloads.
- * When gifOnly is true (University Forums), strictly accepts only GIF87a/GIF89a files under 2 MB.
+ * Helper to read a GIF or sticker from device files or mobile keyboard input (Gboard, Samsung, iOS).
+ * Supports GIF, WebP, PNG, and JPEG; automatically compresses static stickers when maxBytes is provided.
  */
 export async function prepareStickerMedia(
-  file: File,
-  options?: { gifOnly?: boolean }
+  file: File | Blob,
+  options?: { gifOnly?: boolean; maxBytes?: number }
 ): Promise<string> {
   const gifOnly = Boolean(options?.gifOnly);
-  const MAX_BYTES = gifOnly ? 650 * 1024 : 2 * 1024 * 1024;
-  const lowerName = (file.name || '').toLowerCase();
-  const isGifType = file.type === 'image/gif' || lowerName.endsWith('.gif');
+  const MAX_BYTES = options?.maxBytes ?? (gifOnly ? 650 * 1024 : 2 * 1024 * 1024);
+  const lowerName = 'name' in file && typeof file.name === 'string' ? file.name.toLowerCase() : '';
+  const mime = (file.type || '').toLowerCase();
+  const isGifType = mime === 'image/gif' || lowerName.endsWith('.gif');
+  const isWebpType = mime === 'image/webp' || lowerName.endsWith('.webp');
 
   if (gifOnly && !isGifType) {
     throw new Error('Only GIF files can be uploaded here. Images (JPG, PNG, WebP) are not allowed.');
   }
 
-  const isAnimatedFormat = isGifType || (!gifOnly && file.type === 'image/webp');
+  const headBytes = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+  const isRealGif =
+    headBytes.length >= 6 &&
+    String.fromCharCode(...headBytes.slice(0, 6)).match(/^GIF8[79]a$/) !== null;
+  const isRealWebp =
+    headBytes.length >= 12 &&
+    String.fromCharCode(...headBytes.slice(0, 4)) === 'RIFF' &&
+    String.fromCharCode(...headBytes.slice(8, 12)) === 'WEBP';
 
-  if (isAnimatedFormat) {
-    if (file.size > MAX_BYTES) {
-      throw new Error(
-        gifOnly
-          ? 'This GIF is over 650 KB. Please choose a smaller GIF for global sharing.'
-          : 'This GIF or sticker is over 2 MB. Please choose a smaller GIF or sticker.'
-      );
-    }
-    // Check actual magic bytes on GIFs so renamed images are rejected immediately
-    if (gifOnly) {
-      const headBytes = new Uint8Array(await file.slice(0, 6).arrayBuffer());
-      const sig = String.fromCharCode(...headBytes);
-      if (sig !== 'GIF87a' && sig !== 'GIF89a') {
-        throw new Error('Only real GIF files can be uploaded here. Images (JPG, PNG, WebP) are not allowed.');
-      }
-    }
-    return new Promise((resolve, reject) => {
+  if (gifOnly && !isRealGif) {
+    throw new Error('Only real GIF files can be uploaded here. Images (JPG, PNG, WebP) are not allowed.');
+  }
+
+  const readAsDataUrl = (blob: Blob) =>
+    new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () =>
         typeof reader.result === 'string'
           ? resolve(reader.result)
-          : reject(new Error('Could not read GIF/sticker.'));
-      reader.onerror = () => reject(new Error('Could not read GIF/sticker.'));
-      reader.readAsDataURL(file);
+          : reject(new Error('Could not read GIF or sticker.'));
+      reader.onerror = () => reject(new Error('Could not read GIF or sticker.'));
+      reader.readAsDataURL(blob);
     });
+
+  if (isRealGif || (isGifType && gifOnly)) {
+    if (file.size > MAX_BYTES) {
+      throw new Error(
+        `This GIF is over ${Math.round(MAX_BYTES / 1024)} KB. Please choose a smaller GIF.`
+      );
+    }
+    return readAsDataUrl(file);
+  }
+
+  if (isRealWebp && file.size <= MAX_BYTES) {
+    return readAsDataUrl(file);
+  }
+
+  if (!isRealWebp && !isWebpType && mime && !['image/png', 'image/jpeg', 'image/jpg', 'image/heic', 'image/heif', 'image/bmp', 'image/avif'].includes(mime)) {
+    throw new Error('Only GIF, WebP, PNG, and JPG stickers are supported.');
   }
 
   const url = URL.createObjectURL(file);
@@ -505,28 +519,59 @@ export async function prepareStickerMedia(
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const el = new Image();
       el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('Could not read image sticker.'));
+      el.onerror = () => reject(new Error('Could not read sticker image.'));
       el.src = url;
     });
-    const maxDim = 640;
-    let w = img.naturalWidth || img.width;
-    let h = img.naturalHeight || img.height;
-    if (w > maxDim || h > maxDim) {
-      if (w >= h) {
-        h = Math.round((h * maxDim) / w);
-        w = maxDim;
-      } else {
-        w = Math.round((w * maxDim) / h);
-        h = maxDim;
+
+    const maxDataUrlLen = Math.floor((MAX_BYTES * 4) / 3) + 64;
+    const dimSteps = [640, 480, 360, 280];
+    const preferPng = mime === 'image/png' || isRealWebp;
+
+    const render = (maxDim: number, outMime: string, quality: number): string => {
+      let w = img.naturalWidth || img.width;
+      let h = img.naturalHeight || img.height;
+      if (w > maxDim || h > maxDim) {
+        if (w >= h) {
+          h = Math.max(1, Math.round((h * maxDim) / w));
+          w = maxDim;
+        } else {
+          w = Math.max(1, Math.round((w * maxDim) / h));
+          h = maxDim;
+        }
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Canvas unavailable');
+      ctx.drawImage(img, 0, 0, w, h);
+      return canvas.toDataURL(outMime, quality);
+    };
+
+    for (const dim of dimSteps) {
+      if (preferPng) {
+        const webpUrl = render(dim, 'image/webp', 0.82);
+        if (webpUrl.startsWith('data:image/webp;base64,') && webpUrl.length <= maxDataUrlLen) {
+          return webpUrl;
+        }
+        const pngUrl = render(dim, 'image/png', 0.9);
+        if (pngUrl.length <= maxDataUrlLen) {
+          return pngUrl;
+        }
+      }
+      const jpegUrl = render(dim, 'image/jpeg', 0.82);
+      if (jpegUrl.length <= maxDataUrlLen) {
+        return jpegUrl;
+      }
+      const jpegSmaller = render(dim, 'image/jpeg', 0.68);
+      if (jpegSmaller.length <= maxDataUrlLen) {
+        return jpegSmaller;
       }
     }
-    const canvas = document.createElement('canvas');
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Canvas unavailable');
-    ctx.drawImage(img, 0, 0, w, h);
-    return canvas.toDataURL(file.type === 'image/png' ? 'image/png' : 'image/jpeg', 0.85);
+
+    throw new Error(
+      `This sticker is over ${Math.round(MAX_BYTES / 1024)} KB. Please choose a smaller GIF or sticker.`
+    );
   } finally {
     URL.revokeObjectURL(url);
   }

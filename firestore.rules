@@ -243,9 +243,13 @@ service cloud.firestore {
         && (
           (!('mediaUrl' in data) && !('mediaMime' in data) && data.text.size() >= 1)
           || ('mediaUrl' in data && 'mediaMime' in data
-              && data.mediaMime == 'image/gif'
               && isBoundedString(data.mediaUrl, 24, 920000)
-              && data.mediaUrl[0:22] == 'data:image/gif;base64,')
+              && (
+                (data.mediaMime == 'image/gif' && data.mediaUrl[0:22] == 'data:image/gif;base64,')
+                || (data.mediaMime == 'image/webp' && data.mediaUrl[0:23] == 'data:image/webp;base64,')
+                || (data.mediaMime == 'image/png' && data.mediaUrl[0:22] == 'data:image/png;base64,')
+                || (data.mediaMime == 'image/jpeg' && data.mediaUrl[0:23] == 'data:image/jpeg;base64,')
+              ))
         )
         && data.createdAtMs is int
         && data.expiresAtMs is int

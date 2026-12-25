@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { api, prepareStickerMedia } from '../lib/api';
 import {
+  MAX_FORUM_GIF_FIRESTORE_BYTES,
   deleteGlobalForumMessage,
   fetchGlobalForumRecentCount,
   postGlobalForumMessage,
@@ -197,12 +198,14 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
   const [bursts, setBursts] = useState<BurstItem[]>([]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const keyboardBoxRef = useRef<HTMLDivElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressStartRef = useRef<{ x: number; y: number } | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const seenReactionIdsRef = useRef<Set<string>>(new Set());
   const burstSeqRef = useRef(0);
+  const [dragActive, setDragActive] = useState(false);
 
   const parsed = useParsedChatActivities(messages);
   const vibe = getChatVibeTheme(vibeId);
@@ -484,6 +487,150 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
     });
   }, [search, category, myUniversity, summaries]);
 
+  const dataUrlToBlob = (dataUrl: string): Blob | null => {
+    const match = dataUrl.match(/^data:(image\/(?:gif|webp|png|jpeg));base64,([A-Za-z0-9+/=\s]+)$/);
+    if (!match || dataUrl.length > 3_200_000) return null;
+    try {
+      const bin = atob(match[2].replace(/\s+/g, ''));
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      return new Blob([bytes], { type: match[1] });
+    } catch {
+      return null;
+    }
+  };
+
+  const sendMediaFile = async (file: File | Blob) => {
+    if (!activeSlug || isForumRestricted) return;
+    setErrorMsg('');
+    setWarning('');
+    setMediaBusy(true);
+    setSending(true);
+    try {
+      const dataUrl = await prepareStickerMedia(file, {
+        maxBytes: MAX_FORUM_GIF_FIRESTORE_BYTES,
+      });
+      const posted = await postGlobalForumMessage({
+        slug: activeSlug,
+        senderUid: profile.uid,
+        nickname: profile.nickname,
+        hideNickname,
+        text: '',
+        mediaBase64: dataUrl,
+      });
+      setMessages((prev) => {
+        const next = prev.some((m) => m.id === posted.id) ? prev : [...prev, posted];
+        saveCachedForumMessages(activeSlug, next);
+        return next;
+      });
+      setMediaPreview(null);
+      setShowStickers(false);
+    } catch (err) {
+      setErrorMsg(
+        (err as Error)?.message ||
+          'Could not send that GIF or sticker. Try a smaller GIF, WebP, PNG, or JPG.'
+      );
+    } finally {
+      setMediaBusy(false);
+      setSending(false);
+    }
+  };
+
+  const extractImageFromTransfer = (dt: DataTransfer | null): File | Blob | null => {
+    if (!dt) return null;
+    if (dt.files && dt.files.length > 0) {
+      for (let i = 0; i < dt.files.length; i += 1) {
+        const f = dt.files[i];
+        if (f && f.type.startsWith('image/')) return f;
+      }
+    }
+    if (dt.items && dt.items.length > 0) {
+      for (let i = 0; i < dt.items.length; i += 1) {
+        const item = dt.items[i];
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const f = item.getAsFile();
+          if (f) return f;
+        }
+      }
+    }
+    const html = dt.getData?.('text/html') || '';
+    if (html && html.includes('<img')) {
+      try {
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        const img = doc.querySelector('img');
+        const src = img?.getAttribute('src') || '';
+        if (src.startsWith('data:image/')) {
+          return dataUrlToBlob(src);
+        }
+      } catch {
+        // ignore malformed clipboard HTML
+      }
+    }
+    return null;
+  };
+
+  const handleTransferSend = (dt: DataTransfer | null): boolean => {
+    const media = extractImageFromTransfer(dt);
+    if (!media) return false;
+    void sendMediaFile(media);
+    return true;
+  };
+
+  const handleComposerPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    if (handleTransferSend(e.clipboardData)) {
+      e.preventDefault();
+    }
+  };
+
+  const handleKeyboardBoxBeforeInput = (e: React.FormEvent<HTMLDivElement>) => {
+    const native = e.nativeEvent as InputEvent;
+    const dt = native?.dataTransfer ?? null;
+    if (dt && handleTransferSend(dt)) {
+      e.preventDefault();
+      if (keyboardBoxRef.current) keyboardBoxRef.current.innerHTML = '';
+    }
+  };
+
+  const handleKeyboardBoxInput = () => {
+    const el = keyboardBoxRef.current;
+    if (!el) return;
+    const injectedImg = el.querySelector('img');
+    if (injectedImg) {
+      const src = injectedImg.getAttribute('src') || '';
+      el.innerHTML = '';
+      if (src.startsWith('data:image/')) {
+        const blob = dataUrlToBlob(src);
+        if (blob) {
+          void sendMediaFile(blob);
+          return;
+        }
+      } else if (src.startsWith('blob:')) {
+        void (async () => {
+          try {
+            const resp = await fetch(src);
+            const blob = await resp.blob();
+            await sendMediaFile(blob);
+          } catch {
+            setErrorMsg('Could not read that keyboard sticker. Try uploading it with GIF / Sticker.');
+          }
+        })();
+        return;
+      } else {
+        setErrorMsg(
+          'Your keyboard inserted an external link instead of a sticker file. Use the GIF / Sticker button to upload it.'
+        );
+        return;
+      }
+    }
+    const text = (el.textContent || '').trim();
+    if (text) {
+      el.innerHTML = '';
+      void handleSend(undefined, text);
+    }
+  };
+
   const handleStickerPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -492,13 +639,15 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
     setWarning('');
     setMediaBusy(true);
     try {
-      const dataUrl = await prepareStickerMedia(file, { gifOnly: true });
+      const dataUrl = await prepareStickerMedia(file, {
+        maxBytes: MAX_FORUM_GIF_FIRESTORE_BYTES,
+      });
       setMediaPreview(dataUrl);
       setShowStickers(false);
     } catch (err) {
       setErrorMsg(
         (err as Error)?.message ||
-          'Only GIF files can be uploaded here. Images (JPG, PNG, WebP) are not allowed.'
+          'Only GIF, WebP, PNG, and JPG stickers under 650 KB are supported here.'
       );
     } finally {
       setMediaBusy(false);
@@ -710,7 +859,28 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
   if (activeUni) {
     return (
       <div className="flex flex-col h-[calc(100dvh-9rem)] lg:h-[calc(100dvh-5rem)] min-h-[460px] ct-swipe-in-right">
-        <div className="ct-card rounded-2xl sm:rounded-3xl overflow-hidden flex flex-col flex-1 min-h-0">
+        <div
+          onDragOver={(e) => {
+            if (isForumRestricted) return;
+            if (e.dataTransfer?.types?.includes('Files')) {
+              e.preventDefault();
+              if (!dragActive) setDragActive(true);
+            }
+          }}
+          onDragLeave={(e) => {
+            if (e.currentTarget === e.target) setDragActive(false);
+          }}
+          onDrop={(e) => {
+            setDragActive(false);
+            if (isForumRestricted) return;
+            if (handleTransferSend(e.dataTransfer)) {
+              e.preventDefault();
+            }
+          }}
+          className={`ct-card rounded-2xl sm:rounded-3xl overflow-hidden flex flex-col flex-1 min-h-0 ${
+            dragActive ? 'ring-2 ring-[#9278ff]/70' : ''
+          }`}
+        >
           {/* Header */}
           <div className="px-4 sm:px-5 py-3.5 bg-white/[0.04] border-b border-white/10 flex items-center justify-between gap-3 shrink-0">
             <div className="flex items-center gap-3 min-w-0">
@@ -757,7 +927,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
           <div className="px-4 sm:px-5 py-2 bg-[#54b8ff]/[0.08] border-b border-white/8 flex items-center gap-2 text-xs text-[#b7e1ff] shrink-0">
             <Clock className="w-3.5 h-3.5 shrink-0 text-[#54b8ff]" />
             <span>
-              Anonymous discussion forum — all forum messages and GIFs reset automatically every <strong>24 hours</strong>.
+              Anonymous discussion forum — all forum messages, GIFs, and stickers reset automatically every <strong>24 hours</strong>.
             </span>
           </div>
 
@@ -796,7 +966,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
                     <MessageSquareText className="w-10 h-10 mb-3 opacity-45" />
                     <div className="text-base font-bold text-white">Start the conversation</div>
                     <p className="text-sm mt-1 max-w-sm leading-relaxed">
-                      Share campus updates, ask about courses, or drop a GIF or emoji. Messages here reset every 24 hours.
+                      Share campus updates, ask about courses, or drop a GIF, sticker, or emoji. Messages here reset every 24 hours.
                     </p>
                   </div>
                 ) : (
@@ -862,7 +1032,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
                               {m.mediaUrl && (
                                 <img
                                   src={m.mediaUrl}
-                                  alt="Forum GIF"
+                                  alt="Forum GIF or sticker"
                                   loading="lazy"
                                   className={`max-w-[220px] sm:max-w-[260px] max-h-[240px] w-auto h-auto rounded-xl object-contain block ${
                                     m.text ? 'mb-2' : ''
@@ -928,11 +1098,11 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
                   <div className="flex items-center gap-3 min-w-0">
                     <img
                       src={mediaPreview}
-                      alt="Selected GIF preview"
+                      alt="Selected GIF or sticker preview"
                       className="h-14 w-auto max-w-[100px] rounded-xl border border-white/15 object-contain bg-black/30"
                     />
                     <span className="text-xs sm:text-sm text-[#c8d2e8] truncate">
-                      GIF ready to send
+                      GIF / sticker ready to send
                     </span>
                   </div>
                   <button
@@ -946,9 +1116,46 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
                 </div>
               )}
 
-              {/* Quick Emoji Tray */}
+              {/* Quick Emoji & Mobile Keyboard GIF / Sticker Tray */}
               {showStickers && (
-                <div className="ct-pop-in px-3.5 py-2.5 bg-[#0c1429] border-t border-white/10 shrink-0">
+                <div className="ct-pop-in px-3.5 py-2.5 bg-[#0c1429] border-t border-white/10 shrink-0 space-y-2.5">
+                  <div className="relative">
+                    <div
+                      ref={keyboardBoxRef}
+                      role="textbox"
+                      aria-label="Keyboard GIF, sticker, or emoji box"
+                      contentEditable={!sending && !mediaBusy}
+                      suppressContentEditableWarning
+                      enterKeyHint="send"
+                      onBeforeInput={handleKeyboardBoxBeforeInput}
+                      onInput={handleKeyboardBoxInput}
+                      onPaste={(e) => {
+                        if (handleTransferSend(e.clipboardData)) {
+                          e.preventDefault();
+                          if (keyboardBoxRef.current) keyboardBoxRef.current.innerHTML = '';
+                        }
+                      }}
+                      onDrop={(e) => {
+                        if (handleTransferSend(e.dataTransfer)) {
+                          e.preventDefault();
+                          if (keyboardBoxRef.current) keyboardBoxRef.current.innerHTML = '';
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleKeyboardBoxInput();
+                        }
+                      }}
+                      className="w-full min-h-[42px] px-3.5 py-2.5 rounded-xl bg-white/[0.06] border border-[#9278ff]/40 text-sm text-white focus:outline-none focus:border-[#9278ff] cursor-text"
+                    />
+                    <span className="pointer-events-none absolute inset-0 flex items-center gap-2 px-3.5 text-xs sm:text-[13px] text-[#aeb9d4] select-none">
+                      <Smile className="w-4 h-4 text-[#b7a7ff] shrink-0" />
+                      <span className="truncate">
+                        Tap here to send a GIF, sticker, or emoji straight from your keyboard…
+                      </span>
+                    </span>
+                  </div>
                   <div className="grid grid-cols-8 gap-1.5">
                     {QUICK_STICKERS.map((emoji) => (
                       <button
@@ -985,7 +1192,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept="image/gif,.gif"
+                  accept="image/gif,image/webp,image/png,image/jpeg,.gif,.webp,.png,.jpg,.jpeg"
                   onChange={handleStickerPick}
                   className="hidden"
                 />
@@ -993,8 +1200,8 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
                   disabled={mediaBusy || sending}
-                  title="Upload GIF only (max 650 KB, no images)"
-                  aria-label="Upload GIF only from your device (max 650 KB)"
+                  title="Upload GIF or sticker (max 650 KB)"
+                  aria-label="Upload GIF or sticker from your device (max 650 KB)"
                   className="h-11 px-3 rounded-xl bg-white/[0.06] border border-white/12 text-[#d7cbff] hover:bg-[#9278ff]/20 hover:border-[#9278ff]/45 flex items-center gap-1.5 text-xs font-bold transition-colors cursor-pointer shrink-0"
                 >
                   {mediaBusy ? (
@@ -1006,9 +1213,17 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setShowStickers((v) => !v)}
-                  title="Quick emojis"
-                  aria-label="Quick emojis"
+                  onClick={() => {
+                    setShowStickers((v) => {
+                      const next = !v;
+                      if (next) {
+                        window.setTimeout(() => keyboardBoxRef.current?.focus(), 60);
+                      }
+                      return next;
+                    });
+                  }}
+                  title="Emojis & keyboard GIFs/stickers"
+                  aria-label="Emojis and keyboard GIFs or stickers"
                   className={`h-11 w-11 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
                     showStickers
                       ? 'bg-[#9278ff]/25 border-[#9278ff]/55 text-white'
@@ -1020,6 +1235,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
                 <input
                   type="text"
                   value={draft}
+                  onPaste={handleComposerPaste}
                   onChange={(e) => {
                     setDraft(e.target.value);
                     setWarning('');
