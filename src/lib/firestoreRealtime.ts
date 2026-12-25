@@ -246,6 +246,8 @@ export class FirestoreRealtimeClient {
   private roomJoinedAt = 0;
   private partnerCheckedAt = 0;
   private clockCalibrated = false;
+  // Room whose voice link is up right now; presence or database trouble must not end it
+  private mediaRoomId: string | null = null;
   private lastPartnerUid = '';
   private lastMsgSentAt = 0;
   private lastTypingSentAt = 0;
@@ -306,8 +308,18 @@ export class FirestoreRealtimeClient {
     this.cb.onConnectionState?.(true);
   }
 
+  setMediaConnected(roomId: string | null) {
+    this.mediaRoomId = roomId;
+  }
+
+  private isCallAudioLive(): boolean {
+    return Boolean(this.currentRoomId) && this.mediaRoomId === this.currentRoomId;
+  }
+
   private goOffline() {
     if (this.isOffline) return;
+    // Failed database writes alone must not cut a call whose audio is still flowing
+    if (this.isCallAudioLive() && (typeof navigator === 'undefined' || navigator.onLine !== false)) return;
     this.isOffline = true;
     this.latestPresenceEntries = [];
     this.hasPresenceBaseline = false;
@@ -422,6 +434,7 @@ export class FirestoreRealtimeClient {
       this.currentRoomId &&
       this.currentPartnerUid &&
       this.hasPresenceBaseline &&
+      !this.isCallAudioLive() &&
       Date.now() - this.roomJoinedAt > PARTNER_GRACE_MS
     ) {
       const wsPartnerAlive = this.presenceWsConnected && this.liveWsOnlineUids.has(this.currentPartnerUid);
@@ -447,6 +460,7 @@ export class FirestoreRealtimeClient {
     try {
       const snap = await getDocFromServer(doc(db, 'livePresence', partnerUid));
       if (!this.active || this.currentRoomId !== roomId || this.currentPartnerUid !== partnerUid) return;
+      if (this.isCallAudioLive()) return;
       if (snap.exists()) {
         const data = snap.data() as { status?: string; isBackground?: boolean; lastSeenAt?: unknown };
         const lastMs = toMs(data.lastSeenAt);
@@ -602,7 +616,8 @@ export class FirestoreRealtimeClient {
                 !this.active ||
                 this.currentRoomId !== targetRoom ||
                 this.currentPartnerUid !== targetPartner ||
-                this.liveWsOnlineUids.has(targetPartner)
+                this.liveWsOnlineUids.has(targetPartner) ||
+                this.isCallAudioLive()
               ) {
                 return;
               }

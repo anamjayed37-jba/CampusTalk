@@ -356,6 +356,10 @@ export const AppShell: React.FC<AppShellProps> = ({
     []
   );
 
+  const setVoiceMediaState = useCallback((connectedRoomId: string | null) => {
+    rtRef.current?.setMediaConnected(connectedRoomId);
+  }, []);
+
   const registerVoiceSignalHandler = useCallback((handler: VoiceSignalHandler | null) => {
     voiceSignalHandlerRef.current = handler;
     if (handler && pendingVoiceSignalsRef.current.length > 0) {
@@ -797,6 +801,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             onMicPermissionChange={onMicPermissionChange}
             onRegisterSignalHandler={registerVoiceSignalHandler}
             onSendSignal={sendVoiceSignal}
+            onMediaState={setVoiceMediaState}
             onStartSearch={() => startQueue('voice')}
             onCancelSearch={cancelQueue}
             onSendActivity={sendStrangerMessage}

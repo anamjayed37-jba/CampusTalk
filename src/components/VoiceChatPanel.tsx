@@ -85,6 +85,7 @@ interface VoiceChatPanelProps {
   onMicPermissionChange: (next: MicPermissionStatus) => void;
   onRegisterSignalHandler: (handler: VoiceSignalHandler | null) => void;
   onSendSignal: (kind: VoiceSignal['kind'], payload: string, targetRoomId?: string) => void;
+  onMediaState: (connectedRoomId: string | null) => void;
   onStartSearch: () => void;
   onCancelSearch: () => void;
   onSendActivity: (encoded: string) => void;
@@ -138,6 +139,7 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
   onMicPermissionChange,
   onRegisterSignalHandler,
   onSendSignal,
+  onMediaState,
   onStartSearch,
   onCancelSearch,
   onSendActivity,
@@ -302,6 +304,11 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
     }, 1000);
     return () => window.clearInterval(id);
   }, [partner, connState]);
+
+  // Tell the realtime client whether this room's audio is up
+  useEffect(() => {
+    onMediaState(connState === 'connected' ? roomId : null);
+  }, [connState, roomId, onMediaState]);
 
   // Sync local mic mute state onto active WebRTC track, relay bridge & notify partner
   useEffect(() => {
