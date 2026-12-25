@@ -4,6 +4,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   onSnapshot,
@@ -84,6 +85,7 @@ const SWEEP_INTERVAL_MS = 6_000;
 const REST_POLL_MS = 90_000;
 const SDK_STALE_MS = 200_000;
 const PARTNER_GRACE_MS = 10_000;
+const PARTNER_CHECK_GAP_MS = 20_000;
 const MIN_MANUAL_WRITE_GAP_MS = 15_000;
 const MATCH_POLL_FAST_MS = 4_500;
 const MATCH_POLL_BACKOFF_MS = 8_000;
@@ -240,6 +242,7 @@ export class FirestoreRealtimeClient {
   private currentRoomId: string | null = null;
   private currentPartnerUid = '';
   private roomJoinedAt = 0;
+  private partnerCheckedAt = 0;
   private lastPartnerUid = '';
   private lastMsgSentAt = 0;
   private lastTypingSentAt = 0;
@@ -425,10 +428,32 @@ export class FirestoreRealtimeClient {
         const partnerStale =
           !partnerEntry ||
           (partnerEntry.lastMs > 0 && now - partnerEntry.lastMs > partnerLimit);
-        if (partnerStale) {
-          void this.leaveRoom('disconnected', true);
+        // The presence list holds only a limited sample of users, so a partner missing from it
+        // may still be in the call. Confirm with the partner's own document before ending it.
+        if (partnerStale && Date.now() - this.partnerCheckedAt >= PARTNER_CHECK_GAP_MS) {
+          this.partnerCheckedAt = Date.now();
+          void this.confirmPartnerGone(this.currentRoomId, this.currentPartnerUid);
         }
       }
+    }
+  }
+
+  private async confirmPartnerGone(roomId: string, partnerUid: string) {
+    if (isFirestoreQuotaPaused()) return;
+    try {
+      const snap = await getDocFromServer(doc(db, 'livePresence', partnerUid));
+      if (!this.active || this.currentRoomId !== roomId || this.currentPartnerUid !== partnerUid) return;
+      if (snap.exists()) {
+        const data = snap.data() as { status?: string; isBackground?: boolean; lastSeenAt?: unknown };
+        const lastMs = toMs(data.lastSeenAt);
+        const staleAfter =
+          data.isBackground && data.status === 'chatting' ? BACKGROUND_CHAT_STALE_MS : PRESENCE_STALE_MS;
+        if (!lastMs || this.estimatedServerNow() - lastMs <= staleAfter) return;
+      }
+      void this.leaveRoom('disconnected', true);
+    } catch (err) {
+      // A failed read is not proof that the partner left
+      if (isFirestoreQuotaError(err)) tripFirestoreQuotaPause();
     }
   }
 
