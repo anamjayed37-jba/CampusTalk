@@ -161,6 +161,18 @@ export async function onRequestPut(context: CloudflarePagesContext): Promise<Res
     customInterests,
     showUniversityInGlobal: Boolean(body.showUniversityInGlobal),
     showInterestsInGlobal: Boolean(body.showInterestsInGlobal),
+    showUniversityInVoice:
+      body.showUniversityInVoice !== undefined
+        ? Boolean(body.showUniversityInVoice)
+        : Boolean(existing.showUniversityInVoice),
+    showDepartmentInVoice:
+      body.showDepartmentInVoice !== undefined
+        ? Boolean(body.showDepartmentInVoice)
+        : Boolean(existing.showDepartmentInVoice),
+    showInterestsInVoice:
+      body.showInterestsInVoice !== undefined
+        ? Boolean(body.showInterestsInVoice)
+        : Boolean(existing.showInterestsInVoice),
     verified: true,
     updatedAt: now,
   };

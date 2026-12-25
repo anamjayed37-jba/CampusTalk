@@ -3,6 +3,7 @@ import {
   Check,
   Eye,
   Loader2,
+  Mic,
   Plus,
   RotateCcw,
   ShieldAlert,
@@ -44,6 +45,15 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
   );
   const [showInterestsInGlobal, setShowInterestsInGlobal] = useState<boolean>(
     Boolean(profile.showInterestsInGlobal)
+  );
+  const [showUniversityInVoice, setShowUniversityInVoice] = useState<boolean>(
+    Boolean(profile.showUniversityInVoice)
+  );
+  const [showDepartmentInVoice, setShowDepartmentInVoice] = useState<boolean>(
+    Boolean(profile.showDepartmentInVoice)
+  );
+  const [showInterestsInVoice, setShowInterestsInVoice] = useState<boolean>(
+    Boolean(profile.showInterestsInVoice)
   );
   const [customInput, setCustomInput] = useState('');
   const [customError, setCustomError] = useState('');
@@ -143,6 +153,9 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
         customInterests: clampedCustom,
         showUniversityInGlobal,
         showInterestsInGlobal,
+        showUniversityInVoice,
+        showDepartmentInVoice,
+        showInterestsInVoice,
       });
       onProfileUpdated(data.profile);
       setSavedNotice(true);
@@ -323,6 +336,83 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
                 </div>
                 <p className="text-xs sm:text-sm text-[#a8b2ca] mt-0.5">
                   When unchecked, your hobbies remain hidden during Stranger Chat sessions.
+                </p>
+              </div>
+            </label>
+          </div>
+        </div>
+
+        {/* Voice Chat Privacy Controls */}
+        <div className="ct-card rounded-3xl p-5 sm:p-7 space-y-4">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-[#6ee7c2]/15 border border-[#6ee7c2]/30 text-[#9ef3d5] flex items-center justify-center shrink-0">
+              <Mic className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="font-display font-bold text-lg text-white">Voice Chat Privacy</h2>
+              <p className="text-xs sm:text-sm text-[#a8b2ca] mt-0.5 leading-relaxed">
+                Only your anonymous nickname is shown in Voice Chat by default. Choose which details your call partner can see.
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-3 pt-1">
+            <label className="flex items-start gap-3.5 p-4 rounded-2xl bg-white/[0.03] border border-white/10 hover:border-[#6ee7c2]/45 transition-colors cursor-pointer">
+              <input
+                type="checkbox"
+                checked={showUniversityInVoice}
+                onChange={(e) => {
+                  setShowUniversityInVoice(e.target.checked);
+                  setSavedNotice(false);
+                }}
+                className="mt-1 h-4 w-4 rounded accent-[#6ee7c2] cursor-pointer shrink-0"
+              />
+              <div>
+                <div className="text-sm sm:text-[15px] font-bold text-white">
+                  Show my university in Voice Chat
+                </div>
+                <p className="text-xs sm:text-sm text-[#a8b2ca] mt-0.5">
+                  When unchecked, your university stays hidden during live voice calls.
+                </p>
+              </div>
+            </label>
+
+            <label className="flex items-start gap-3.5 p-4 rounded-2xl bg-white/[0.03] border border-white/10 hover:border-[#6ee7c2]/45 transition-colors cursor-pointer">
+              <input
+                type="checkbox"
+                checked={showDepartmentInVoice}
+                onChange={(e) => {
+                  setShowDepartmentInVoice(e.target.checked);
+                  setSavedNotice(false);
+                }}
+                className="mt-1 h-4 w-4 rounded accent-[#6ee7c2] cursor-pointer shrink-0"
+              />
+              <div>
+                <div className="text-sm sm:text-[15px] font-bold text-white">
+                  Show my department in Voice Chat
+                </div>
+                <p className="text-xs sm:text-sm text-[#a8b2ca] mt-0.5">
+                  When unchecked, your department stays hidden during live voice calls.
+                </p>
+              </div>
+            </label>
+
+            <label className="flex items-start gap-3.5 p-4 rounded-2xl bg-white/[0.03] border border-white/10 hover:border-[#6ee7c2]/45 transition-colors cursor-pointer">
+              <input
+                type="checkbox"
+                checked={showInterestsInVoice}
+                onChange={(e) => {
+                  setShowInterestsInVoice(e.target.checked);
+                  setSavedNotice(false);
+                }}
+                className="mt-1 h-4 w-4 rounded accent-[#6ee7c2] cursor-pointer shrink-0"
+              />
+              <div>
+                <div className="text-sm sm:text-[15px] font-bold text-white">
+                  Show my interests in Voice Chat
+                </div>
+                <p className="text-xs sm:text-sm text-[#a8b2ca] mt-0.5">
+                  When unchecked, your saved hobbies and shared interests won’t be shown in Voice Chat.
                 </p>
               </div>
             </label>

@@ -34,6 +34,9 @@ export interface PublicProfile {
   customInterests: string[];
   showUniversityInGlobal?: boolean;
   showInterestsInGlobal?: boolean;
+  showUniversityInVoice?: boolean;
+  showDepartmentInVoice?: boolean;
+  showInterestsInVoice?: boolean;
   verified: boolean;
   createdAt?: number | string;
   updatedAt?: number | string;

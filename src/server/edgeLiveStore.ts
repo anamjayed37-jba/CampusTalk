@@ -166,26 +166,18 @@ function canMatch(a: EdgeLiveUser, b: EdgeLiveUser, ignoreCooldown: boolean, now
 
   if (a.queueMode === 'global') return true;
 
-  if (!a.universityKey || !b.universityKey || a.universityKey !== b.universityKey) return false;
-  const wantedA = a.queueInterest.toLowerCase();
-  const wantedB = b.queueInterest.toLowerCase();
+  // Interest Chat: match across ALL universities strictly on shared saved interests
   const aSet = new Set(a.interests.map((x) => x.toLowerCase()));
   const bSet = new Set(b.interests.map((x) => x.toLowerCase()));
-  if (wantedA && wantedA !== 'any interest' && !bSet.has(wantedA) && wantedB !== wantedA) return false;
-  if (wantedB && wantedB !== 'any interest' && !aSet.has(wantedB) && wantedA !== wantedB) return false;
-  if ((!wantedA || wantedA === 'any interest') && (!wantedB || wantedB === 'any interest')) {
-    if (aSet.size > 0 && bSet.size > 0) {
-      for (const item of aSet) {
-        if (bSet.has(item)) return true;
-      }
-      return false;
-    }
+  if (aSet.size === 0 || bSet.size === 0) return false;
+  for (const item of aSet) {
+    if (bSet.has(item)) return true;
   }
-  return true;
+  return false;
 }
 
 function buildPartnerPayload(partner: EdgeLiveUser, mode: EdgeMatchMode): StrangerPartner {
-  const showUni = mode === 'interest' ? true : partner.showUniversityInGlobal;
+  const showUni = partner.showUniversityInGlobal;
   const showInt = mode === 'interest' ? true : partner.showInterestsInGlobal;
   return {
     uid: partner.uid,

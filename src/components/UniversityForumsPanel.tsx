@@ -3,24 +3,27 @@ import { createPortal } from 'react-dom';
 import { useBodyScrollLock } from '../lib/useBodyScrollLock';
 import {
   Ban,
+  BookOpen,
   Check,
   ChevronLeft,
   Clock,
   EyeOff,
+  Flame,
+  GraduationCap,
   ImagePlus,
   Loader2,
   MessageSquareText,
   MoreVertical,
-  Search,
   Send,
   ShieldAlert,
   Smile,
+  Sparkles,
   Trash2,
   UserPlus,
   Users,
   X,
 } from 'lucide-react';
-import { api, prepareStickerMedia } from '../lib/api';
+import { prepareStickerMedia } from '../lib/api';
 import {
   MAX_FORUM_GIF_FIRESTORE_BYTES,
   deleteGlobalForumMessage,
@@ -107,6 +110,9 @@ interface UniversityForumsPanelProps {
   activeSlug: string | null;
   onSelectSlug: (slug: string | null) => void;
   liveEvent: ForumLiveEvent | null;
+  forumCounts?: Record<string, number>;
+  onEnterForumRoom?: (roomKey: string | null) => void;
+  onWatchForumRooms?: (roomKeys: string[]) => void;
   friendUids?: Set<string>;
   blockedUids?: Set<string>;
   outgoingRequestUids?: Set<string>;
@@ -114,7 +120,14 @@ interface UniversityForumsPanelProps {
   onBlockUser?: (targetUid: string, targetLabel: string) => Promise<void>;
 }
 
-type CategoryFilter = 'All' | 'My Campus' | 'Public' | 'Private' | 'Special' | 'International';
+type CampusRoomDef = {
+  key: 'general' | 'academics' | 'clubs' | 'vibes';
+  label: string;
+  shortLabel: string;
+  description: string;
+  slug: string;
+  accent: string;
+};
 
 const QUICK_STICKERS = [
   '🔥', '😂', '😭', '👍', '❤️', '🎓', '☕', '🎉',
@@ -163,6 +176,9 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
   activeSlug,
   onSelectSlug,
   liveEvent,
+  forumCounts = {},
+  onEnterForumRoom,
+  onWatchForumRooms,
   friendUids,
   blockedUids,
   outgoingRequestUids,
@@ -171,13 +187,10 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
 }) => {
   const [summaries, setSummaries] = useState<Record<string, ForumSummary>>({});
   const [loadingSummaries, setLoadingSummaries] = useState(true);
-  const [search, setSearch] = useState('');
-  const [category, setCategory] = useState<CategoryFilter>('All');
 
   // Active Forum Chat State
   const [messages, setMessages] = useState<ForumMessage[]>([]);
   const [loadingMsgs, setLoadingMsgs] = useState(false);
-  const [activeCount, setActiveCount] = useState(1);
   const [draft, setDraft] = useState('');
   const [hideNickname, setHideNickname] = useState(true);
   const [mediaPreview, setMediaPreview] = useState<string | null>(null);
@@ -272,76 +285,139 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
     };
   }, []);
 
-  const myUniversity = useMemo(
+  const myUniversity: UniversityEntry = useMemo(
     () =>
       UNIVERSITY_DIRECTORY.find(
         (u) => u.name.toLowerCase() === profile.university.toLowerCase()
-      ) || null,
+      ) || {
+        name: profile.university || 'Your Campus',
+        slug: (profile.university || 'campus')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '')
+          .slice(0, 48) || 'campus',
+        type: 'Public' as UniversityType,
+      },
     [profile.university]
   );
 
-  const activeUni: UniversityEntry | null = useMemo(
-    () => (activeSlug ? UNIVERSITY_DIRECTORY.find((u) => u.slug === activeSlug) || null : null),
-    [activeSlug]
+  const campusRooms: CampusRoomDef[] = useMemo(
+    () => [
+      {
+        key: 'general',
+        label: 'General Commons',
+        shortLabel: 'General',
+        description: 'Open campus-wide chat for everything happening at your university.',
+        slug: myUniversity.slug,
+        accent: 'from-[#9278ff]/25 to-[#54b8ff]/15 border-[#9278ff]/45',
+      },
+      {
+        key: 'academics',
+        label: 'Courses & Exams',
+        shortLabel: 'Academics',
+        description: 'Study tips, routines, notes, faculty advice, and exam prep.',
+        slug: `${myUniversity.slug}__academics`,
+        accent: 'from-[#54b8ff]/25 to-[#6ee7c2]/15 border-[#54b8ff]/40',
+      },
+      {
+        key: 'clubs',
+        label: 'Clubs & Events',
+        shortLabel: 'Clubs',
+        description: 'Campus events, competitions, fests, sports, and club updates.',
+        slug: `${myUniversity.slug}__clubs`,
+        accent: 'from-[#ffd27a]/20 to-[#ff8eb2]/12 border-[#ffd27a]/35',
+      },
+      {
+        key: 'vibes',
+        label: 'Confessions & Vibes',
+        shortLabel: 'Vibes',
+        description: 'Anonymous thoughts, memes, campus stories, and late-night hangs.',
+        slug: `${myUniversity.slug}__vibes`,
+        accent: 'from-[#ff8eb2]/22 to-[#9278ff]/18 border-[#ff8eb2]/40',
+      },
+    ],
+    [myUniversity.slug]
   );
 
-  // Load summary stats (message count & active count per campus)
+  const activeRoom: CampusRoomDef | null = useMemo(
+    () => (activeSlug ? campusRooms.find((r) => r.slug === activeSlug) || null : null),
+    [activeSlug, campusRooms]
+  );
+
+  // Strictly reset any slug that does not belong to the user's own registered university
+  useEffect(() => {
+    if (activeSlug && !activeRoom) {
+      onSelectSlug(null);
+    }
+  }, [activeSlug, activeRoom, onSelectSlug]);
+
+  // Subscribe live active attendance counts for all 4 rooms of this university (RAM-only /ws-presence)
+  useEffect(() => {
+    const keys = campusRooms.map((r) => r.slug);
+    onWatchForumRooms?.(keys);
+  }, [campusRooms, onWatchForumRooms]);
+
+  // Report exact live attendance strictly while inside a specific forum room
+  useEffect(() => {
+    const slug = activeRoom?.slug || null;
+    onEnterForumRoom?.(slug);
+    return () => {
+      if (slug) onEnterForumRoom?.(null);
+    };
+  }, [activeRoom?.slug, onEnterForumRoom]);
+
+  const activeRoomLiveCount = activeRoom ? Math.max(1, forumCounts[activeRoom.slug] ?? 1) : 0;
+
+  // Load 24h recent message counts only for this university's 4 rooms
   useEffect(() => {
     let mounted = true;
     const load = async () => {
       try {
-        const data = await api.getForumSummaries();
+        const results = await Promise.all(
+          campusRooms.map(async (room) => {
+            try {
+              const res = await fetchGlobalForumRecentCount(room.slug);
+              return [
+                room.slug,
+                {
+                  slug: room.slug,
+                  messageCount: res.count,
+                  activeCount: 0,
+                  lastActivityAt: res.lastActivityAt,
+                } satisfies ForumSummary,
+              ] as const;
+            } catch {
+              return null;
+            }
+          })
+        );
         if (!mounted) return;
         const map: Record<string, ForumSummary> = {};
-        for (const s of data.summaries) {
-          map[s.slug] = s;
+        for (const item of results) {
+          if (item) map[item[0]] = item[1];
         }
         setSummaries((prev) => ({ ...prev, ...map }));
-      } catch {
-        // Fallback silently; active and home campus counts load directly from global Firestore
       } finally {
         if (mounted) setLoadingSummaries(false);
       }
-
-      if (myUniversity?.slug && mounted) {
-        try {
-          const globalMine = await fetchGlobalForumRecentCount(myUniversity.slug);
-          if (!mounted) return;
-          setSummaries((prev) => ({
-            ...prev,
-            [myUniversity.slug]: {
-              slug: myUniversity.slug,
-              messageCount: globalMine.count,
-              activeCount: prev[myUniversity.slug]?.activeCount || 0,
-              lastActivityAt: globalMine.lastActivityAt,
-            },
-          }));
-        } catch {
-          // non-fatal
-        }
-      }
     };
     void load();
-    const timer = window.setInterval(() => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      void load();
-    }, 180_000);
     return () => {
       mounted = false;
-      window.clearInterval(timer);
     };
-  }, [myUniversity?.slug]);
+  }, [campusRooms]);
 
-  // Subscribe to real-time global messages for selected university forum
+  // Subscribe to real-time global messages for selected room inside the user's university
   useEffect(() => {
-    if (!activeSlug) {
+    if (!activeRoom) {
       setMessages([]);
       setErrorMsg('');
       setMediaPreview(null);
       setShowStickers(false);
       return;
     }
-    const cached = loadCachedForumMessages(activeSlug);
+    const roomSlug = activeRoom.slug;
+    const cached = loadCachedForumMessages(roomSlug);
     if (cached.length > 0) {
       setMessages(cached);
     } else {
@@ -352,18 +428,16 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
     setWarning('');
 
     const unsubscribe = subscribeGlobalForumMessages(
-      activeSlug,
+      roomSlug,
       (liveMsgs) => {
         setMessages(liveMsgs);
-        saveCachedForumMessages(activeSlug, liveMsgs);
-        const uniqueSenders = new Set(liveMsgs.map((m) => m.senderUid).filter(Boolean)).size;
-        setActiveCount(Math.max(1, uniqueSenders));
+        saveCachedForumMessages(roomSlug, liveMsgs);
         setSummaries((prev) => ({
           ...prev,
-          [activeSlug]: {
-            slug: activeSlug,
+          [roomSlug]: {
+            slug: roomSlug,
             messageCount: liveMsgs.length,
-            activeCount: uniqueSenders,
+            activeCount: prev[roomSlug]?.activeCount || 0,
             lastActivityAt: liveMsgs.length > 0 ? liveMsgs[liveMsgs.length - 1].createdAt : 0,
           },
         }));
@@ -373,12 +447,12 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
         console.error('Global forum stream error:', err);
         setLoadingMsgs(false);
         if (cached.length === 0) {
-          setErrorMsg('Could not connect to this forum right now. Please try again.');
+          setErrorMsg('Could not connect to this room right now. Please try again.');
         }
       }
     );
 
-    const unsubscribeBan = subscribeForumBan(activeSlug, profile.uid, (untilMs) => {
+    const unsubscribeBan = subscribeForumBan(roomSlug, profile.uid, (untilMs) => {
       setBannedUntilMs(untilMs);
     });
 
@@ -386,7 +460,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
       unsubscribe();
       unsubscribeBan();
     };
-  }, [activeSlug, profile.uid]);
+  }, [activeRoom, profile.uid]);
 
   // Automatically restore access when a forum restriction expires
   useEffect(() => {
@@ -406,19 +480,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
   useEffect(() => {
     if (!liveEvent) return;
     if (liveEvent.type === 'forum:presence') {
-      const nextCount = Math.max(0, liveEvent.activeCount ?? 0);
-      if (liveEvent.slug === activeSlug) {
-        setActiveCount(Math.max(1, nextCount));
-      }
-      setSummaries((prev) => ({
-        ...prev,
-        [liveEvent.slug]: {
-          slug: liveEvent.slug,
-          messageCount: prev[liveEvent.slug]?.messageCount || 0,
-          activeCount: nextCount,
-          lastActivityAt: prev[liveEvent.slug]?.lastActivityAt || 0,
-        },
-      }));
+      return;
     } else if (liveEvent.type === 'forum:message' && liveEvent.message) {
       const incoming = liveEvent.message;
       if (liveEvent.slug === activeSlug) {
@@ -458,37 +520,12 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
     }
   }, [messages.length, activeSlug]);
 
-  const filteredUniversities = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const list = UNIVERSITY_DIRECTORY.filter((u) => {
-      if (category === 'My Campus') {
-        if (!myUniversity || u.slug !== myUniversity.slug) return false;
-      } else if (category !== 'All' && u.type !== category) {
-        return false;
-      }
-      if (!q) return true;
-      const featured = FEATURED_BY_SLUG.get(u.slug);
-      return (
-        u.name.toLowerCase().includes(q) ||
-        getUniShortCode(u).toLowerCase().includes(q) ||
-        (featured?.location.toLowerCase().includes(q) ?? false) ||
-        u.type.toLowerCase().includes(q)
-      );
-    });
-
-    return list.sort((a, b) => {
-      const aMine = myUniversity?.slug === a.slug ? 1 : 0;
-      const bMine = myUniversity?.slug === b.slug ? 1 : 0;
-      if (aMine !== bMine) return bMine - aMine;
-      const aActive = summaries[a.slug]?.activeCount || 0;
-      const bActive = summaries[b.slug]?.activeCount || 0;
-      if (aActive !== bActive) return bActive - aActive;
-      const aMsgs = summaries[a.slug]?.messageCount || 0;
-      const bMsgs = summaries[b.slug]?.messageCount || 0;
-      if (aMsgs !== bMsgs) return bMsgs - aMsgs;
-      return a.name.localeCompare(b.name);
-    });
-  }, [search, category, myUniversity, summaries]);
+  const roomIcon = (key: CampusRoomDef['key']) => {
+    if (key === 'academics') return <BookOpen className="w-5 h-5 text-[#9ad9ff]" />;
+    if (key === 'clubs') return <Sparkles className="w-5 h-5 text-[#ffd27a]" />;
+    if (key === 'vibes') return <Flame className="w-5 h-5 text-[#ff9fbd]" />;
+    return <MessageSquareText className="w-5 h-5 text-[#c8baff]" />;
+  };
 
   const dataUrlToBlob = (dataUrl: string): Blob | null => {
     const match = dataUrl.match(/^data:(image\/(?:gif|webp|png|jpeg));base64,([A-Za-z0-9+/=\s]+)$/);
@@ -792,7 +829,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
       await onAddFriend({
         uid: msg.senderUid,
         label: msg.senderLabel,
-        university: activeUni?.name || '',
+        university: myUniversity.name,
       });
       setLocallySentFriendUids((prev) => new Set(prev).add(msg.senderUid));
       setSelectedProfileMsg(null);
@@ -858,8 +895,8 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
     [messages, parsed.hiddenIds, hiddenMsgIds, blockedUids, profile.uid]
   );
 
-  // --- FORUM CHAT VIEW ---
-  if (activeUni) {
+  // --- FORUM ROOM CHAT VIEW ---
+  if (activeRoom) {
     return (
       <div className="flex flex-col h-[calc(100dvh-9rem)] lg:h-[calc(100dvh-5rem)] min-h-[460px] ct-swipe-in-right">
         <div
@@ -889,7 +926,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
             <div className="flex items-center gap-3 min-w-0">
               <button
                 onClick={() => onSelectSlug(null)}
-                aria-label="Back to university forums"
+                aria-label="Back to campus rooms"
                 className="w-9 h-9 rounded-xl bg-white/[0.06] border border-white/12 text-white flex items-center justify-center hover:bg-white/12 transition-colors cursor-pointer shrink-0"
               >
                 <ChevronLeft className="w-5 h-5" />
@@ -897,16 +934,16 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <h2 className="font-display font-extrabold text-base sm:text-lg text-white truncate">
-                    {activeUni.name}
+                    {activeRoom.label}
                   </h2>
                 </div>
                 <div className="flex items-center gap-2.5 text-xs text-[#a8b2ca] mt-0.5">
                   <span className="inline-flex items-center gap-1 text-[#6ee7c2] font-semibold tabular-nums">
                     <Users className="w-3.5 h-3.5" />
-                    {activeCount} active
+                    {activeRoomLiveCount} active
                   </span>
                   <span>·</span>
-                  <span>{activeUni.type}</span>
+                  <span className="truncate">{getUniShortCode(myUniversity)}</span>
                 </div>
               </div>
             </div>
@@ -1286,7 +1323,7 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
                         {selectedProfileMsg.senderLabel}
                       </div>
                       <div className="text-xs text-[#a8b2ca] truncate">
-                        {activeUni.name}
+                        {myUniversity.name}
                       </div>
                     </div>
                   </div>
@@ -1403,118 +1440,105 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
     );
   }
 
-  // --- UNIVERSITY FORUMS DIRECTORY ---
-  const categories: CategoryFilter[] = [
-    'All',
-    'My Campus',
-    'Public',
-    'Private',
-    'Special',
-    'International',
-  ];
+  // --- OWN-CAMPUS ROOMS DIRECTORY ---
+  const totalLiveInCampus = campusRooms.reduce(
+    (sum, r) => sum + Math.max(0, forumCounts[r.slug] ?? 0),
+    0
+  );
 
   return (
     <div className="space-y-5 ct-swipe-in-left">
       <div>
         <h1 className="font-display font-extrabold text-2xl sm:text-3xl text-white">
-          University Forums
+          Campus Forum
         </h1>
         <p className="text-sm sm:text-[15px] text-[#b3bfd8] mt-1 leading-relaxed">
-          Open anonymous campus discussions and live polls for 100+ universities — everything resets fresh every 24 hours.
+          Private rooms exclusively for verified students of <strong className="text-white">{myUniversity.name}</strong> — everything resets fresh every 24 hours.
         </p>
+      </div>
+
+      {/* Registered University Banner */}
+      <div className="p-5 rounded-3xl bg-gradient-to-br from-[#9278ff]/20 via-[#1f2952]/70 to-[#54b8ff]/12 border border-[#9278ff]/45 flex flex-wrap items-center gap-4">
+        <div
+          className={`w-14 h-14 rounded-2xl bg-gradient-to-br ${getUniGradient(myUniversity)} border border-white/15 flex items-center justify-center text-white font-display font-extrabold text-sm shrink-0 shadow-lg`}
+        >
+          {getUniShortCode(myUniversity).slice(0, 4)}
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="font-display font-extrabold text-lg sm:text-xl text-white truncate">
+              {myUniversity.name}
+            </h2>
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-[#6ee7c2]/20 text-[#9ef3d5] text-[11px] font-bold shrink-0">
+              <GraduationCap className="w-3.5 h-3.5" />
+              Verified Campus
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-[#c6d0e8] mt-1">
+            <span>{myUniversity.type}</span>
+            <span>·</span>
+            <span>{campusRooms.length} rooms</span>
+            {totalLiveInCampus > 0 && (
+              <>
+                <span>·</span>
+                <span className="text-[#6ee7c2] font-semibold tabular-nums">
+                  {totalLiveInCampus} active right now
+                </span>
+              </>
+            )}
+          </div>
+        </div>
       </div>
 
       {/* 24h Auto-Reset Callout */}
       <div className="p-4 rounded-2xl bg-[#54b8ff]/[0.08] border border-[#54b8ff]/25 flex items-start gap-3">
         <Clock className="w-5 h-5 text-[#54b8ff] shrink-0 mt-0.5" />
         <div className="text-sm text-[#d4ecff] leading-relaxed">
-          <strong>Daily fresh start:</strong> Only University Forum discussions reset every 24 hours. Your private Friends messages stay saved until you delete them or clear cookies.
+          <strong>Daily fresh start:</strong> Room messages, GIFs, stickers, and polls reset automatically every 24 hours. Only verified students from your campus can enter these rooms.
         </div>
       </div>
 
-      {/* Search & Filter */}
-      <div className="space-y-3">
-        <div className="relative">
-          <Search className="w-4 h-4 text-[#8d9bb9] absolute left-4 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search all 100+ universities (e.g. DU, BUET, NSU, Dhaka)…"
-            className="w-full h-12 pl-11 pr-4 rounded-2xl bg-[#070d1d] border border-white/15 text-base text-white placeholder-[#7f8ba8] focus:outline-none focus:border-[#9278ff]"
-          />
-        </div>
-
-        <div className="flex gap-2 overflow-x-auto pb-1 ct-scroll">
-          {categories.map((cat) => {
-            const active = category === cat;
-            return (
-              <button
-                key={cat}
-                onClick={() => setCategory(cat)}
-                className={`px-4 py-2 rounded-xl text-sm font-bold whitespace-nowrap shrink-0 border transition-colors cursor-pointer ${
-                  active
-                    ? 'bg-[#9278ff]/25 border-[#9278ff]/55 text-white'
-                    : 'bg-white/[0.04] border-white/10 text-[#b9c6e4] hover:bg-white/[0.09]'
-                }`}
-              >
-                {cat}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Forum Grid */}
+      {/* Campus Rooms Grid */}
       {loadingSummaries ? (
-        <div className="flex items-center justify-center py-12 gap-2.5 text-[#a8b2ca]">
+        <div className="flex items-center justify-center py-10 gap-2.5 text-[#a8b2ca]">
           <Loader2 className="w-5 h-5 text-[#9278ff] animate-spin" />
-          <span className="text-sm">Loading university forums…</span>
-        </div>
-      ) : filteredUniversities.length === 0 ? (
-        <div className="ct-card rounded-2xl p-10 text-center text-sm text-[#a8b2ca]">
-          No universities matched “{search}”.
+          <span className="text-sm">Loading your campus rooms…</span>
         </div>
       ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          {filteredUniversities.map((uni) => {
-            const stats = summaries[uni.slug];
-            const isMine = myUniversity?.slug === uni.slug;
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+          {campusRooms.map((room) => {
+            const stats = summaries[room.slug];
+            const liveCount = Math.max(0, forumCounts[room.slug] ?? 0);
             return (
               <button
-                key={uni.slug}
-                onClick={() => onSelectSlug(uni.slug)}
-                className={`text-left p-4 rounded-2xl border transition-all cursor-pointer flex items-center gap-3.5 hover:-translate-y-0.5 ${
-                  isMine
-                    ? 'bg-gradient-to-br from-[#9278ff]/20 to-[#54b8ff]/10 border-[#9278ff]/50'
-                    : 'ct-card hover:border-[#9278ff]/45'
-                }`}
+                key={room.slug}
+                onClick={() => onSelectSlug(room.slug)}
+                className={`text-left p-5 rounded-2xl bg-gradient-to-br ${room.accent} border transition-all cursor-pointer flex items-start gap-3.5 hover:-translate-y-0.5 shadow-md`}
               >
-                <div
-                  className={`w-12 h-12 rounded-2xl bg-gradient-to-br ${getUniGradient(uni)} border border-white/15 flex items-center justify-center text-white font-display font-extrabold text-xs shrink-0`}
-                >
-                  {getUniShortCode(uni).slice(0, 4)}
+                <div className="w-11 h-11 rounded-xl bg-[#090f1f]/65 border border-white/12 flex items-center justify-center shrink-0">
+                  {roomIcon(room.key)}
                 </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
-                    <span className="font-bold text-[15px] text-white truncate">{uni.name}</span>
-                    {isMine && (
-                      <span className="px-2 py-0.5 rounded-md bg-[#6ee7c2]/20 text-[#9ef3d5] text-[11px] font-bold shrink-0">
-                        You
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-[#a8b2ca] mt-1">
-                    <span>{uni.type}</span>
-                    <span>·</span>
-                    <span className="tabular-nums">
-                      {stats?.messageCount || 0} msgs (24h)
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-display font-bold text-base text-white truncate">
+                      {room.label}
                     </span>
-                    {Boolean(stats?.activeCount) && (
-                      <span className="text-[#6ee7c2] font-semibold tabular-nums">
-                        · {stats.activeCount} live
-                      </span>
-                    )}
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold tabular-nums shrink-0 ${
+                        liveCount > 0
+                          ? 'bg-[#6ee7c2]/20 text-[#9ef3d5]'
+                          : 'bg-white/[0.06] text-[#a8b2ca]'
+                      }`}
+                    >
+                      <Users className="w-3 h-3" />
+                      {liveCount} active
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#c8d2e8] leading-relaxed">
+                    {room.description}
+                  </p>
+                  <div className="text-[11px] text-[#9aa8c7] tabular-nums pt-0.5">
+                    {stats?.messageCount || 0} msgs (24h)
                   </div>
                 </div>
               </button>

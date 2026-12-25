@@ -159,6 +159,9 @@ export async function onRequestPost(context: CloudflarePagesContext): Promise<Re
         : [],
     showUniversityInGlobal: isSameBrowser ? Boolean(existingProfile.showUniversityInGlobal) : false,
     showInterestsInGlobal: isSameBrowser ? Boolean(existingProfile.showInterestsInGlobal) : false,
+    showUniversityInVoice: isSameBrowser ? Boolean(existingProfile.showUniversityInVoice) : false,
+    showDepartmentInVoice: isSameBrowser ? Boolean(existingProfile.showDepartmentInVoice) : false,
+    showInterestsInVoice: isSameBrowser ? Boolean(existingProfile.showInterestsInVoice) : false,
     verified: true,
     createdAt:
       isSameBrowser && existingProfile.createdAt ? existingProfile.createdAt : now,

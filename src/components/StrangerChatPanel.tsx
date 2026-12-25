@@ -206,9 +206,9 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
   const partnerSubline = (() => {
     if (mode === 'interest') {
       const parts: string[] = [];
-      if (partner?.university) parts.push(partner.university);
+      if (partner?.showUniversity && partner.university) parts.push(partner.university);
       if (sharedInterest) parts.push(`Shared: ${sharedInterest}`);
-      return parts.join(' · ') || 'Same university match';
+      return parts.join(' · ') || 'Matched by shared interest';
     }
     const parts: string[] = [];
     if (partner?.showUniversity && partner.university) {
@@ -310,7 +310,7 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
             <p className="text-sm text-[#a8b2ca] max-w-md leading-relaxed mb-2">
               {mode === 'global'
                 ? 'Meet a verified student from any university in Bangladesh — play Tic-Tac-Toe, RPS Duel, or drop your own Truth, Dare & Trivia.'
-                : 'Matches strictly with students from your own university who share your interests.'}
+                : 'Matches you with verified students from any university who share the interests saved in your Profile.'}
             </p>
             <p className="text-xs text-[#9ef3d5] mb-6 tabular-nums">
               {modeWaiting > 0
@@ -347,7 +347,7 @@ export const StrangerChatPanel: React.FC<StrangerChatProps> = ({
             </h2>
             <p className="text-sm text-[#a8b2ca] max-w-sm mb-3 leading-relaxed">
               {mode === 'interest'
-                ? 'Waiting for another student from your university with matching interests.'
+                ? 'Waiting for another verified student from any university with matching interests.'
                 : 'Waiting for another verified student to jump into Stranger Chat.'}
             </p>
             <div className="text-xs text-[#b7a7ff] tabular-nums mb-6">

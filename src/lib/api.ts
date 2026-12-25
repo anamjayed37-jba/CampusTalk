@@ -196,6 +196,9 @@ export const api = {
     customInterests: string[];
     showUniversityInGlobal: boolean;
     showInterestsInGlobal: boolean;
+    showUniversityInVoice: boolean;
+    showDepartmentInVoice: boolean;
+    showInterestsInVoice: boolean;
   }): Promise<{ profile: PublicProfile }> {
     return apiRequest('/api/profile', {
       method: 'PUT',

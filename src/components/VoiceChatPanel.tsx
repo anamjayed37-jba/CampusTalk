@@ -967,6 +967,7 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
   const partnerSubline = (() => {
     const parts: string[] = [];
     if (partner?.showUniversity && partner.university) parts.push(partner.university);
+    if (partner?.showUniversity && partner.department) parts.push(partner.department);
     if (partner?.showInterests && sharedInterest) parts.push(`Shared: ${sharedInterest}`);
     return parts.length > 0 ? parts.join(' · ') : 'Anonymous student';
   })();

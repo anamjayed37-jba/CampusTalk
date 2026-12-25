@@ -100,6 +100,7 @@ export const AppShell: React.FC<AppShellProps> = ({
 
   // Active University Forum selection & live event stream props
   const [activeForumSlug, setActiveForumSlug] = useState<string | null>(null);
+  const [forumCounts, setForumCounts] = useState<Record<string, number>>({});
   const [forumLiveEvent] = useState<ForumLiveEvent | null>(null);
   const [dmLiveEvent] = useState<DmLiveEvent | null>(null);
 
@@ -301,6 +302,9 @@ export const AppShell: React.FC<AppShellProps> = ({
         onSessionCleared: () => {
           void onResetSessionRef.current();
         },
+        onForumCounts: (counts) => {
+          setForumCounts(counts);
+        },
       }
     );
 
@@ -320,7 +324,18 @@ export const AppShell: React.FC<AppShellProps> = ({
     if (section === 'global' || section === 'voice' || section === 'interest') {
       void rtRef.current?.syncRoomHealth();
     }
+    if (section !== 'forums') {
+      rtRef.current?.enterForumRoom(null);
+    }
   }, [section]);
+
+  const handleEnterForumRoom = useCallback((roomKey: string | null) => {
+    rtRef.current?.enterForumRoom(roomKey);
+  }, []);
+
+  const handleWatchForumRooms = useCallback((roomKeys: string[]) => {
+    rtRef.current?.watchForumRooms(roomKeys);
+  }, []);
 
   const startQueue = useCallback((mode: 'global' | 'voice' | 'interest', interest?: string) => {
     if (!wsConnected || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
@@ -875,6 +890,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                 : undefined
             }
             onJumpToOtherMode={() => setSection(matchMode === 'voice' ? 'voice' : 'global')}
+            onEditProfile={() => setSection('profile')}
             onStartQueue={(interest) => startQueue('interest', interest)}
             onCancelSearch={cancelQueue}
             onSendStrangerMessage={sendStrangerMessage}
@@ -891,6 +907,9 @@ export const AppShell: React.FC<AppShellProps> = ({
             activeSlug={activeForumSlug}
             onSelectSlug={setActiveForumSlug}
             liveEvent={forumLiveEvent}
+            forumCounts={forumCounts}
+            onEnterForumRoom={handleEnterForumRoom}
+            onWatchForumRooms={handleWatchForumRooms}
             friendUids={friendUids}
             blockedUids={blockedUids}
             outgoingRequestUids={new Set(outgoingRequests.map((r) => r.toUid))}

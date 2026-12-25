@@ -137,31 +137,11 @@ function canPairDocs(me: QueueDocData, other: QueueDocData): { ok: boolean; shar
     return { ok: true, shared: canShow };
   }
 
-  // Interest Chat: STRICTLY same university + interest overlap
-  if (!me.universityKey || !other.universityKey || me.universityKey !== other.universityKey) {
+  // Interest Chat: match across ALL universities strictly on shared saved profile interests
+  if (me.interests.length === 0 || other.interests.length === 0 || !shared) {
     return { ok: false, shared: '' };
   }
-  const wantedA = me.queueInterest.toLowerCase();
-  const wantedB = other.queueInterest.toLowerCase();
-  const setA = new Set(me.interests.map((x) => x.toLowerCase()));
-  const setB = new Set(other.interests.map((x) => x.toLowerCase()));
-
-  if (wantedA && wantedA !== 'any interest' && !setB.has(wantedA) && wantedB !== wantedA) {
-    return { ok: false, shared: '' };
-  }
-  if (wantedB && wantedB !== 'any interest' && !setA.has(wantedB) && wantedA !== wantedB) {
-    return { ok: false, shared: '' };
-  }
-  if ((!wantedA || wantedA === 'any interest') && (!wantedB || wantedB === 'any interest')) {
-    if (me.interests.length > 0 && other.interests.length > 0 && !shared) {
-      return { ok: false, shared: '' };
-    }
-  }
-  const effectiveShared =
-    shared ||
-    (wantedA && wantedA !== 'any interest' ? me.queueInterest : '') ||
-    (wantedB && wantedB !== 'any interest' ? other.queueInterest : '');
-  return { ok: true, shared: effectiveShared };
+  return { ok: true, shared };
 }
 
 function extractPartnerFromRoom(room: LiveRoomDoc, myUid: string): StrangerPartner {
@@ -192,6 +172,7 @@ export interface FirestoreRealtimeCallbacks {
   onTyping: (isTyping: boolean) => void;
   onSlangBlocked: (reason: string) => void;
   onSessionCleared?: () => void;
+  onForumCounts?: (counts: Record<string, number>) => void;
 }
 
 export class FirestoreRealtimeClient {
@@ -221,6 +202,9 @@ export class FirestoreRealtimeClient {
   private presenceWsRetries = 0;
   private liveWsOnlineUids = new Set<string>();
   private liveWsOfflines = new Map<string, number>();
+  private activeForumRoom: string | null = null;
+  private watchedForumRooms: string[] = [];
+  private forumCounts: Record<string, number> = {};
   private partnerOfflineTimer: number | null = null;
   private sdkSnapshotReceived = false;
   private lastSdkSnapshotAt = 0;
@@ -310,6 +294,25 @@ export class FirestoreRealtimeClient {
 
   setMediaConnected(roomId: string | null) {
     this.mediaRoomId = roomId;
+  }
+
+  watchForumRooms(roomKeys: string[]) {
+    this.watchedForumRooms = roomKeys.slice(0, 10);
+    if (this.presenceWsConnected && this.watchedForumRooms.length > 0) {
+      this.sendPresenceWsJson({ type: 'forum:watch', rooms: this.watchedForumRooms });
+    }
+  }
+
+  enterForumRoom(roomKey: string | null) {
+    const clean = roomKey ? roomKey.trim() : null;
+    if (this.activeForumRoom === clean) return;
+    this.activeForumRoom = clean;
+    if (!this.presenceWsConnected) return;
+    if (clean && !this.isBackground) {
+      this.sendPresenceWsJson({ type: 'forum:enter', room: clean });
+    } else {
+      this.sendPresenceWsJson({ type: 'forum:leave' });
+    }
   }
 
   private isCallAudioLive(): boolean {
@@ -558,6 +561,12 @@ export class FirestoreRealtimeClient {
       this.presenceWsConnected = true;
       this.presenceWsRetries = 0;
       this.sendPresenceWsJson({ type: 'bg', bg: this.isBackground });
+      if (this.watchedForumRooms.length > 0) {
+        this.sendPresenceWsJson({ type: 'forum:watch', rooms: this.watchedForumRooms });
+      }
+      if (this.activeForumRoom && !this.isBackground) {
+        this.sendPresenceWsJson({ type: 'forum:enter', room: this.activeForumRoom });
+      }
     };
 
     sock.onmessage = (ev) => {
@@ -568,8 +577,12 @@ export class FirestoreRealtimeClient {
         recentOfflines?: Array<[string, number]>;
         online?: string;
         offline?: string;
+        events?: Array<{ online?: string; offline?: string; at?: number }>;
         at?: number;
         serverNow?: number;
+        room?: string;
+        count?: number;
+        counts?: Record<string, number>;
       };
       try {
         msg = JSON.parse(ev.data);
@@ -578,6 +591,16 @@ export class FirestoreRealtimeClient {
       }
       if (typeof msg.serverNow === 'number' && msg.serverNow > 0) {
         this.calibrateServerClock(msg.serverNow);
+      }
+      if (msg.type === 'forum:counts' && msg.counts && typeof msg.counts === 'object') {
+        this.forumCounts = { ...this.forumCounts, ...msg.counts };
+        this.cb.onForumCounts?.({ ...this.forumCounts });
+        return;
+      }
+      if (msg.type === 'forum:count' && typeof msg.room === 'string' && typeof msg.count === 'number') {
+        this.forumCounts = { ...this.forumCounts, [msg.room]: Math.max(0, msg.count) };
+        this.cb.onForumCounts?.({ ...this.forumCounts });
+        return;
       }
       if (msg.type === 'presence:snapshot') {
         this.liveWsOnlineUids = new Set(Array.isArray(msg.onlineUids) ? msg.onlineUids : []);
@@ -592,22 +615,21 @@ export class FirestoreRealtimeClient {
         this.evaluatePresence();
         return;
       }
-      if (msg.type === 'presence:delta') {
-        if (msg.online) {
-          this.liveWsOnlineUids.add(msg.online);
-          this.liveWsOfflines.delete(msg.online);
-          if (msg.online === this.currentPartnerUid) {
+      const applyDelta = (item: { online?: string; offline?: string; at?: number }) => {
+        if (item.online) {
+          this.liveWsOnlineUids.add(item.online);
+          this.liveWsOfflines.delete(item.online);
+          if (item.online === this.currentPartnerUid) {
             this.clearPartnerOfflineTimer();
           }
-          this.evaluatePresence();
-        } else if (msg.offline) {
-          this.liveWsOnlineUids.delete(msg.offline);
-          this.liveWsOfflines.set(msg.offline, typeof msg.at === 'number' ? msg.at : this.estimatedServerNow());
-          this.evaluatePresence();
-          // If our active chat/voice partner completely closed or killed their app,
-          // leave cleanly after a brief 4.5s reconnect grace window.
-          if (this.currentRoomId && msg.offline === this.currentPartnerUid) {
-            const targetPartner = msg.offline;
+        } else if (item.offline) {
+          this.liveWsOnlineUids.delete(item.offline);
+          this.liveWsOfflines.set(
+            item.offline,
+            typeof item.at === 'number' ? item.at : this.estimatedServerNow()
+          );
+          if (this.currentRoomId && item.offline === this.currentPartnerUid) {
+            const targetPartner = item.offline;
             const targetRoom = this.currentRoomId;
             this.clearPartnerOfflineTimer();
             this.partnerOfflineTimer = window.setTimeout(() => {
@@ -625,6 +647,13 @@ export class FirestoreRealtimeClient {
             }, 4_500);
           }
         }
+      };
+      if (msg.type === 'presence:delta') {
+        applyDelta(msg);
+        this.evaluatePresence();
+      } else if (msg.type === 'presence:deltas' && Array.isArray(msg.events)) {
+        for (const evItem of msg.events) applyDelta(evItem);
+        this.evaluatePresence();
       }
     };
 
@@ -815,6 +844,9 @@ export class FirestoreRealtimeClient {
         this.isBackground = true;
         // Keep /ws-presence open when minimized (Recent Apps) so the user stays ONLINE until the app is actually killed!
         this.sendPresenceWsJson({ type: 'bg', bg: true });
+        if (this.activeForumRoom) {
+          this.sendPresenceWsJson({ type: 'forum:leave' });
+        }
         if (this.currentRoomId) {
           if (typeof navigator === 'undefined' || navigator.onLine !== false) {
             void this.writePresenceViaRest(true);
@@ -833,6 +865,9 @@ export class FirestoreRealtimeClient {
       this.closeBeaconSent = false;
       this.connectPresenceWs();
       this.sendPresenceWsJson({ type: 'bg', bg: false });
+      if (this.activeForumRoom) {
+        this.sendPresenceWsJson({ type: 'forum:enter', room: this.activeForumRoom });
+      }
       this.postTabSync('tab:claim');
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         this.goOffline();
@@ -1271,18 +1306,43 @@ export class FirestoreRealtimeClient {
     this.cb.onQueueJoined(mode);
     void this.writePresence();
 
-    const showUni = mode === 'interest' ? true : Boolean(this.profile.showUniversityInGlobal);
-    const showInt = mode === 'interest' ? true : Boolean(this.profile.showInterestsInGlobal);
     const allInterests = Array.from(
       new Set([...(this.profile.interests || []), ...(this.profile.customInterests || [])])
     ).slice(0, 8);
+    const isVoice = mode === 'voice';
+    const isInterest = mode === 'interest';
+    const voiceShowUni = Boolean(this.profile.showUniversityInVoice);
+    const voiceShowDept = Boolean(this.profile.showDepartmentInVoice);
+    const voiceShowInt = Boolean(this.profile.showInterestsInVoice);
+    const showUni = isVoice
+      ? voiceShowUni || voiceShowDept
+      : Boolean(this.profile.showUniversityInGlobal);
+    const showInt = isVoice
+      ? voiceShowInt
+      : isInterest
+        ? true
+        : Boolean(this.profile.showInterestsInGlobal);
+    const effectiveUni = isVoice
+      ? voiceShowUni
+        ? this.profile.university.slice(0, 120)
+        : ''
+      : showUni
+        ? this.profile.university.slice(0, 120)
+        : '';
+    const effectiveDept = isVoice
+      ? voiceShowDept
+        ? this.profile.department.slice(0, 100)
+        : ''
+      : showUni
+        ? this.profile.department.slice(0, 100)
+        : '';
 
     const myQueueDoc: Record<string, unknown> = {
       uid: this.profile.uid,
       nickname: this.profile.nickname.slice(0, 24),
-      university: showUni ? this.profile.university.slice(0, 120) : '',
-      universityKey: showUni || mode === 'interest' ? this.profile.university.trim().toLowerCase().slice(0, 120) : '',
-      department: showUni ? this.profile.department.slice(0, 100) : '',
+      university: effectiveUni,
+      universityKey: effectiveUni ? effectiveUni.trim().toLowerCase().slice(0, 120) : '',
+      department: effectiveDept,
       interests: showInt ? allInterests : [],
       showUniversityInGlobal: showUni,
       showInterestsInGlobal: showInt,
@@ -1329,29 +1389,33 @@ export class FirestoreRealtimeClient {
     });
 
     this.matchPollCount = 0;
-    const scheduleNextPair = () => {
+    const scheduleNextPair = (fastContention = false) => {
       if (!this.active || !this.currentQueueMode || this.queueEpoch !== myEpoch || this.currentRoomId) {
         return;
       }
-      const baseMs = this.matchPollCount >= 4 ? MATCH_POLL_BACKOFF_MS : MATCH_POLL_FAST_MS;
-      const jitter = Math.floor(Math.random() * 1100);
+      const baseMs = fastContention
+        ? 450
+        : this.matchPollCount >= 4
+          ? MATCH_POLL_BACKOFF_MS
+          : MATCH_POLL_FAST_MS;
+      const jitter = Math.floor(Math.random() * (fastContention ? 650 : 1100));
       this.matchPollTimeout = window.setTimeout(() => {
         if (!this.active || !this.currentQueueMode || this.queueEpoch !== myEpoch || this.currentRoomId) {
           return;
         }
         this.matchPollCount += 1;
-        void this.tryPair(myEpoch).finally(() => {
-          scheduleNextPair();
+        void this.tryPair(myEpoch).then((contended) => {
+          scheduleNextPair(contended);
         });
       }, baseMs + jitter);
     };
 
-    void this.tryPair(myEpoch).finally(() => {
-      scheduleNextPair();
+    void this.tryPair(myEpoch).then((contended) => {
+      scheduleNextPair(contended);
     });
   }
 
-  private async tryPair(myEpoch: number) {
+  private async tryPair(myEpoch: number): Promise<boolean> {
     if (
       !this.active ||
       isFirestoreQuotaPaused() ||
@@ -1360,24 +1424,46 @@ export class FirestoreRealtimeClient {
       this.currentRoomId ||
       this.isPairing
     ) {
-      return;
+      return false;
     }
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-      return;
+      return false;
     }
     this.isPairing = true;
     try {
-      const showUni = this.currentQueueMode === 'interest' ? true : Boolean(this.profile.showUniversityInGlobal);
-      const showInt = this.currentQueueMode === 'interest' ? true : Boolean(this.profile.showInterestsInGlobal);
+      const isVoice = this.currentQueueMode === 'voice';
+      const isInterest = this.currentQueueMode === 'interest';
+      const voiceShowUni = Boolean(this.profile.showUniversityInVoice);
+      const voiceShowDept = Boolean(this.profile.showDepartmentInVoice);
+      const voiceShowInt = Boolean(this.profile.showInterestsInVoice);
+      const showUni = isVoice
+        ? voiceShowUni || voiceShowDept
+        : Boolean(this.profile.showUniversityInGlobal);
+      const showInt = isVoice
+        ? voiceShowInt
+        : isInterest
+          ? true
+          : Boolean(this.profile.showInterestsInGlobal);
+      const effectiveUni = isVoice
+        ? voiceShowUni
+          ? this.profile.university.slice(0, 120)
+          : ''
+        : showUni
+          ? this.profile.university.slice(0, 120)
+          : '';
+      const effectiveDept = isVoice
+        ? voiceShowDept
+          ? this.profile.department.slice(0, 100)
+          : ''
+        : showUni
+          ? this.profile.department.slice(0, 100)
+          : '';
       const me: QueueDocData = {
         uid: this.profile.uid,
         nickname: this.profile.nickname.slice(0, 24),
-        university: showUni ? this.profile.university.slice(0, 120) : '',
-        universityKey:
-          showUni || this.currentQueueMode === 'interest'
-            ? this.profile.university.trim().toLowerCase().slice(0, 120)
-            : '',
-        department: showUni ? this.profile.department.slice(0, 100) : '',
+        university: effectiveUni,
+        universityKey: effectiveUni ? effectiveUni.trim().toLowerCase().slice(0, 120) : '',
+        department: effectiveDept,
         interests: showInt
           ? Array.from(new Set([...(this.profile.interests || []), ...(this.profile.customInterests || [])])).slice(0, 8)
           : [],
@@ -1397,10 +1483,10 @@ export class FirestoreRealtimeClient {
         collection(db, 'liveQueues'),
         where('mode', '==', me.mode),
         where('status', '==', 'waiting'),
-        limit(15)
+        limit(50)
       );
       const snap = await getDocs(q);
-      if (!this.active || this.queueEpoch !== myEpoch || this.currentRoomId) return;
+      if (!this.active || this.queueEpoch !== myEpoch || this.currentRoomId) return false;
 
       const serverNow = this.estimatedServerNow();
       const candidates: QueueDocData[] = [];
@@ -1444,7 +1530,7 @@ export class FirestoreRealtimeClient {
       }
 
       const pick = chosen || (candidates.length === 1 ? skipFallback : null);
-      if (!pick || !this.active || this.queueEpoch !== myEpoch || this.currentRoomId) return;
+      if (!pick || !this.active || this.queueEpoch !== myEpoch || this.currentRoomId) return false;
 
       const roomId = `${[me.uid, pick.other.uid].sort().join('_')}_${Date.now()}`;
       const matched = await runTransaction(db, async (tx) => {
@@ -1459,10 +1545,10 @@ export class FirestoreRealtimeClient {
 
         const roomRef = doc(db, 'liveRooms', roomId);
         const participants = [m.uid, o.uid].sort();
-        const showUniM = m.mode === 'interest' ? true : m.showUniversityInGlobal;
-        const showIntM = m.mode === 'interest' ? true : m.showInterestsInGlobal;
-        const showUniO = m.mode === 'interest' ? true : o.showUniversityInGlobal;
-        const showIntO = m.mode === 'interest' ? true : o.showInterestsInGlobal;
+        const showUniM = Boolean(m.showUniversityInGlobal);
+        const showIntM = m.mode === 'interest' ? true : Boolean(m.showInterestsInGlobal);
+        const showUniO = Boolean(o.showUniversityInGlobal);
+        const showIntO = o.mode === 'interest' ? true : Boolean(o.showInterestsInGlobal);
 
         tx.set(roomRef, {
           participants,
@@ -1511,21 +1597,23 @@ export class FirestoreRealtimeClient {
             endedReason: 'left',
             updatedAt: serverTimestamp(),
           }).catch(() => {});
-          return;
+          return false;
         }
         this.queueEpoch += 1;
         this.stopQueueWatch();
         void this.enterRoom(roomId);
       }
+      return !matched;
     } catch (err) {
       if (isFirestoreQuotaError(err)) {
         tripFirestoreQuotaPause();
         this.stopQueueWatch();
         this.cb.onQueueLeft();
-        return;
+        return false;
       }
-      // Contention with another matcher is harmless; next poll retries cleanly
+      // Contention with another matcher is harmless; retry quickly with jitter
       console.debug('Queue pairing retry:', err);
+      return true;
     } finally {
       this.isPairing = false;
     }

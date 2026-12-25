@@ -383,6 +383,9 @@ app.post('/api/auth/enter', async (req, res) => {
     customInterests: isSameBrowser && existingProfile ? existingProfile.customInterests : [],
     showUniversityInGlobal: isSameBrowser && existingProfile ? Boolean(existingProfile.showUniversityInGlobal) : false,
     showInterestsInGlobal: isSameBrowser && existingProfile ? Boolean(existingProfile.showInterestsInGlobal) : false,
+    showUniversityInVoice: isSameBrowser && existingProfile ? Boolean(existingProfile.showUniversityInVoice) : false,
+    showDepartmentInVoice: isSameBrowser && existingProfile ? Boolean(existingProfile.showDepartmentInVoice) : false,
+    showInterestsInVoice: isSameBrowser && existingProfile ? Boolean(existingProfile.showInterestsInVoice) : false,
     verified: true,
     createdAt: isSameBrowser && existingProfile?.createdAt ? existingProfile.createdAt : now,
     updatedAt: now,
@@ -502,6 +505,18 @@ app.put('/api/profile', requireAuth, (req: AuthedRequest, res) => {
     customInterests,
     showUniversityInGlobal: Boolean(req.body?.showUniversityInGlobal),
     showInterestsInGlobal: Boolean(req.body?.showInterestsInGlobal),
+    showUniversityInVoice:
+      req.body?.showUniversityInVoice !== undefined
+        ? Boolean(req.body.showUniversityInVoice)
+        : Boolean(existing.showUniversityInVoice),
+    showDepartmentInVoice:
+      req.body?.showDepartmentInVoice !== undefined
+        ? Boolean(req.body.showDepartmentInVoice)
+        : Boolean(existing.showDepartmentInVoice),
+    showInterestsInVoice:
+      req.body?.showInterestsInVoice !== undefined
+        ? Boolean(req.body.showInterestsInVoice)
+        : Boolean(existing.showInterestsInVoice),
     updatedAt: Date.now(),
   };
 
@@ -1301,6 +1316,8 @@ interface LivePresenceWsPeer {
   isAlive: boolean;
   isBg: boolean;
   explicitBye: boolean;
+  activeForumRoom: string | null;
+  watchedForumRooms: Set<string>;
   limiter: SlidingRateLimiter;
 }
 
@@ -1314,11 +1331,148 @@ const livePresenceByUid = new Map<string, Set<string>>();
 const pendingOfflineTimers = new Map<string, NodeJS.Timeout>();
 const recentOfflineAt = new Map<string, number>();
 
-function broadcastPresenceDelta(payload: Record<string, unknown>, excludeId?: string) {
-  const serialized = JSON.stringify(payload);
+// RAM-only live forum room attendance: roomKey -> uid -> Set<peerId>
+const forumRoomByUid = new Map<string, Map<string, Set<string>>>();
+// Scoped count subscribers: roomKey -> Set<peerId>
+const forumRoomWatchers = new Map<string, Set<string>>();
+
+function getForumRoomActiveCount(roomKey: string): number {
+  const byUid = forumRoomByUid.get(roomKey);
+  return byUid ? byUid.size : 0;
+}
+
+function broadcastForumRoomCount(roomKey: string) {
+  const watchers = forumRoomWatchers.get(roomKey);
+  if (!watchers || watchers.size === 0) return;
+  const payload = JSON.stringify({
+    type: 'forum:count',
+    room: roomKey,
+    count: getForumRoomActiveCount(roomKey),
+  });
+  for (const pid of watchers) {
+    const p = livePresencePeers.get(pid);
+    if (p) safeSendRaw(p.ws, payload);
+  }
+}
+
+function addForumWatcher(peer: LivePresenceWsPeer, roomKey: string) {
+  if (peer.watchedForumRooms.has(roomKey)) return;
+  peer.watchedForumRooms.add(roomKey);
+  let watchers = forumRoomWatchers.get(roomKey);
+  if (!watchers) {
+    watchers = new Set();
+    forumRoomWatchers.set(roomKey, watchers);
+  }
+  watchers.add(peer.id);
+}
+
+function removeAllForumWatchers(peer: LivePresenceWsPeer) {
+  for (const roomKey of peer.watchedForumRooms) {
+    const watchers = forumRoomWatchers.get(roomKey);
+    if (watchers) {
+      watchers.delete(peer.id);
+      if (watchers.size === 0) forumRoomWatchers.delete(roomKey);
+    }
+  }
+  peer.watchedForumRooms.clear();
+}
+
+function leaveLiveForumRoom(peer: LivePresenceWsPeer) {
+  const prevRoom = peer.activeForumRoom;
+  if (!prevRoom) return;
+  peer.activeForumRoom = null;
+  const byUid = forumRoomByUid.get(prevRoom);
+  if (byUid) {
+    const peerSet = byUid.get(peer.uid);
+    if (peerSet) {
+      peerSet.delete(peer.id);
+      if (peerSet.size === 0) {
+        byUid.delete(peer.uid);
+        if (byUid.size === 0) forumRoomByUid.delete(prevRoom);
+        broadcastForumRoomCount(prevRoom);
+      }
+    }
+  }
+}
+
+function enterLiveForumRoom(peer: LivePresenceWsPeer, roomKey: string) {
+  if (peer.activeForumRoom === roomKey) {
+    safeSend(peer.ws, {
+      type: 'forum:count',
+      room: roomKey,
+      count: getForumRoomActiveCount(roomKey),
+    });
+    return;
+  }
+  leaveLiveForumRoom(peer);
+  peer.activeForumRoom = roomKey;
+  addForumWatcher(peer, roomKey);
+  let byUid = forumRoomByUid.get(roomKey);
+  if (!byUid) {
+    byUid = new Map();
+    forumRoomByUid.set(roomKey, byUid);
+  }
+  let peerSet = byUid.get(peer.uid);
+  const wasFirstForUid = !peerSet || peerSet.size === 0;
+  if (!peerSet) {
+    peerSet = new Set();
+    byUid.set(peer.uid, peerSet);
+  }
+  peerSet.add(peer.id);
+  if (wasFirstForUid) {
+    broadcastForumRoomCount(roomKey);
+  } else {
+    safeSend(peer.ws, {
+      type: 'forum:count',
+      room: roomKey,
+      count: getForumRoomActiveCount(roomKey),
+    });
+  }
+}
+
+// Coalesced presence delta queue (prevents O(N^2) broadcast storms at thousands of concurrent users)
+const pendingPresenceDeltas: Array<{ type: 'presence:delta'; online?: string; offline?: string; at: number; excludeId?: string }> = [];
+let presenceDeltaFlushTimer: NodeJS.Timeout | null = null;
+
+function flushPresenceDeltas() {
+  presenceDeltaFlushTimer = null;
+  if (pendingPresenceDeltas.length === 0) return;
+  const batch = pendingPresenceDeltas.splice(0, 200);
+  if (pendingPresenceDeltas.length > 0) {
+    presenceDeltaFlushTimer = setTimeout(flushPresenceDeltas, 400);
+  }
+  if (batch.length === 1) {
+    const item = batch[0];
+    const serialized = JSON.stringify({
+      type: 'presence:delta',
+      ...(item.online ? { online: item.online } : { offline: item.offline }),
+      at: item.at,
+    });
+    for (const peer of livePresencePeers.values()) {
+      if (item.excludeId && peer.id === item.excludeId) continue;
+      safeSendRaw(peer.ws, serialized);
+    }
+    return;
+  }
+  const serialized = JSON.stringify({
+    type: 'presence:deltas',
+    events: batch.map(({ online, offline, at }) => ({
+      ...(online ? { online } : { offline }),
+      at,
+    })),
+  });
   for (const peer of livePresencePeers.values()) {
-    if (excludeId && peer.id === excludeId) continue;
     safeSendRaw(peer.ws, serialized);
+  }
+}
+
+function broadcastPresenceDelta(
+  payload: { type: 'presence:delta'; online?: string; offline?: string; at: number },
+  excludeId?: string
+) {
+  pendingPresenceDeltas.push({ ...payload, excludeId });
+  if (!presenceDeltaFlushTimer) {
+    presenceDeltaFlushTimer = setTimeout(flushPresenceDeltas, 350);
   }
 }
 
@@ -1349,6 +1503,21 @@ const presencePingTimer = setInterval(() => {
   }
 }, 10_000);
 
+const voiceRelayPingTimer = setInterval(() => {
+  for (const peer of voiceRelayPeers.values()) {
+    if (!peer.isAlive) {
+      peer.ws.terminate();
+      continue;
+    }
+    peer.isAlive = false;
+    try {
+      peer.ws.ping();
+    } catch {
+      peer.ws.terminate();
+    }
+  }
+}, 15_000);
+
 livePresenceWss.on('error', (err) => {
   console.error('[ws-presence] server error:', err);
 });
@@ -1373,6 +1542,8 @@ livePresenceWss.on('connection', (ws, req) => {
     isAlive: true,
     isBg: false,
     explicitBye: false,
+    activeForumRoom: null,
+    watchedForumRooms: new Set(),
     limiter: new SlidingRateLimiter(),
   };
 
@@ -1421,17 +1592,47 @@ livePresenceWss.on('connection', (ws, req) => {
   });
 
   ws.on('message', (raw) => {
-    if (!peer.limiter.allow('ctl', 20, 5_000)) return;
+    if (!peer.limiter.allow('ctl', 30, 5_000)) return;
     try {
-      const msg = JSON.parse(raw.toString()) as { type?: string; bg?: boolean };
+      const msg = JSON.parse(raw.toString()) as {
+        type?: string;
+        bg?: boolean;
+        room?: string;
+        rooms?: unknown;
+      };
       if (msg.type === 'bg') {
         peer.isBg = Boolean(msg.bg);
+        if (peer.isBg) leaveLiveForumRoom(peer);
       } else if (msg.type === 'bye') {
         peer.explicitBye = true;
+        leaveLiveForumRoom(peer);
         ws.close(1000, 'Bye');
       } else if (msg.type === 'ping') {
         peer.isAlive = true;
         safeSend(ws, { type: 'pong', serverNow: Date.now() });
+      } else if (msg.type === 'forum:watch' && Array.isArray(msg.rooms)) {
+        const counts: Record<string, number> = {};
+        const nextRooms = msg.rooms
+          .filter((r): r is string => typeof r === 'string' && VOICE_ID_RE.test(r.trim()))
+          .map((r) => r.trim())
+          .slice(0, 10);
+        removeAllForumWatchers(peer);
+        for (const r of nextRooms) {
+          addForumWatcher(peer, r);
+          counts[r] = getForumRoomActiveCount(r);
+        }
+        if (peer.activeForumRoom) {
+          addForumWatcher(peer, peer.activeForumRoom);
+          counts[peer.activeForumRoom] = getForumRoomActiveCount(peer.activeForumRoom);
+        }
+        safeSend(ws, { type: 'forum:counts', counts });
+      } else if (msg.type === 'forum:enter') {
+        const roomKey = typeof msg.room === 'string' ? msg.room.trim() : '';
+        if (VOICE_ID_RE.test(roomKey)) {
+          enterLiveForumRoom(peer, roomKey);
+        }
+      } else if (msg.type === 'forum:leave') {
+        leaveLiveForumRoom(peer);
       }
     } catch {
       // ignore malformed frame
@@ -1439,6 +1640,8 @@ livePresenceWss.on('connection', (ws, req) => {
   });
 
   ws.on('close', () => {
+    leaveLiveForumRoom(peer);
+    removeAllForumWatchers(peer);
     livePresencePeers.delete(peerId);
     const prevIpCount = connectionsByIp.get(peer.ip) || 1;
     if (prevIpCount <= 1) connectionsByIp.delete(peer.ip);
@@ -1556,7 +1759,7 @@ const friendSubscribers = new Map<string, Set<string>>();
 const forumSubscribers = new Map<string, Set<string>>();
 const rooms = new Map<string, ActiveRoom>();
 const globalQueue = new Set<string>();
-const interestQueueByUni = new Map<string, Set<string>>();
+const interestQueue = new Set<string>();
 
 function safeSendRaw(ws: WebSocket, serialized: string) {
   if (ws.readyState !== WebSocket.OPEN) return;
@@ -1576,12 +1779,8 @@ function removeFromQueue(meta: ClientMeta) {
   if (!meta.queueMode) return;
   if (meta.queueMode === 'global') {
     globalQueue.delete(meta.id);
-  } else if (meta.queueMode === 'interest' && meta.universityKey) {
-    const bucket = interestQueueByUni.get(meta.universityKey);
-    if (bucket) {
-      bucket.delete(meta.id);
-      if (bucket.size === 0) interestQueueByUni.delete(meta.universityKey);
-    }
+  } else if (meta.queueMode === 'interest') {
+    interestQueue.delete(meta.id);
   }
   meta.queueMode = null;
 }
@@ -1594,13 +1793,8 @@ function addToQueue(meta: ClientMeta, mode: MatchMode, interest: string) {
 
   if (mode === 'global') {
     globalQueue.add(meta.id);
-  } else if (meta.universityKey) {
-    let bucket = interestQueueByUni.get(meta.universityKey);
-    if (!bucket) {
-      bucket = new Set();
-      interestQueueByUni.set(meta.universityKey, bucket);
-    }
-    bucket.add(meta.id);
+  } else {
+    interestQueue.add(meta.id);
   }
 }
 
@@ -1696,13 +1890,11 @@ function getPresenceSnapshot() {
       allWaitingSet.add(c.uid);
     }
   }
-  for (const bucket of interestQueueByUni.values()) {
-    for (const cid of bucket) {
-      const c = clients.get(cid);
-      if (c && c.uid) {
-        interestWaitingSet.add(c.uid);
-        allWaitingSet.add(c.uid);
-      }
+  for (const cid of interestQueue) {
+    const c = clients.get(cid);
+    if (c && c.uid) {
+      interestWaitingSet.add(c.uid);
+      allWaitingSet.add(c.uid);
     }
   }
 
@@ -1770,21 +1962,13 @@ function canMatch(a: ClientMeta, b: ClientMeta, ignoreSkipCooldown: boolean): bo
 
   if (a.queueMode === 'global') return true;
 
-  if (!a.universityKey || !b.universityKey || a.universityKey !== b.universityKey) return false;
-  const wantedA = a.queueInterestLower;
-  const wantedB = b.queueInterestLower;
-  if (wantedA && wantedA !== 'any interest' && !b.interestsSet.has(wantedA) && wantedB !== wantedA) return false;
-  if (wantedB && wantedB !== 'any interest' && !a.interestsSet.has(wantedB) && wantedA !== wantedB) return false;
-  if ((!wantedA || wantedA === 'any interest') && (!wantedB || wantedB === 'any interest')) {
-    if (a.interestsSet.size > 0 && b.interestsSet.size > 0) {
-      return hasAnySharedInterest(a, b);
-    }
-  }
-  return true;
+  // Interest Chat: match across ALL universities strictly on shared saved profile interests
+  if (a.interestsSet.size === 0 || b.interestsSet.size === 0) return false;
+  return hasAnySharedInterest(a, b);
 }
 
 function buildPartnerPayload(partner: ClientMeta, mode: MatchMode) {
-  const showUni = mode === 'interest' ? true : partner.showUniversityInGlobal;
+  const showUni = partner.showUniversityInGlobal;
   const showInt = mode === 'interest' ? true : partner.showInterestsInGlobal;
   return {
     uid: partner.uid,
@@ -1799,8 +1983,7 @@ function buildPartnerPayload(partner: ClientMeta, mode: MatchMode) {
 
 function tryMatch(client: ClientMeta) {
   if (!client.queueMode || client.activeRoomId) return;
-  const bucket =
-    client.queueMode === 'global' ? globalQueue : interestQueueByUni.get(client.universityKey);
+  const bucket = client.queueMode === 'global' ? globalQueue : interestQueue;
   if (!bucket || bucket.size < 2) return;
 
   let chosen: ClientMeta | null = null;
@@ -1907,18 +2090,6 @@ const heartbeatTimer = setInterval(() => {
       meta.ws.terminate();
     }
   }
-  for (const peer of voiceRelayPeers.values()) {
-    if (!peer.isAlive) {
-      peer.ws.terminate();
-      continue;
-    }
-    peer.isAlive = false;
-    try {
-      peer.ws.ping();
-    } catch {
-      peer.ws.terminate();
-    }
-  }
 }, HEARTBEAT_INTERVAL_MS);
 
 wss.on('error', (err) => {
@@ -1928,8 +2099,10 @@ wss.on('error', (err) => {
 wss.on('close', () => {
   clearInterval(heartbeatTimer);
   clearInterval(presencePingTimer);
+  clearInterval(voiceRelayPingTimer);
   clearInterval(forumCleanupTimer);
   if (presenceTimer) clearTimeout(presenceTimer);
+  if (presenceDeltaFlushTimer) clearTimeout(presenceDeltaFlushTimer);
 });
 
 wss.on('connection', (ws, req) => {
@@ -2032,7 +2205,6 @@ wss.on('connection', (ws, req) => {
       }
 
       const profile = store.profiles[verifiedUid];
-      const prevUniKey = meta.universityKey;
       meta.nickname = profile?.nickname || 'Student';
       meta.university = profile?.university || '';
       meta.universityKey = meta.university.toLowerCase();
@@ -2048,24 +2220,6 @@ wss.on('connection', (ws, req) => {
       const nextFriends = new Set(Object.keys(store.friends[verifiedUid] || {}));
       registerFriendSubscriptions(meta, nextFriends);
       meta.blockedUids = new Set(Object.keys(store.blocked[verifiedUid] || {}));
-
-      if (meta.queueMode === 'interest' && prevUniKey !== meta.universityKey) {
-        if (prevUniKey) {
-          const oldBucket = interestQueueByUni.get(prevUniKey);
-          if (oldBucket) {
-            oldBucket.delete(meta.id);
-            if (oldBucket.size === 0) interestQueueByUni.delete(prevUniKey);
-          }
-        }
-        if (meta.universityKey) {
-          let newBucket = interestQueueByUni.get(meta.universityKey);
-          if (!newBucket) {
-            newBucket = new Set();
-            interestQueueByUni.set(meta.universityKey, newBucket);
-          }
-          newBucket.add(meta.id);
-        }
-      }
 
       safeSend(ws, { type: 'auth:ready', uid: verifiedUid });
       sendFriendOnlineStatus(meta);
