@@ -210,6 +210,13 @@ export class FirestoreRealtimeClient {
   private sweepTimer: number | null = null;
   private matchPollTimer: number | null = null;
   private restPollTimer: number | null = null;
+  private presenceWs: WebSocket | null = null;
+  private presenceWsConnected = false;
+  private presenceWsRetryTimer: number | null = null;
+  private presenceWsRetries = 0;
+  private liveWsOnlineUids = new Set<string>();
+  private liveWsOfflines = new Map<string, number>();
+  private partnerOfflineTimer: number | null = null;
   private sdkSnapshotReceived = false;
   private lastSdkSnapshotAt = 0;
   private serverClockOffsetMs = 0;
@@ -340,11 +347,24 @@ export class FirestoreRealtimeClient {
       const uid = data.uid;
       if (!uid || liveUids.has(uid)) continue;
       const isSelf = uid === this.profile.uid;
-      // Only active 1-on-1 chats get a short background grace window (2 min) so minimized
-      // mobile tabs with Wi-Fi ON stay connected; browsing/waiting tabs expire in 14s to prevent ghost counts.
-      const isBgChat = Boolean(data.isBackground && data.status === 'chatting');
-      const staleLimit = isBgChat ? BACKGROUND_CHAT_STALE_MS : PRESENCE_STALE_MS;
-      if (!isSelf && data.lastMs > 0 && now - data.lastMs > staleLimit) continue;
+      if (!isSelf) {
+        const offlineAt = this.liveWsOfflines.get(uid);
+        if (offlineAt) {
+          // Skip immediately if the user's tab closed or mobile app was killed,
+          // unless Firestore received a strictly newer heartbeat after that disconnect.
+          if (!data.lastMs || data.lastMs <= offlineAt + 2_000) {
+            continue;
+          }
+          this.liveWsOfflines.delete(uid);
+        }
+        // Keep users online if their live WebSocket is still open (including minimized in Recent Apps).
+        const wsAlive = this.presenceWsConnected && this.liveWsOnlineUids.has(uid);
+        if (!wsAlive) {
+          const isBgChat = Boolean(data.isBackground && data.status === 'chatting');
+          const staleLimit = isBgChat ? BACKGROUND_CHAT_STALE_MS : PRESENCE_STALE_MS;
+          if (data.lastMs > 0 && now - data.lastMs > staleLimit) continue;
+        }
+      }
       liveUids.add(uid);
       online += 1;
       if (this.friendUids.has(uid)) {
@@ -359,6 +379,18 @@ export class FirestoreRealtimeClient {
         if (data.queueMode === 'global') globalWaiting += 1;
         else if (data.queueMode === 'voice') voiceWaiting += 1;
         else if (data.queueMode === 'interest') interestWaiting += 1;
+      }
+    }
+
+    // Count live WebSocket-connected users instantly even before their first Firestore snapshot arrives
+    if (this.presenceWsConnected) {
+      for (const uid of this.liveWsOnlineUids) {
+        if (!uid || liveUids.has(uid)) continue;
+        liveUids.add(uid);
+        online += 1;
+        if (this.friendUids.has(uid)) {
+          onlineFriends.add(uid);
+        }
       }
     }
 
@@ -377,23 +409,201 @@ export class FirestoreRealtimeClient {
     this.cb.onOnlineFriends(onlineFriends);
 
     // Auto-exit active 1-on-1 chat immediately if partner's device truly went offline or closed the tab.
-    // Minimized mobile tabs in an active chat stay connected up to BACKGROUND_CHAT_STALE_MS (refreshed by heartbeat while Wi-Fi is ON).
+    // Minimized mobile tabs in an active chat stay connected while WebSocket or heartbeat stays alive.
     if (
       this.currentRoomId &&
       this.currentPartnerUid &&
       this.hasPresenceBaseline &&
       Date.now() - this.roomJoinedAt > PARTNER_GRACE_MS
     ) {
-      const partnerEntry = this.latestPresenceEntries.find((e) => e.uid === this.currentPartnerUid);
-      const partnerBgChat = Boolean(partnerEntry?.isBackground && partnerEntry?.status === 'chatting');
-      const partnerLimit = partnerBgChat ? BACKGROUND_CHAT_STALE_MS : PRESENCE_STALE_MS;
-      const partnerStale =
-        !partnerEntry ||
-        (partnerEntry.lastMs > 0 && now - partnerEntry.lastMs > partnerLimit);
-      if (partnerStale) {
-        void this.leaveRoom('disconnected', true);
+      const wsPartnerAlive = this.presenceWsConnected && this.liveWsOnlineUids.has(this.currentPartnerUid);
+      if (!wsPartnerAlive) {
+        const partnerEntry = this.latestPresenceEntries.find((e) => e.uid === this.currentPartnerUid);
+        const partnerBgChat = Boolean(partnerEntry?.isBackground && partnerEntry?.status === 'chatting');
+        const partnerLimit = partnerBgChat ? BACKGROUND_CHAT_STALE_MS : PRESENCE_STALE_MS;
+        const partnerStale =
+          !partnerEntry ||
+          (partnerEntry.lastMs > 0 && now - partnerEntry.lastMs > partnerLimit);
+        if (partnerStale) {
+          void this.leaveRoom('disconnected', true);
+        }
       }
     }
+  }
+
+  private clearPartnerOfflineTimer() {
+    if (this.partnerOfflineTimer !== null) {
+      window.clearTimeout(this.partnerOfflineTimer);
+      this.partnerOfflineTimer = null;
+    }
+  }
+
+  private sendPresenceWsJson(payload: Record<string, unknown>) {
+    if (!this.presenceWs || this.presenceWs.readyState !== WebSocket.OPEN) return;
+    try {
+      this.presenceWs.send(JSON.stringify(payload));
+    } catch {
+      // ignore closed socket
+    }
+  }
+
+  private sendPresenceBye() {
+    this.sendPresenceWsJson({ type: 'bye' });
+    if (this.presenceWs) {
+      try {
+        this.presenceWs.close(1000, 'Bye');
+      } catch {
+        // ignore
+      }
+      this.presenceWs = null;
+    }
+    this.presenceWsConnected = false;
+  }
+
+  private disconnectPresenceWs() {
+    this.clearPartnerOfflineTimer();
+    if (this.presenceWsRetryTimer !== null) {
+      window.clearTimeout(this.presenceWsRetryTimer);
+      this.presenceWsRetryTimer = null;
+    }
+    this.presenceWsConnected = false;
+    this.liveWsOnlineUids.clear();
+    if (this.presenceWs) {
+      const sock = this.presenceWs;
+      this.presenceWs = null;
+      try {
+        sock.onopen = null;
+        sock.onmessage = null;
+        sock.onclose = null;
+        sock.onerror = null;
+        if (sock.readyState === WebSocket.OPEN) {
+          sock.send(JSON.stringify({ type: 'bye' }));
+        }
+        sock.close(1000, 'Done');
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private connectPresenceWs() {
+    if (!this.active || typeof window === 'undefined') return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (
+      this.presenceWs &&
+      (this.presenceWs.readyState === WebSocket.OPEN ||
+        this.presenceWs.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const url = `${proto}//${window.location.host}/ws-presence?uid=${encodeURIComponent(this.profile.uid)}`;
+    let sock: WebSocket;
+    try {
+      sock = new WebSocket(url);
+    } catch {
+      return;
+    }
+    this.presenceWs = sock;
+
+    sock.onopen = () => {
+      if (!this.active || this.presenceWs !== sock) {
+        sock.close();
+        return;
+      }
+      this.presenceWsConnected = true;
+      this.presenceWsRetries = 0;
+      this.sendPresenceWsJson({ type: 'bg', bg: this.isBackground });
+    };
+
+    sock.onmessage = (ev) => {
+      if (!this.active || this.presenceWs !== sock || typeof ev.data !== 'string') return;
+      let msg: {
+        type?: string;
+        onlineUids?: string[];
+        recentOfflines?: Array<[string, number]>;
+        online?: string;
+        offline?: string;
+        at?: number;
+        serverNow?: number;
+      };
+      try {
+        msg = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
+      if (typeof msg.serverNow === 'number' && msg.serverNow > 0) {
+        this.calibrateServerClock(msg.serverNow);
+      }
+      if (msg.type === 'presence:snapshot') {
+        this.liveWsOnlineUids = new Set(Array.isArray(msg.onlineUids) ? msg.onlineUids : []);
+        this.liveWsOfflines.clear();
+        if (Array.isArray(msg.recentOfflines)) {
+          for (const entry of msg.recentOfflines) {
+            if (Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'number') {
+              this.liveWsOfflines.set(entry[0], entry[1]);
+            }
+          }
+        }
+        this.evaluatePresence();
+        return;
+      }
+      if (msg.type === 'presence:delta') {
+        if (msg.online) {
+          this.liveWsOnlineUids.add(msg.online);
+          this.liveWsOfflines.delete(msg.online);
+          if (msg.online === this.currentPartnerUid) {
+            this.clearPartnerOfflineTimer();
+          }
+          this.evaluatePresence();
+        } else if (msg.offline) {
+          this.liveWsOnlineUids.delete(msg.offline);
+          this.liveWsOfflines.set(msg.offline, typeof msg.at === 'number' ? msg.at : this.estimatedServerNow());
+          this.evaluatePresence();
+          // If our active chat/voice partner completely closed or killed their app,
+          // leave cleanly after a brief 4.5s reconnect grace window.
+          if (this.currentRoomId && msg.offline === this.currentPartnerUid) {
+            const targetPartner = msg.offline;
+            const targetRoom = this.currentRoomId;
+            this.clearPartnerOfflineTimer();
+            this.partnerOfflineTimer = window.setTimeout(() => {
+              this.partnerOfflineTimer = null;
+              if (
+                !this.active ||
+                this.currentRoomId !== targetRoom ||
+                this.currentPartnerUid !== targetPartner ||
+                this.liveWsOnlineUids.has(targetPartner)
+              ) {
+                return;
+              }
+              void this.leaveRoom('disconnected', true);
+            }, 4_500);
+          }
+        }
+      }
+    };
+
+    sock.onclose = () => {
+      if (this.presenceWs === sock) {
+        this.presenceWs = null;
+      }
+      this.presenceWsConnected = false;
+      if (!this.active) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (this.presenceWsRetryTimer === null) {
+        this.presenceWsRetries += 1;
+        const delay = Math.min(10_000, 1_000 * this.presenceWsRetries);
+        this.presenceWsRetryTimer = window.setTimeout(() => {
+          this.presenceWsRetryTimer = null;
+          this.connectPresenceWs();
+        }, delay);
+      }
+    };
+
+    sock.onerror = () => {
+      // handled cleanly by onclose
+    };
   }
 
   private applyPresenceEntries(
@@ -479,6 +689,7 @@ export class FirestoreRealtimeClient {
       this.goOffline();
     } else {
       void this.writePresence();
+      this.connectPresenceWs();
     }
 
     const hbJitter = Math.floor(Math.random() * 2500);
@@ -536,6 +747,7 @@ export class FirestoreRealtimeClient {
       if (!this.active) return;
       this.consecutiveWriteFailures = 0;
       void this.writePresence();
+      this.connectPresenceWs();
       if (!this.sdkSnapshotReceived || Date.now() - this.lastSdkSnapshotAt > SDK_STALE_MS) {
         void this.fetchPresenceViaRest();
       }
@@ -544,26 +756,27 @@ export class FirestoreRealtimeClient {
     const handleVisibilityChange = () => {
       if (!this.active) return;
       if (document.visibilityState === 'hidden') {
+        this.isBackground = true;
+        // Keep /ws-presence open when minimized (Recent Apps) so the user stays ONLINE until the app is actually killed!
+        this.sendPresenceWsJson({ type: 'bg', bg: true });
         if (this.currentRoomId) {
-          // User minimized browser during an active chat — keep them online & in chat!
-          this.isBackground = true;
           if (typeof navigator === 'undefined' || navigator.onLine !== false) {
             void this.writePresenceViaRest(true);
           }
         } else {
-          // Not in a chat: do NOT leave a zombie "waiting" or "online" presence behind
-          this.isBackground = false;
           if (this.currentQueueMode) {
             this.queueEpoch += 1;
             this.stopQueueWatch();
             this.cb.onQueueLeft();
-            this.sendQueueAndPresenceDeleteBeacon();
+            this.sendQueueDeleteBeacon();
           }
         }
         return;
       }
       this.isBackground = false;
       this.closeBeaconSent = false;
+      this.connectPresenceWs();
+      this.sendPresenceWsJson({ type: 'bg', bg: false });
       this.postTabSync('tab:claim');
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         this.goOffline();
@@ -617,21 +830,22 @@ export class FirestoreRealtimeClient {
     };
     const handlePageHide = (event: PageTransitionEvent) => {
       if (event.persisted) {
+        this.isBackground = true;
+        this.sendPresenceWsJson({ type: 'bg', bg: true });
         if (this.currentRoomId) {
-          // App-switch while actively chatting — mark background so chat stays intact while Wi-Fi is ON
-          this.isBackground = true;
           if (typeof navigator === 'undefined' || navigator.onLine !== false) {
             void this.writePresenceViaRest(true);
           }
-        } else {
-          // Navigating back / exiting while NOT in a chat: clean up presence & queue immediately so no ghosts appear!
-          this.sendQueueAndPresenceDeleteBeacon();
+        } else if (this.currentQueueMode) {
+          this.sendQueueDeleteBeacon();
         }
         return;
       }
+      this.sendPresenceBye();
       this.sendCloseBeacon();
     };
     const handleBeforeUnload = () => {
+      this.sendPresenceBye();
       this.sendCloseBeacon();
     };
     window.addEventListener('offline', handleOffline);
@@ -745,6 +959,19 @@ export class FirestoreRealtimeClient {
       }
     } catch {
       // ignore transient network glitches while returning from background
+    }
+  }
+
+  private sendQueueDeleteBeacon() {
+    const keyParam = `key=${encodeURIComponent(firebaseConfig.apiKey)}`;
+    const uid = encodeURIComponent(this.profile.uid);
+    try {
+      void fetch(`${FIRESTORE_REST_BASE}/liveQueues/${uid}?${keyParam}`, {
+        method: 'DELETE',
+        keepalive: true,
+      }).catch(() => {});
+    } catch {
+      // ignore unload errors
     }
   }
 
@@ -1606,6 +1833,7 @@ export class FirestoreRealtimeClient {
       window.clearInterval(this.restPollTimer);
       this.restPollTimer = null;
     }
+    this.disconnectPresenceWs();
     this.stopQueueWatch();
     void this.leaveRoom('disconnected', false);
     if (this.unsubPresence) {

@@ -575,6 +575,10 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
           setLocalLevel(local);
           setRemoteLevel(remote);
         },
+        onAudioBlocked: (blocked) => {
+          if (cancelled || activeRoomIdRef.current !== roomId || p2pConnectedRef.current) return;
+          setAutoplayBlocked(blocked);
+        },
       });
     };
 
@@ -598,9 +602,9 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
     };
 
     const startCall = async () => {
-      // Fetch STUN/TURN config and request mic access in parallel for fastest possible call setup
-      const [rtcResult, perm] = await Promise.all([
-        fetchRtcConfig().catch(() => ({ config: DEFAULT_RTC_CONFIG, hasTurn: false })),
+      // Fetch 100% free public STUN servers and request mic access in parallel for fastest possible call setup
+      const [rtcConfig, perm] = await Promise.all([
+        fetchRtcConfig().catch(() => DEFAULT_RTC_CONFIG),
         requestVoicePermissions({ releaseImmediately: false }),
       ]);
       if (cancelled || activeRoomIdRef.current !== roomId) {
@@ -610,7 +614,7 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
 
       onMicPermissionChangeRef.current(perm.status);
 
-      const pc = new RTCPeerConnection(rtcResult.config);
+      const pc = new RTCPeerConnection(rtcConfig);
       pcRef.current = pc;
 
       if (perm.stream) {
@@ -719,7 +723,7 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
                 void sendOffer(pc, true);
               }
               activateRelayFallback();
-            }, 4_500);
+            }, 3_500);
           }
           return;
         }
@@ -751,7 +755,7 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
         await sendOffer(pc, false);
       }
 
-      // Auto ICE-restart after 5.5s if P2P hasn't connected yet
+      // Auto ICE-restart after 3.5s if direct P2P hasn't connected yet
       restartTimerRef.current = window.setTimeout(() => {
         restartTimerRef.current = null;
         if (cancelled || activeRoomIdRef.current !== roomId || p2pConnectedRef.current) return;
@@ -759,15 +763,15 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
           iceRestartTriedRef.current = true;
           void sendOffer(pc, true);
         }
-      }, 5_500);
+      }, 3_500);
 
-      // Seamless WSS audio relay fallback if direct P2P is still blocked after 8.5s
-      // (fixes same-Wi-Fi AP isolation, no NAT hairpinning, mDNS blocks, firewalls & CG-NAT)
+      // 100% free built-in WSS audio relay fallback if direct P2P is blocked after 5.5s
+      // (works across separate homes, ISPs, mobile data CG-NAT, firewalls & same-Wi-Fi AP isolation)
       stallTimerRef.current = window.setTimeout(() => {
         stallTimerRef.current = null;
         if (cancelled || activeRoomIdRef.current !== roomId || p2pConnectedRef.current) return;
         activateRelayFallback();
-      }, rtcResult.hasTurn ? 12_000 : 8_500);
+      }, 5_500);
     };
 
     void startCall();
@@ -799,6 +803,7 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
       } else if (res.stream && pcRef.current && partner) {
         stopMediaStream(localStreamRef.current);
         localStreamRef.current = res.stream;
+        relayBridgeRef.current?.updateLocalStream(res.stream);
         res.stream.getAudioTracks().forEach((track) => {
           track.enabled = !isMuted;
           const sender = pcRef.current?.getSenders().find((s) => s.track?.kind === 'audio');

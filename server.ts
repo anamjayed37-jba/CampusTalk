@@ -254,92 +254,24 @@ app.get('/api/presence', (req, res) => {
   res.json(getPresenceSnapshot());
 });
 
-// WebRTC ICE server config (redundant STUN + optional TURN credentials from server env vars)
-const DEFAULT_STUN_SERVERS: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
+// 100% free WebRTC ICE server config (no-key global STUN + built-in /ws-voice relay fallback)
+const FREE_STUN_SERVERS: Array<{ urls: string }> = [
   { urls: 'stun:stun.cloudflare.com:3478' },
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun2.l.google.com:19302' },
-  { urls: 'stun:stun.stunprotocol.org:3478' },
+  { urls: 'stun:stun3.l.google.com:19302' },
+  { urls: 'stun:stun4.l.google.com:19302' },
 ];
 
-let cachedRtcConfig: { iceServers: typeof DEFAULT_STUN_SERVERS; hasTurn: boolean; expiresAt: number } | null = null;
-
-async function resolveIceServers(): Promise<{ iceServers: typeof DEFAULT_STUN_SERVERS; hasTurn: boolean }> {
-  const now = Date.now();
-  if (cachedRtcConfig && cachedRtcConfig.expiresAt > now) {
-    return { iceServers: cachedRtcConfig.iceServers, hasTurn: cachedRtcConfig.hasTurn };
-  }
-
-  const iceServers = [...DEFAULT_STUN_SERVERS];
-  let hasTurn = false;
-  let ttlMs = 10 * 60_000;
-
-  // Option A: Cloudflare Realtime TURN short-lived credentials
-  const cfKeyId = (process.env.CLOUDFLARE_TURN_KEY_ID || '').trim();
-  const cfToken = (process.env.CLOUDFLARE_TURN_API_TOKEN || '').trim();
-  if (cfKeyId && cfToken) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5_000);
-    try {
-      const resp = await fetch(
-        `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(cfKeyId)}/credentials/generate-ice-servers`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${cfToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ ttl: 3600 }),
-          signal: controller.signal,
-        }
-      );
-      if (resp.ok) {
-        const json = (await resp.json()) as {
-          iceServers?: Array<{ urls: string | string[]; username?: string; credential?: string }>;
-        };
-        if (Array.isArray(json.iceServers) && json.iceServers.length > 0) {
-          iceServers.push(...json.iceServers);
-          hasTurn = true;
-          ttlMs = 20 * 60_000;
-        }
-      }
-    } catch {
-      // gracefully fall back to STUN + built-in relay
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  // Option B: Standard static/managed TURN server (Coturn / ExpressTURN / Metered)
-  const rawTurnUrls = (process.env.TURN_URLS || '').trim();
-  const turnUser = (process.env.TURN_USERNAME || '').trim();
-  const turnCred = (process.env.TURN_CREDENTIAL || '').trim();
-  if (rawTurnUrls && turnUser && turnCred) {
-    const urls = rawTurnUrls
-      .split(',')
-      .map((u) => u.trim())
-      .filter((u) => /^turns?:/i.test(u));
-    if (urls.length > 0) {
-      iceServers.push({ urls, username: turnUser, credential: turnCred });
-      hasTurn = true;
-    }
-  }
-
-  cachedRtcConfig = { iceServers, hasTurn, expiresAt: now + ttlMs };
-  return { iceServers, hasTurn };
-}
-
-app.get('/api/rtc-config', async (req, res) => {
+app.get('/api/rtc-config', (req, res) => {
   const ip = getClientIp(req);
   if (!generalReadLimiter.allow(`rtccfg:${ip}`, 600, 60_000)) {
     return res.status(429).json({ error: 'Too many requests. Please slow down.' });
   }
-  const config = await resolveIceServers();
-  res.setHeader('Cache-Control', 'private, max-age=300');
+  res.setHeader('Cache-Control', 'private, max-age=600');
   res.json({
-    iceServers: config.iceServers,
-    hasTurn: config.hasTurn,
+    iceServers: FREE_STUN_SERVERS,
     relayFallbackPath: '/ws-voice',
   });
 });
@@ -1351,6 +1283,188 @@ voiceRelayWss.on('connection', (ws, req) => {
   });
 });
 
+// RAM-only instant live presence tracker (zero Firestore reads/writes/quota).
+// Keeps minimized-in-Recent-Apps browsers ONLINE while detecting tab closes and
+// OS process kills (Android/iOS swipe-away) within ~1 second via TCP FIN/RST.
+const MAX_PRESENCE_WS_CLIENTS = 50_000;
+const PRESENCE_OFFLINE_GRACE_MS = 1_000;
+const PRESENCE_BYE_GRACE_MS = 300;
+const RECENT_OFFLINE_TTL_MS = 3 * 60_000;
+const MAX_RECENT_OFFLINES = 5_000;
+
+interface LivePresenceWsPeer {
+  id: string;
+  ip: string;
+  uid: string;
+  ws: WebSocket;
+  isAlive: boolean;
+  isBg: boolean;
+  explicitBye: boolean;
+  limiter: SlidingRateLimiter;
+}
+
+const livePresenceWss = new WebSocketServer({
+  noServer: true,
+  maxPayload: 4 * 1024,
+});
+
+const livePresencePeers = new Map<string, LivePresenceWsPeer>();
+const livePresenceByUid = new Map<string, Set<string>>();
+const pendingOfflineTimers = new Map<string, NodeJS.Timeout>();
+const recentOfflineAt = new Map<string, number>();
+
+function broadcastPresenceDelta(payload: Record<string, unknown>, excludeId?: string) {
+  const serialized = JSON.stringify(payload);
+  for (const peer of livePresencePeers.values()) {
+    if (excludeId && peer.id === excludeId) continue;
+    safeSendRaw(peer.ws, serialized);
+  }
+}
+
+function recordRecentOffline(uid: string, at: number) {
+  recentOfflineAt.set(uid, at);
+  if (recentOfflineAt.size > MAX_RECENT_OFFLINES) {
+    const oldestKey = recentOfflineAt.keys().next().value;
+    if (oldestKey) recentOfflineAt.delete(oldestKey);
+  }
+}
+
+const presencePingTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [uid, ts] of recentOfflineAt.entries()) {
+    if (now - ts > RECENT_OFFLINE_TTL_MS) recentOfflineAt.delete(uid);
+  }
+  for (const peer of livePresencePeers.values()) {
+    if (!peer.isAlive) {
+      peer.ws.terminate();
+      continue;
+    }
+    peer.isAlive = false;
+    try {
+      peer.ws.ping();
+    } catch {
+      peer.ws.terminate();
+    }
+  }
+}, 10_000);
+
+livePresenceWss.on('error', (err) => {
+  console.error('[ws-presence] server error:', err);
+});
+
+livePresenceWss.on('connection', (ws, req) => {
+  const parsed = new URL(req.url || '/ws-presence', 'http://localhost');
+  const uid = (parsed.searchParams.get('uid') || '').trim();
+  if (!VOICE_ID_RE.test(uid)) {
+    ws.close(1008, 'Invalid uid');
+    return;
+  }
+
+  const peerId = crypto.randomUUID();
+  const ip = getClientIp(req);
+  connectionsByIp.set(ip, (connectionsByIp.get(ip) || 0) + 1);
+
+  const peer: LivePresenceWsPeer = {
+    id: peerId,
+    ip,
+    uid,
+    ws,
+    isAlive: true,
+    isBg: false,
+    explicitBye: false,
+    limiter: new SlidingRateLimiter(),
+  };
+
+  // Cancel any pending offline transition (e.g., fast page refresh / network blip)
+  const pending = pendingOfflineTimers.get(uid);
+  if (pending) {
+    clearTimeout(pending);
+    pendingOfflineTimers.delete(uid);
+  }
+  recentOfflineAt.delete(uid);
+
+  const existingSet = livePresenceByUid.get(uid);
+  const wasFirstForUid = !existingSet || existingSet.size === 0;
+  if (existingSet) {
+    existingSet.add(peerId);
+  } else {
+    livePresenceByUid.set(uid, new Set([peerId]));
+  }
+  livePresencePeers.set(peerId, peer);
+
+  // Send compact initial snapshot to this newly joined client
+  const now = Date.now();
+  const offlines: Array<[string, number]> = [];
+  for (const [offUid, offAt] of recentOfflineAt.entries()) {
+    if (now - offAt <= RECENT_OFFLINE_TTL_MS && !livePresenceByUid.has(offUid)) {
+      offlines.push([offUid, offAt]);
+    }
+  }
+  safeSend(ws, {
+    type: 'presence:snapshot',
+    onlineUids: Array.from(livePresenceByUid.keys()),
+    recentOfflines: offlines.slice(-200),
+    serverNow: now,
+  });
+
+  if (wasFirstForUid) {
+    broadcastPresenceDelta({ type: 'presence:delta', online: uid, at: now }, peerId);
+  }
+
+  ws.on('pong', () => {
+    peer.isAlive = true;
+  });
+
+  ws.on('error', () => {
+    // ignore transient socket errors
+  });
+
+  ws.on('message', (raw) => {
+    if (!peer.limiter.allow('ctl', 20, 5_000)) return;
+    try {
+      const msg = JSON.parse(raw.toString()) as { type?: string; bg?: boolean };
+      if (msg.type === 'bg') {
+        peer.isBg = Boolean(msg.bg);
+      } else if (msg.type === 'bye') {
+        peer.explicitBye = true;
+        ws.close(1000, 'Bye');
+      } else if (msg.type === 'ping') {
+        peer.isAlive = true;
+        safeSend(ws, { type: 'pong', serverNow: Date.now() });
+      }
+    } catch {
+      // ignore malformed frame
+    }
+  });
+
+  ws.on('close', () => {
+    livePresencePeers.delete(peerId);
+    const prevIpCount = connectionsByIp.get(peer.ip) || 1;
+    if (prevIpCount <= 1) connectionsByIp.delete(peer.ip);
+    else connectionsByIp.set(peer.ip, prevIpCount - 1);
+
+    const set = livePresenceByUid.get(uid);
+    if (set) {
+      set.delete(peerId);
+      if (set.size === 0) {
+        livePresenceByUid.delete(uid);
+        if (pendingOfflineTimers.has(uid)) {
+          clearTimeout(pendingOfflineTimers.get(uid)!);
+        }
+        const delayMs = peer.explicitBye ? PRESENCE_BYE_GRACE_MS : PRESENCE_OFFLINE_GRACE_MS;
+        const timer = setTimeout(() => {
+          pendingOfflineTimers.delete(uid);
+          if (livePresenceByUid.has(uid)) return;
+          const offAt = Date.now();
+          recordRecentOffline(uid, offAt);
+          broadcastPresenceDelta({ type: 'presence:delta', offline: uid, at: offAt });
+        }, delayMs);
+        pendingOfflineTimers.set(uid, timer);
+      }
+    }
+  });
+});
+
 function rejectUpgrade(socket: import('stream').Duplex, status: string) {
   try {
     socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
@@ -1379,6 +1493,16 @@ server.on('upgrade', (req, socket, head) => {
     if ((connectionsByIp.get(ip) || 0) >= MAX_WS_PER_IP) return rejectUpgrade(socket, '429 Too Many Requests');
     voiceRelayWss.handleUpgrade(req, socket, head, (ws) => {
       voiceRelayWss.emit('connection', ws, req);
+    });
+    return;
+  }
+  if (pathname === '/ws-presence') {
+    if (livePresencePeers.size >= MAX_PRESENCE_WS_CLIENTS) return rejectUpgrade(socket, '503 Service Unavailable');
+    if (!isSameOrigin(req)) return rejectUpgrade(socket, '403 Forbidden');
+    const ip = getClientIp(req);
+    if ((connectionsByIp.get(ip) || 0) >= MAX_WS_PER_IP) return rejectUpgrade(socket, '429 Too Many Requests');
+    livePresenceWss.handleUpgrade(req, socket, head, (ws) => {
+      livePresenceWss.emit('connection', ws, req);
     });
     return;
   }
@@ -1802,6 +1926,7 @@ wss.on('error', (err) => {
 
 wss.on('close', () => {
   clearInterval(heartbeatTimer);
+  clearInterval(presencePingTimer);
   clearInterval(forumCleanupTimer);
   if (presenceTimer) clearTimeout(presenceTimer);
 });

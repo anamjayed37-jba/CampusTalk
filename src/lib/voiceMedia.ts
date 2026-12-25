@@ -5,7 +5,8 @@ export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun2.l.google.com:19302' },
-  { urls: 'stun:stun.stunprotocol.org:3478' },
+  { urls: 'stun:stun3.l.google.com:19302' },
+  { urls: 'stun:stun4.l.google.com:19302' },
 ];
 
 export const DEFAULT_RTC_CONFIG: RTCConfiguration = {
@@ -14,19 +15,19 @@ export const DEFAULT_RTC_CONFIG: RTCConfiguration = {
   bundlePolicy: 'max-bundle',
 };
 
-let cachedClientRtc: { config: RTCConfiguration; hasTurn: boolean; expiresAt: number } | null = null;
+let cachedClientRtc: { config: RTCConfiguration; expiresAt: number } | null = null;
 
 /**
- * Fetches server-configured STUN + optional TURN ICE servers (e.g. Cloudflare TURN / Coturn / Metered),
- * caching for 5 minutes and falling back instantaneously to redundant STUN servers.
+ * Fetches 100% free no-key public STUN servers from /api/rtc-config,
+ * cached for 10 minutes with instant local fallback.
  */
-export async function fetchRtcConfig(): Promise<{ config: RTCConfiguration; hasTurn: boolean }> {
+export async function fetchRtcConfig(): Promise<RTCConfiguration> {
   const now = Date.now();
   if (cachedClientRtc && cachedClientRtc.expiresAt > now) {
-    return { config: cachedClientRtc.config, hasTurn: cachedClientRtc.hasTurn };
+    return cachedClientRtc.config;
   }
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 3_500);
+  const timer = window.setTimeout(() => controller.abort(), 3_000);
   try {
     const resp = await fetch('/api/rtc-config', {
       method: 'GET',
@@ -34,24 +35,23 @@ export async function fetchRtcConfig(): Promise<{ config: RTCConfiguration; hasT
       signal: controller.signal,
     });
     if (resp.ok) {
-      const json = (await resp.json()) as { iceServers?: RTCIceServer[]; hasTurn?: boolean };
+      const json = (await resp.json()) as { iceServers?: RTCIceServer[] };
       if (Array.isArray(json.iceServers) && json.iceServers.length > 0) {
         const config: RTCConfiguration = {
           iceServers: json.iceServers,
           iceCandidatePoolSize: 6,
           bundlePolicy: 'max-bundle',
         };
-        const hasTurn = Boolean(json.hasTurn);
-        cachedClientRtc = { config, hasTurn, expiresAt: now + 5 * 60_000 };
-        return { config, hasTurn };
+        cachedClientRtc = { config, expiresAt: now + 10 * 60_000 };
+        return config;
       }
     }
   } catch {
-    // instant fallback to default redundant STUN servers
+    // instant fallback to free public STUN list
   } finally {
     window.clearTimeout(timer);
   }
-  return { config: DEFAULT_RTC_CONFIG, hasTurn: false };
+  return DEFAULT_RTC_CONFIG;
 }
 
 let inflightPermPromise: Promise<MediaStream> | null = null;
@@ -333,6 +333,7 @@ export function attachRtcAudioStatsMeter(
 export interface VoiceRelayBridge {
   setMuted: (muted: boolean) => void;
   setSpeakerMuted: (muted: boolean) => void;
+  updateLocalStream: (stream: MediaStream | null) => void;
   unlockAudio: () => void;
   stop: () => void;
 }
@@ -382,8 +383,10 @@ export function createVoiceRelayBridge(params: {
   initialSpeakerMuted: boolean;
   onStatusChange: (status: 'connecting' | 'connected' | 'disconnected') => void;
   onLevels: (levels: { local: number; remote: number }) => void;
+  onAudioBlocked?: (blocked: boolean) => void;
 }): VoiceRelayBridge {
   let closed = false;
+  let currentStream = params.localStream;
   let muted = params.initialMuted;
   let speakerMuted = params.initialSpeakerMuted;
   let ws: WebSocket | null = null;
@@ -412,7 +415,17 @@ export function createVoiceRelayBridge(params: {
       }
     }
     if (audioCtx.state === 'suspended') {
-      void audioCtx.resume().catch(() => {});
+      void audioCtx.resume().then(
+        () => {
+          if (!closed) params.onAudioBlocked?.(audioCtx?.state === 'suspended');
+        },
+        () => {
+          if (!closed) params.onAudioBlocked?.(true);
+        }
+      );
+      params.onAudioBlocked?.(true);
+    } else if (audioCtx.state === 'running') {
+      params.onAudioBlocked?.(false);
     }
     return audioCtx;
   };
@@ -460,18 +473,37 @@ export function createVoiceRelayBridge(params: {
     nextPlayTime += audioBuf.duration;
   };
 
+  const stopCaptureNodes = () => {
+    try {
+      processor?.disconnect();
+      micSource?.disconnect();
+      silentGain?.disconnect();
+    } catch {
+      // ignore
+    }
+    processor = null;
+    micSource = null;
+    silentGain = null;
+    pendingSamples = [];
+  };
+
   const startCapture = () => {
-    if (!params.localStream || processor) return;
+    if (!currentStream || processor) return;
     const ctx = ensureAudioContext();
     if (!ctx) return;
     try {
-      micSource = ctx.createMediaStreamSource(params.localStream);
+      micSource = ctx.createMediaStreamSource(currentStream);
       processor = ctx.createScriptProcessor(4096, 1, 1);
       silentGain = ctx.createGain();
       silentGain.gain.value = 0;
 
       processor.onaudioprocess = (ev) => {
         if (closed || muted || !peerConnected || !ws || ws.readyState !== WebSocket.OPEN) {
+          pendingSamples = [];
+          return;
+        }
+        const activeTrack = currentStream?.getAudioTracks()[0];
+        if (activeTrack && !activeTrack.enabled) {
           pendingSamples = [];
           return;
         }
@@ -591,8 +623,18 @@ export function createVoiceRelayBridge(params: {
         ensureAudioContext();
       }
     },
+    updateLocalStream: (stream: MediaStream | null) => {
+      currentStream = stream;
+      stopCaptureNodes();
+      if (stream && ws && ws.readyState === WebSocket.OPEN) {
+        startCapture();
+      }
+    },
     unlockAudio: () => {
-      ensureAudioContext();
+      const ctx = ensureAudioContext();
+      if (ctx && ctx.state === 'running') {
+        params.onAudioBlocked?.(false);
+      }
     },
     stop: () => {
       closed = true;
