@@ -19,10 +19,12 @@ import {
 } from 'lucide-react';
 import { getChatVibeTheme, type ChatVibeId } from '../shared/chatActivities';
 import {
-  attachAudioLevelMeter,
+  applyPreferredAudioOutput,
+  attachRtcAudioStatsMeter,
+  preferCleanVoiceSdp,
+  queryMicPermission,
   requestVoicePermissions,
   stopMediaStream,
-  unlockAudioPlayback,
   type MicPermissionStatus,
 } from '../lib/voiceMedia';
 import {
@@ -166,8 +168,7 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
   const localStreamRef = useRef<MediaStream | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement>(null);
-  const stopLocalMeterRef = useRef<(() => void) | null>(null);
-  const stopRemoteMeterRef = useRef<(() => void) | null>(null);
+  const stopStatsMeterRef = useRef<(() => void) | null>(null);
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
   const pendingSignalsRef = useRef<Array<{ roomId: string; signal: VoiceSignal }>>([]);
   const activeRoomIdRef = useRef<string | null>(null);
@@ -178,8 +179,8 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
   const seenReactionIdsRef = useRef<Set<string>>(new Set());
   const prevPartnerUidRef = useRef<string | null>(null);
   const burstSeqRef = useRef(0);
-  const gamesEndRef = useRef<HTMLDivElement>(null);
   const offerSentForRoomRef = useRef<string | null>(null);
+  const hasPromptedInVoiceRef = useRef(false);
 
   useEffect(() => {
     isMutedRef.current = isMuted;
@@ -234,16 +235,41 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
     prevPartnerUidRef.current = nextUid;
   }, [partner?.uid, partner?.nickname]);
 
+  // Newest active game/prompt card always appears right under the voice controls (no endless scrolling)
   const activityMessages = useMemo(
-    () => messages.filter((m) => parsed.byMessageId.has(m.id) && !parsed.hiddenIds.has(m.id)),
+    () =>
+      messages
+        .filter((m) => parsed.byMessageId.has(m.id) && !parsed.hiddenIds.has(m.id))
+        .reverse(),
     [messages, parsed.byMessageId, parsed.hiddenIds]
   );
 
+  // Request microphone & sound permissions ONLY when the user enters the Voice Chat section
   useEffect(() => {
-    if (!isHidden && activityMessages.length > 0) {
-      gamesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    }
-  }, [activityMessages.length, isHidden]);
+    if (isHidden) return;
+    let active = true;
+    const ensureVoicePermissionOnEnter = async () => {
+      const current = await queryMicPermission();
+      if (!active) return;
+      onMicPermissionChangeRef.current(current);
+      if (current === 'prompt' && !hasPromptedInVoiceRef.current) {
+        hasPromptedInVoiceRef.current = true;
+        setRequestingPerm(true);
+        const res = await requestVoicePermissions({ releaseImmediately: true });
+        if (!active) return;
+        setRequestingPerm(false);
+        onMicPermissionChangeRef.current(res.status);
+        if (res.error) setVoiceError(res.error);
+      }
+      if (remoteAudioRef.current) {
+        void applyPreferredAudioOutput(remoteAudioRef.current);
+      }
+    };
+    void ensureVoicePermissionOnEnter();
+    return () => {
+      active = false;
+    };
+  }, [isHidden]);
 
   // Call duration timer
   useEffect(() => {
@@ -271,15 +297,18 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
     if (isMuted) setLocalLevel(0);
   }, [isMuted]);
 
-  // Sync speaker mute onto remote audio element
+  // Sync speaker mute onto remote audio element & keep mobile loudspeaker routing
   useEffect(() => {
     if (remoteAudioRef.current) {
       remoteAudioRef.current.muted = isSpeakerMuted;
+      remoteAudioRef.current.volume = 1;
       if (!isSpeakerMuted && remoteStreamRef.current) {
-        remoteAudioRef.current.play().then(
-          () => setAutoplayBlocked(false),
-          () => setAutoplayBlocked(true)
-        );
+        void applyPreferredAudioOutput(remoteAudioRef.current).then(() => {
+          remoteAudioRef.current?.play().then(
+            () => setAutoplayBlocked(false),
+            () => setAutoplayBlocked(true)
+          );
+        });
       }
     }
     if (isSpeakerMuted) setRemoteLevel(0);
@@ -291,13 +320,9 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
     pendingIceRef.current = [];
     pendingSignalsRef.current = [];
 
-    if (stopLocalMeterRef.current) {
-      stopLocalMeterRef.current();
-      stopLocalMeterRef.current = null;
-    }
-    if (stopRemoteMeterRef.current) {
-      stopRemoteMeterRef.current();
-      stopRemoteMeterRef.current = null;
+    if (stopStatsMeterRef.current) {
+      stopStatsMeterRef.current();
+      stopStatsMeterRef.current = null;
     }
     if (pcRef.current) {
       try {
@@ -355,8 +380,12 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
             await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
           }
           const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-          onSendSignalRef.current('answer', JSON.stringify(answer), sigRoomId);
+          const cleanAnswer: RTCSessionDescriptionInit = {
+            type: answer.type,
+            sdp: preferCleanVoiceSdp(answer.sdp),
+          };
+          await pc.setLocalDescription(cleanAnswer);
+          onSendSignalRef.current('answer', JSON.stringify(cleanAnswer), sigRoomId);
         } else if (signal.kind === 'answer') {
           const desc = JSON.parse(signal.payload) as RTCSessionDescriptionInit;
           if (pc.signalingState === 'have-local-offer') {
@@ -410,7 +439,6 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
     const isInitiator = myUid < partner.uid;
 
     const startCall = async () => {
-      await unlockAudioPlayback();
       const perm = await requestVoicePermissions({ releaseImmediately: false });
       if (cancelled || activeRoomIdRef.current !== roomId) {
         stopMediaStream(perm.stream);
@@ -428,10 +456,6 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
           track.enabled = !isMutedRef.current;
           pc.addTrack(track, perm.stream!);
         });
-        stopLocalMeterRef.current = attachAudioLevelMeter(perm.stream, (lvl) => {
-          if (!isMutedRef.current) setLocalLevel(lvl);
-          else setLocalLevel(0);
-        });
       } else {
         // Receive-only fallback if user denied mic so they can still hear & play games
         try {
@@ -441,6 +465,14 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
         }
         if (perm.error) setVoiceError(perm.error);
       }
+
+      // Use zero-interference WebRTC getStats() for speaking bars so raw audio is never remixed through AudioContext
+      if (stopStatsMeterRef.current) stopStatsMeterRef.current();
+      stopStatsMeterRef.current = attachRtcAudioStatsMeter(pc, ({ local, remote }) => {
+        if (cancelled || activeRoomIdRef.current !== roomId) return;
+        setLocalLevel(isMutedRef.current ? 0 : local);
+        setRemoteLevel(isSpeakerMutedRef.current ? 0 : remote);
+      });
 
       pc.onicecandidate = (ev) => {
         if (cancelled || activeRoomIdRef.current !== roomId) return;
@@ -453,18 +485,21 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
         if (cancelled || activeRoomIdRef.current !== roomId) return;
         const stream = ev.streams[0] || new MediaStream([ev.track]);
         remoteStreamRef.current = stream;
-        if (remoteAudioRef.current) {
-          remoteAudioRef.current.srcObject = stream;
-          remoteAudioRef.current.muted = isSpeakerMutedRef.current;
-          remoteAudioRef.current.play().then(
-            () => setAutoplayBlocked(false),
-            () => setAutoplayBlocked(true)
-          );
+        const el = remoteAudioRef.current;
+        if (el) {
+          if (el.srcObject !== stream) {
+            el.srcObject = stream;
+          }
+          el.muted = isSpeakerMutedRef.current;
+          el.volume = 1;
+          void applyPreferredAudioOutput(el).then(() => {
+            if (cancelled || activeRoomIdRef.current !== roomId) return;
+            el.play().then(
+              () => setAutoplayBlocked(false),
+              () => setAutoplayBlocked(true)
+            );
+          });
         }
-        if (stopRemoteMeterRef.current) stopRemoteMeterRef.current();
-        stopRemoteMeterRef.current = attachAudioLevelMeter(stream, (lvl) => {
-          setRemoteLevel(lvl);
-        });
       };
 
       const updateState = () => {
@@ -503,8 +538,12 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
         try {
           const offer = await pc.createOffer({ offerToReceiveAudio: true });
           if (cancelled || activeRoomIdRef.current !== roomId) return;
-          await pc.setLocalDescription(offer);
-          onSendSignalRef.current('offer', JSON.stringify(offer), roomId);
+          const cleanOffer: RTCSessionDescriptionInit = {
+            type: offer.type,
+            sdp: preferCleanVoiceSdp(offer.sdp),
+          };
+          await pc.setLocalDescription(cleanOffer);
+          onSendSignalRef.current('offer', JSON.stringify(cleanOffer), roomId);
         } catch (err) {
           console.error('WebRTC offer error:', err);
           setVoiceError('Could not start voice connection. Tap Skip to retry.');
@@ -540,11 +579,9 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
             pcRef.current?.addTrack(track, res.stream!);
           }
         });
-        if (stopLocalMeterRef.current) stopLocalMeterRef.current();
-        stopLocalMeterRef.current = attachAudioLevelMeter(res.stream, (lvl) => {
-          if (!isMutedRef.current) setLocalLevel(lvl);
-          else setLocalLevel(0);
-        });
+        if (remoteAudioRef.current) {
+          void applyPreferredAudioOutput(remoteAudioRef.current);
+        }
       }
     } finally {
       setRequestingPerm(false);
@@ -552,9 +589,10 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
   };
 
   const handleManualAudioUnlock = async () => {
-    await unlockAudioPlayback();
     if (remoteAudioRef.current) {
       remoteAudioRef.current.muted = isSpeakerMuted;
+      remoteAudioRef.current.volume = 1;
+      await applyPreferredAudioOutput(remoteAudioRef.current);
       remoteAudioRef.current.play().then(
         () => setAutoplayBlocked(false),
         () => setAutoplayBlocked(true)
@@ -578,8 +616,9 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
       onMicPermissionChange(res.status);
       setRequestingPerm(false);
       if (res.error) setVoiceError(res.error);
-    } else {
-      await unlockAudioPlayback();
+    }
+    if (remoteAudioRef.current) {
+      void applyPreferredAudioOutput(remoteAudioRef.current);
     }
     onStartSearch();
   };
@@ -603,8 +642,8 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
 
   return (
     <div className={isHidden ? 'hidden' : 'space-y-5'}>
-      {/* Hidden audio element playing live P2P WebRTC remote stream */}
-      <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
+      {/* Hidden audio element playing clean native P2P WebRTC remote stream */}
+      <audio ref={remoteAudioRef} autoPlay playsInline preload="auto" className="hidden" />
 
       {/* Header + Live Presence Counters */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
@@ -1000,7 +1039,6 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
                   })}
                 </div>
               )}
-              <div ref={gamesEndRef} />
             </div>
 
             {slangWarning && (

@@ -51,6 +51,7 @@ export function useParsedChatActivities(messages: GenericChatMessage[]): ParsedA
   return useMemo(() => {
     const byMessageId = new Map<string, ChatActivityPayload>();
     const hiddenIds = new Set<string>();
+    const latestSlotId = new Map<string, string>();
     const tttMoves = new Map<string, Array<{ senderUid: string; i: number }>>();
     const rpsPicks = new Map<string, Map<string, RpsChoice>>();
     const pollVotes = new Map<string, Map<string, number>>();
@@ -86,6 +87,21 @@ export function useParsedChatActivities(messages: GenericChatMessage[]): ParsedA
       } else if (act.t === 'react') {
         hiddenIds.add(m.id);
         reactions.push({ id: m.id, emoji: act.e, senderUid: m.senderUid });
+      } else {
+        // Keep only the latest visible card for each game/prompt slot so retrying replaces the old card
+        const slotKey =
+          act.t === 'ttt'
+            ? 'ttt'
+            : act.t === 'rps'
+              ? 'rps'
+              : act.t === 'tod'
+                ? `tod:${act.kind}`
+                : `poll:${m.senderUid}`;
+        const previousId = latestSlotId.get(slotKey);
+        if (previousId) {
+          hiddenIds.add(previousId);
+        }
+        latestSlotId.set(slotKey, m.id);
       }
     }
 

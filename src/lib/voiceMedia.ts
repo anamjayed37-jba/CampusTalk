@@ -1,40 +1,82 @@
 export type MicPermissionStatus = 'granted' | 'denied' | 'prompt' | 'unsupported';
 
-let sharedAudioCtx: AudioContext | null = null;
+type AudioElementWithSink = HTMLAudioElement & {
+  setSinkId?: (sinkId: string) => Promise<void>;
+};
 
-function getAudioContextCtor(): typeof AudioContext | null {
-  if (typeof window === 'undefined') return null;
-  const w = window as unknown as {
-    AudioContext?: typeof AudioContext;
-    webkitAudioContext?: typeof AudioContext;
+type NavigatorWithAudioSession = Navigator & {
+  audioSession?: {
+    type?: 'auto' | 'playback' | 'transient' | 'transient-solo' | 'ambient' | 'play-and-record';
   };
-  return w.AudioContext || w.webkitAudioContext || null;
+  userAgentData?: {
+    mobile?: boolean;
+  };
+};
+
+/**
+ * Returns true on phones/tablets so loudspeaker routing applies only on mobile,
+ * while laptops/desktops keep their normal default audio output device.
+ */
+export function isMobileDevice(): boolean {
+  if (typeof navigator === 'undefined' || typeof window === 'undefined') return false;
+  const nav = navigator as NavigatorWithAudioSession;
+  if (typeof nav.userAgentData?.mobile === 'boolean') {
+    if (nav.userAgentData.mobile) return true;
+  }
+  const ua = navigator.userAgent || '';
+  if (/Android|iPhone|iPad|iPod|Mobile|webOS|BlackBerry|IEMobile|Opera Mini/i.test(ua)) {
+    return true;
+  }
+  // iPadOS 13+ reports Macintosh with touch points
+  if (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1) {
+    return true;
+  }
+  return false;
 }
 
-export function getOrCreateAudioContext(): AudioContext | null {
-  if (sharedAudioCtx && sharedAudioCtx.state !== 'closed') {
-    return sharedAudioCtx;
-  }
-  const Ctor = getAudioContextCtor();
-  if (!Ctor) return null;
-  try {
-    sharedAudioCtx = new Ctor();
-    return sharedAudioCtx;
-  } catch {
-    return null;
-  }
-}
+/**
+ * Configures mobile audio output cleanly for loudspeaker playback (avoiding earpiece/call-receiver mode),
+ * and leaves laptop/desktop audio output strictly on the system default.
+ */
+export async function applyPreferredAudioOutput(audioEl: HTMLAudioElement | null): Promise<void> {
+  if (!audioEl) return;
+  audioEl.volume = 1;
+  audioEl.playbackRate = 1;
 
-export async function unlockAudioPlayback(): Promise<boolean> {
-  const ctx = getOrCreateAudioContext();
-  if (!ctx) return false;
+  if (!isMobileDevice()) {
+    return;
+  }
+
+  // Safari iOS 17+ AudioSession hint so speaker + mic play cleanly together without muted playback
   try {
-    if (ctx.state === 'suspended') {
-      await ctx.resume();
+    const nav = navigator as NavigatorWithAudioSession;
+    if (nav.audioSession) {
+      nav.audioSession.type = 'play-and-record';
     }
-    return ctx.state === 'running';
   } catch {
-    return false;
+    // ignore unsupported browsers
+  }
+
+  // Android Chromium: route to main loudspeaker device when available instead of earpiece
+  const sinkEl = audioEl as AudioElementWithSink;
+  if (typeof sinkEl.setSinkId !== 'function' || !navigator.mediaDevices?.enumerateDevices) {
+    return;
+  }
+
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const outputs = devices.filter((d) => d.kind === 'audiooutput' && d.deviceId);
+    if (outputs.length === 0) return;
+
+    const speaker =
+      outputs.find((d) => /speakerphone|loudspeaker|speaker/i.test(d.label) && !/earpiece|receiver|handset/i.test(d.label)) ||
+      outputs.find((d) => !/earpiece|receiver|handset/i.test(d.label) && d.deviceId !== 'default');
+
+    if (speaker) {
+      await sinkEl.setSinkId(speaker.deviceId);
+    }
+  } catch {
+    // Some browsers disallow setSinkId on mobile; graceful fallback to default output
   }
 }
 
@@ -58,9 +100,8 @@ export async function queryMicPermission(): Promise<MicPermissionStatus> {
 }
 
 /**
- * Requests microphone & sound playback permission cleanly.
- * When releaseImmediately is true (used on initial site entry), stops tracks right after
- * permission is granted so the browser's recording indicator does not stay on outside Voice Chat.
+ * Requests clean mono voice microphone access with echo cancellation, noise suppression,
+ * and auto-gain control so peer-to-peer speech sounds natural without distortion or remixing.
  */
 export async function requestVoicePermissions(options?: {
   releaseImmediately?: boolean;
@@ -73,26 +114,30 @@ export async function requestVoicePermissions(options?: {
     };
   }
 
-  void unlockAudioPlayback();
+  if (isMobileDevice()) {
+    try {
+      const nav = navigator as NavigatorWithAudioSession;
+      if (nav.audioSession) {
+        nav.audioSession.type = 'play-and-record';
+      }
+    } catch {
+      // ignore
+    }
+  }
 
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
+        echoCancellation: { ideal: true },
+        noiseSuppression: { ideal: true },
+        autoGainControl: { ideal: true },
+        channelCount: { ideal: 1 },
       },
       video: false,
     });
 
     if (options?.releaseImmediately) {
-      stream.getTracks().forEach((t) => {
-        try {
-          t.stop();
-        } catch {
-          // ignore
-        }
-      });
+      stopMediaStream(stream);
       return { status: 'granted', stream: null };
     }
 
@@ -133,65 +178,86 @@ export function stopMediaStream(stream: MediaStream | null) {
 }
 
 /**
- * Lightweight client-side audio level meter using Web Audio AnalyserNode (~10-12 fps).
- * Used to drive speaking pulse rings & equalizer bars with zero server/API cost.
+ * Normalizes WebRTC Opus SDP to clean mono voice (disables stereo music remixing/phasing).
  */
-export function attachAudioLevelMeter(
-  stream: MediaStream,
-  onLevel: (level: number) => void
-): () => void {
-  const ctx = getOrCreateAudioContext();
-  if (!ctx || stream.getAudioTracks().length === 0) {
-    onLevel(0);
-    return () => {};
-  }
+export function preferCleanVoiceSdp(sdp?: string): string | undefined {
+  if (!sdp) return sdp;
+  const lines = sdp.split('\r\n');
+  const opusPt = lines
+    .map((line) => line.match(/^a=rtpmap:(\d+)\s+opus\/48000/i))
+    .find(Boolean)?.[1];
+  if (!opusPt) return sdp;
 
-  let source: MediaStreamAudioSourceNode | null = null;
-  let analyser: AnalyserNode | null = null;
-  let timer: number | null = null;
+  const fmtpPrefix = `a=fmtp:${opusPt} `;
+  return lines
+    .map((line) => {
+      if (!line.startsWith(fmtpPrefix)) return line;
+      let next = line;
+      if (/stereo=\d+/i.test(next)) {
+        next = next.replace(/stereo=\d+/i, 'stereo=0');
+      } else {
+        next += ';stereo=0';
+      }
+      if (/sprop-stereo=\d+/i.test(next)) {
+        next = next.replace(/sprop-stereo=\d+/i, 'sprop-stereo=0');
+      } else {
+        next += ';sprop-stereo=0';
+      }
+      if (/useinbandfec=\d+/i.test(next)) {
+        next = next.replace(/useinbandfec=\d+/i, 'useinbandfec=1');
+      } else {
+        next += ';useinbandfec=1';
+      }
+      return next;
+    })
+    .join('\r\n');
+}
+
+/**
+ * Reads live speaking levels directly from WebRTC RTCPeerConnection.getStats()
+ * without touching Web Audio AudioContext or rerouting/remixing the voice streams.
+ */
+export function attachRtcAudioStatsMeter(
+  pc: RTCPeerConnection,
+  onLevels: (levels: { local: number; remote: number }) => void
+): () => void {
   let closed = false;
 
-  try {
-    source = ctx.createMediaStreamSource(stream);
-    analyser = ctx.createAnalyser();
-    analyser.fftSize = 256;
-    analyser.smoothingTimeConstant = 0.65;
-    source.connect(analyser);
+  const poll = async () => {
+    if (closed || pc.connectionState === 'closed') return;
+    try {
+      const stats = await pc.getStats();
+      if (closed) return;
+      let local = 0;
+      let remote = 0;
 
-    const data = new Uint8Array(analyser.frequencyBinCount);
-    timer = window.setInterval(() => {
-      if (closed || !analyser) return;
-      if (ctx.state === 'suspended') {
-        onLevel(0);
-        return;
-      }
-      analyser.getByteFrequencyData(data);
-      let sum = 0;
-      const count = Math.min(data.length, 32);
-      for (let i = 0; i < count; i += 1) {
-        sum += data[i];
-      }
-      const avg = sum / Math.max(1, count);
-      const normalized = Math.min(1, Math.max(0, (avg - 8) / 85));
-      onLevel(normalized);
-    }, 90);
-  } catch {
-    onLevel(0);
-  }
+      stats.forEach((report) => {
+        if (report.type === 'media-source' && report.kind === 'audio') {
+          const raw = Number((report as { audioLevel?: number }).audioLevel ?? 0);
+          if (Number.isFinite(raw)) {
+            local = Math.max(local, Math.min(1, raw * 2.2));
+          }
+        } else if (report.type === 'inbound-rtp' && report.kind === 'audio') {
+          const raw = Number((report as { audioLevel?: number }).audioLevel ?? 0);
+          if (Number.isFinite(raw)) {
+            remote = Math.max(remote, Math.min(1, raw * 2.2));
+          }
+        }
+      });
+
+      onLevels({ local, remote });
+    } catch {
+      // ignore transient getStats errors
+    }
+  };
+
+  const timer = window.setInterval(() => {
+    void poll();
+  }, 130);
 
   return () => {
     closed = true;
-    if (timer !== null) window.clearInterval(timer);
-    try {
-      source?.disconnect();
-    } catch {
-      // ignore
-    }
-    try {
-      analyser?.disconnect();
-    } catch {
-      // ignore
-    }
-    onLevel(0);
+    window.clearInterval(timer);
+    onLevels({ local: 0, remote: 0 });
   };
 }
