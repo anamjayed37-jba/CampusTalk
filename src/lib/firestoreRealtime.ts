@@ -1542,6 +1542,8 @@ export class FirestoreRealtimeClient {
         const m = freshMe.data() as QueueDocData;
         const o = freshOther.data() as QueueDocData;
         if (m.status !== 'waiting' || o.status !== 'waiting') return false;
+        const freshCheck = canPairDocs(m, o);
+        if (!freshCheck.ok) return false;
 
         const roomRef = doc(db, 'liveRooms', roomId);
         const participants = [m.uid, o.uid].sort();
@@ -1553,7 +1555,7 @@ export class FirestoreRealtimeClient {
         tx.set(roomRef, {
           participants,
           mode: m.mode,
-          sharedInterest: pick.shared,
+          sharedInterest: freshCheck.shared,
           status: 'active',
           endedBy: '',
           endedReason: '',
@@ -1581,7 +1583,7 @@ export class FirestoreRealtimeClient {
           status: 'matched',
           matchedRoomId: roomId,
           partnerUid: m.uid,
-          sharedInterest: pick.shared,
+          sharedInterest: freshCheck.shared,
           updatedAt: serverTimestamp(),
         });
         tx.delete(myRef);
