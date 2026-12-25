@@ -1,4 +1,4 @@
-import { getVoiceRelayWsUrl } from './endpoints';
+import { getApiUrl, getVoiceRelayWsUrl } from './endpoints';
 import {
   downsampleToInt16,
   RELAY_CHUNK_SAMPLES,
@@ -35,9 +35,9 @@ export async function fetchRtcConfig(): Promise<RTCConfiguration> {
     return cachedClientRtc.config;
   }
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 3_000);
+  const timer = window.setTimeout(() => controller.abort(), 7_000);
   try {
-    const resp = await fetch('/api/rtc-config', {
+    const resp = await fetch(getApiUrl('/api/rtc-config'), {
       method: 'GET',
       credentials: 'same-origin',
       signal: controller.signal,
