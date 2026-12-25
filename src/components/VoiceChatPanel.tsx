@@ -21,11 +21,15 @@ import { getChatVibeTheme, type ChatVibeId } from '../shared/chatActivities';
 import {
   applyPreferredAudioOutput,
   attachRtcAudioStatsMeter,
+  createVoiceRelayBridge,
+  DEFAULT_RTC_CONFIG,
+  fetchRtcConfig,
   preferCleanVoiceSdp,
   queryMicPermission,
   requestVoicePermissions,
   stopMediaStream,
   type MicPermissionStatus,
+  type VoiceRelayBridge,
 } from '../lib/voiceMedia';
 import {
   ChatActivityMessageCard,
@@ -37,15 +41,7 @@ import {
 import type { LivePresence, StrangerMessage, StrangerPartner, VoiceSignal } from '../types';
 
 const VIBE_STORAGE_KEY = 'campustalk_chat_vibe';
-
-const RTC_CONFIG: RTCConfiguration = {
-  iceServers: [
-    { urls: 'stun:stun.cloudflare.com:3478' },
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-  ],
-  iceCandidatePoolSize: 4,
-};
+const MAX_ICE_BATCH_CHARS = 9_500;
 
 function loadSavedVibe(): ChatVibeId {
   try {
@@ -169,9 +165,20 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
   const remoteStreamRef = useRef<MediaStream | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement>(null);
   const stopStatsMeterRef = useRef<(() => void) | null>(null);
+  const relayBridgeRef = useRef<VoiceRelayBridge | null>(null);
+  const p2pConnectedRef = useRef(false);
+  const makingOfferRef = useRef(false);
+  const isPoliteRef = useRef(false);
+  const iceRestartTriedRef = useRef(false);
+  const stallTimerRef = useRef<number | null>(null);
+  const restartTimerRef = useRef<number | null>(null);
+  const disconnectTimerRef = useRef<number | null>(null);
+  const outgoingIceRef = useRef<RTCIceCandidateInit[]>([]);
+  const iceFlushTimerRef = useRef<number | null>(null);
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
   const pendingSignalsRef = useRef<Array<{ roomId: string; signal: VoiceSignal }>>([]);
   const activeRoomIdRef = useRef<string | null>(null);
+  const propRoomIdRef = useRef<string | null>(roomId);
   const isMutedRef = useRef(isMuted);
   const isSpeakerMutedRef = useRef(isSpeakerMuted);
   const onSendSignalRef = useRef(onSendSignal);
@@ -181,6 +188,10 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
   const burstSeqRef = useRef(0);
   const offerSentForRoomRef = useRef<string | null>(null);
   const hasPromptedInVoiceRef = useRef(false);
+
+  useEffect(() => {
+    propRoomIdRef.current = roomId;
+  }, [roomId]);
 
   useEffect(() => {
     isMutedRef.current = isMuted;
@@ -244,9 +255,9 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
     [messages, parsed.byMessageId, parsed.hiddenIds]
   );
 
-  // Request microphone & sound permissions ONLY when the user enters the Voice Chat section
+  // Request microphone & sound permissions ONLY when the user enters the Voice Chat section (skip if matched call already requests mic)
   useEffect(() => {
-    if (isHidden) return;
+    if (isHidden || (roomId && partner)) return;
     let active = true;
     const ensureVoicePermissionOnEnter = async () => {
       const current = await queryMicPermission();
@@ -269,7 +280,7 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
     return () => {
       active = false;
     };
-  }, [isHidden]);
+  }, [isHidden, roomId, partner?.uid]);
 
   // Call duration timer
   useEffect(() => {
@@ -283,7 +294,7 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
     return () => window.clearInterval(id);
   }, [partner, connState]);
 
-  // Sync local mic mute state onto active WebRTC track & notify partner
+  // Sync local mic mute state onto active WebRTC track, relay bridge & notify partner
   useEffect(() => {
     const stream = localStreamRef.current;
     if (stream) {
@@ -291,14 +302,16 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
         track.enabled = !isMuted;
       });
     }
+    relayBridgeRef.current?.setMuted(isMuted);
     if (activeRoomIdRef.current) {
       onSendSignalRef.current('mute', isMuted ? '1' : '0', activeRoomIdRef.current);
     }
     if (isMuted) setLocalLevel(0);
   }, [isMuted]);
 
-  // Sync speaker mute onto remote audio element & keep mobile loudspeaker routing
+  // Sync speaker mute onto remote audio element, relay bridge & keep mobile loudspeaker routing
   useEffect(() => {
+    relayBridgeRef.current?.setSpeakerMuted(isSpeakerMuted);
     if (remoteAudioRef.current) {
       remoteAudioRef.current.muted = isSpeakerMuted;
       remoteAudioRef.current.volume = 1;
@@ -314,9 +327,41 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
     if (isSpeakerMuted) setRemoteLevel(0);
   }, [isSpeakerMuted]);
 
+  const clearConnectionTimers = useCallback(() => {
+    if (stallTimerRef.current !== null) {
+      window.clearTimeout(stallTimerRef.current);
+      stallTimerRef.current = null;
+    }
+    if (restartTimerRef.current !== null) {
+      window.clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+    }
+    if (disconnectTimerRef.current !== null) {
+      window.clearTimeout(disconnectTimerRef.current);
+      disconnectTimerRef.current = null;
+    }
+    if (iceFlushTimerRef.current !== null) {
+      window.clearTimeout(iceFlushTimerRef.current);
+      iceFlushTimerRef.current = null;
+    }
+  }, []);
+
+  const stopRelayFallback = useCallback(() => {
+    if (relayBridgeRef.current) {
+      relayBridgeRef.current.stop();
+      relayBridgeRef.current = null;
+    }
+  }, []);
+
   const cleanupPeer = useCallback(() => {
+    clearConnectionTimers();
+    stopRelayFallback();
     activeRoomIdRef.current = null;
     offerSentForRoomRef.current = null;
+    p2pConnectedRef.current = false;
+    makingOfferRef.current = false;
+    iceRestartTriedRef.current = false;
+    outgoingIceRef.current = [];
     pendingIceRef.current = [];
     pendingSignalsRef.current = [];
 
@@ -330,6 +375,7 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
         pcRef.current.ontrack = null;
         pcRef.current.onconnectionstatechange = null;
         pcRef.current.oniceconnectionstatechange = null;
+        pcRef.current.onicegatheringstatechange = null;
         pcRef.current.close();
       } catch {
         // ignore
@@ -347,12 +393,66 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
     setPartnerMuted(false);
     setAutoplayBlocked(false);
     setConnState('idle');
+  }, [clearConnectionTimers, stopRelayFallback]);
+
+  const flushOutgoingIce = useCallback((targetRoomId: string) => {
+    if (iceFlushTimerRef.current !== null) {
+      window.clearTimeout(iceFlushTimerRef.current);
+      iceFlushTimerRef.current = null;
+    }
+    if (outgoingIceRef.current.length === 0 || activeRoomIdRef.current !== targetRoomId) {
+      return;
+    }
+    const batch = outgoingIceRef.current.splice(0);
+    let chunk: RTCIceCandidateInit[] = [];
+    let chunkLen = 2; // "[]"
+    const sendChunk = () => {
+      if (chunk.length === 0) return;
+      onSendSignalRef.current('ice', JSON.stringify(chunk), targetRoomId);
+      chunk = [];
+      chunkLen = 2;
+    };
+    for (const cand of batch) {
+      const s = JSON.stringify(cand);
+      if (chunk.length > 0 && chunkLen + s.length + 1 > MAX_ICE_BATCH_CHARS) {
+        sendChunk();
+      }
+      chunk.push(cand);
+      chunkLen += s.length + 1;
+    }
+    sendChunk();
+  }, []);
+
+  const queueOutgoingIce = useCallback(
+    (targetRoomId: string, cand: RTCIceCandidateInit) => {
+      outgoingIceRef.current.push(cand);
+      if (iceFlushTimerRef.current === null) {
+        iceFlushTimerRef.current = window.setTimeout(() => {
+          flushOutgoingIce(targetRoomId);
+        }, 120);
+      }
+    },
+    [flushOutgoingIce]
+  );
+
+  const safeAddIceCandidates = useCallback(async (pc: RTCPeerConnection, list: RTCIceCandidateInit[]) => {
+    for (const cand of list) {
+      if (!cand || (!cand.candidate && cand.sdpMid == null && cand.sdpMLineIndex == null)) {
+        continue;
+      }
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(cand));
+      } catch {
+        // ignore stale/incompatible candidate
+      }
+    }
   }, []);
 
   const processSingleSignal = useCallback(
     async (sigRoomId: string, signal: VoiceSignal) => {
       if (signal.senderUid === myUid) return;
-      if (activeRoomIdRef.current !== sigRoomId) return;
+      const expectedRoom = activeRoomIdRef.current || propRoomIdRef.current;
+      if (expectedRoom && expectedRoom !== sigRoomId) return;
 
       if (signal.kind === 'mute') {
         setPartnerMuted(signal.payload === '1');
@@ -361,8 +461,8 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
       }
 
       const pc = pcRef.current;
-      if (!pc) {
-        if (pendingSignalsRef.current.length < 60) {
+      if (!pc || activeRoomIdRef.current !== sigRoomId) {
+        if (pendingSignalsRef.current.length < 100) {
           pendingSignalsRef.current.push({ roomId: sigRoomId, signal });
         }
         return;
@@ -371,14 +471,16 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
       try {
         if (signal.kind === 'offer') {
           const desc = JSON.parse(signal.payload) as RTCSessionDescriptionInit;
-          if (pc.signalingState !== 'stable') {
+          const offerCollision = makingOfferRef.current || pc.signalingState !== 'stable';
+          if (offerCollision && !isPoliteRef.current) {
+            return;
+          }
+          if (offerCollision && pc.signalingState !== 'stable') {
             await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
           }
           await pc.setRemoteDescription(new RTCSessionDescription(desc));
           const queued = pendingIceRef.current.splice(0);
-          for (const cand of queued) {
-            await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
-          }
+          await safeAddIceCandidates(pc, queued);
           const answer = await pc.createAnswer();
           const cleanAnswer: RTCSessionDescriptionInit = {
             type: answer.type,
@@ -391,23 +493,22 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
           if (pc.signalingState === 'have-local-offer') {
             await pc.setRemoteDescription(new RTCSessionDescription(desc));
             const queued = pendingIceRef.current.splice(0);
-            for (const cand of queued) {
-              await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
-            }
+            await safeAddIceCandidates(pc, queued);
           }
         } else if (signal.kind === 'ice') {
-          const cand = JSON.parse(signal.payload) as RTCIceCandidateInit;
-          if (pc.remoteDescription) {
-            await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+          const parsedPayload = JSON.parse(signal.payload) as RTCIceCandidateInit | RTCIceCandidateInit[];
+          const candidates = Array.isArray(parsedPayload) ? parsedPayload : [parsedPayload];
+          if (pc.remoteDescription && pc.remoteDescription.type) {
+            await safeAddIceCandidates(pc, candidates);
           } else {
-            pendingIceRef.current.push(cand);
+            pendingIceRef.current.push(...candidates);
           }
         }
       } catch (err) {
         console.debug('WebRTC signal apply skipped:', err);
       }
     },
-    [myUid]
+    [myUid, safeAddIceCandidates]
   );
 
   // Register synchronous lossless signal listener with AppShell
@@ -420,7 +521,7 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
     };
   }, [onRegisterSignalHandler, processSingleSignal]);
 
-  // Initialize P2P WebRTC connection when matched in a Voice Chat room
+  // Initialize P2P WebRTC connection with dynamic TURN/STUN, auto ICE restart & seamless WSS relay fallback
   useEffect(() => {
     if (!roomId || !partner) {
       cleanupPeer();
@@ -430,6 +531,10 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
     let cancelled = false;
     activeRoomIdRef.current = roomId;
     offerSentForRoomRef.current = null;
+    p2pConnectedRef.current = false;
+    makingOfferRef.current = false;
+    iceRestartTriedRef.current = false;
+    outgoingIceRef.current = [];
     pendingIceRef.current = [];
     setVoiceError('');
     setPartnerMuted(false);
@@ -437,9 +542,67 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
     setConnState('connecting');
 
     const isInitiator = myUid < partner.uid;
+    isPoliteRef.current = !isInitiator;
+
+    const activateRelayFallback = () => {
+      if (cancelled || activeRoomIdRef.current !== roomId || p2pConnectedRef.current) return;
+      if (relayBridgeRef.current) return;
+
+      // Silence P2P element if relay handles playback so audio never doubles
+      if (remoteAudioRef.current) {
+        remoteAudioRef.current.muted = true;
+      }
+
+      relayBridgeRef.current = createVoiceRelayBridge({
+        roomId,
+        uid: myUid,
+        localStream: localStreamRef.current,
+        initialMuted: isMutedRef.current,
+        initialSpeakerMuted: isSpeakerMutedRef.current,
+        onStatusChange: (status) => {
+          if (cancelled || activeRoomIdRef.current !== roomId || p2pConnectedRef.current) return;
+          if (status === 'connected') {
+            setConnState('connected');
+            setVoiceError('');
+          } else if (status === 'connecting') {
+            setConnState((prev) => (prev === 'connected' ? 'reconnecting' : 'connecting'));
+          } else {
+            setConnState((prev) => (prev === 'connected' ? 'reconnecting' : prev));
+          }
+        },
+        onLevels: ({ local, remote }) => {
+          if (cancelled || activeRoomIdRef.current !== roomId || p2pConnectedRef.current) return;
+          setLocalLevel(local);
+          setRemoteLevel(remote);
+        },
+      });
+    };
+
+    const sendOffer = async (pc: RTCPeerConnection, iceRestart = false) => {
+      if (cancelled || activeRoomIdRef.current !== roomId) return;
+      try {
+        makingOfferRef.current = true;
+        const offer = await pc.createOffer({ offerToReceiveAudio: true, iceRestart });
+        if (cancelled || activeRoomIdRef.current !== roomId) return;
+        const cleanOffer: RTCSessionDescriptionInit = {
+          type: offer.type,
+          sdp: preferCleanVoiceSdp(offer.sdp),
+        };
+        await pc.setLocalDescription(cleanOffer);
+        onSendSignalRef.current('offer', JSON.stringify(cleanOffer), roomId);
+      } catch (err) {
+        console.debug('WebRTC offer error:', err);
+      } finally {
+        makingOfferRef.current = false;
+      }
+    };
 
     const startCall = async () => {
-      const perm = await requestVoicePermissions({ releaseImmediately: false });
+      // Fetch STUN/TURN config and request mic access in parallel for fastest possible call setup
+      const [rtcResult, perm] = await Promise.all([
+        fetchRtcConfig().catch(() => ({ config: DEFAULT_RTC_CONFIG, hasTurn: false })),
+        requestVoicePermissions({ releaseImmediately: false }),
+      ]);
       if (cancelled || activeRoomIdRef.current !== roomId) {
         stopMediaStream(perm.stream);
         return;
@@ -447,7 +610,7 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
 
       onMicPermissionChangeRef.current(perm.status);
 
-      const pc = new RTCPeerConnection(RTC_CONFIG);
+      const pc = new RTCPeerConnection(rtcResult.config);
       pcRef.current = pc;
 
       if (perm.stream) {
@@ -466,10 +629,10 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
         if (perm.error) setVoiceError(perm.error);
       }
 
-      // Use zero-interference WebRTC getStats() for speaking bars so raw audio is never remixed through AudioContext
+      // Use zero-interference WebRTC getStats() for speaking bars so raw P2P audio stays untouched
       if (stopStatsMeterRef.current) stopStatsMeterRef.current();
       stopStatsMeterRef.current = attachRtcAudioStatsMeter(pc, ({ local, remote }) => {
-        if (cancelled || activeRoomIdRef.current !== roomId) return;
+        if (cancelled || activeRoomIdRef.current !== roomId || relayBridgeRef.current) return;
         setLocalLevel(isMutedRef.current ? 0 : local);
         setRemoteLevel(isSpeakerMutedRef.current ? 0 : remote);
       });
@@ -477,7 +640,16 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
       pc.onicecandidate = (ev) => {
         if (cancelled || activeRoomIdRef.current !== roomId) return;
         if (ev.candidate) {
-          onSendSignalRef.current('ice', JSON.stringify(ev.candidate.toJSON()), roomId);
+          queueOutgoingIce(roomId, ev.candidate.toJSON());
+        } else {
+          flushOutgoingIce(roomId);
+        }
+      };
+
+      pc.onicegatheringstatechange = () => {
+        if (cancelled || activeRoomIdRef.current !== roomId) return;
+        if (pc.iceGatheringState === 'complete') {
+          flushOutgoingIce(roomId);
         }
       };
 
@@ -490,10 +662,10 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
           if (el.srcObject !== stream) {
             el.srcObject = stream;
           }
-          el.muted = isSpeakerMutedRef.current;
+          el.muted = relayBridgeRef.current ? true : isSpeakerMutedRef.current;
           el.volume = 1;
           void applyPreferredAudioOutput(el).then(() => {
-            if (cancelled || activeRoomIdRef.current !== roomId) return;
+            if (cancelled || activeRoomIdRef.current !== roomId || relayBridgeRef.current) return;
             el.play().then(
               () => setAutoplayBlocked(false),
               () => setAutoplayBlocked(true)
@@ -506,25 +678,66 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
         if (cancelled || activeRoomIdRef.current !== roomId) return;
         const conn = pc.connectionState;
         const ice = pc.iceConnectionState;
+
         if (conn === 'connected' || ice === 'connected' || ice === 'completed') {
+          p2pConnectedRef.current = true;
+          clearConnectionTimers();
+          if (relayBridgeRef.current) {
+            stopRelayFallback();
+            if (remoteAudioRef.current && remoteStreamRef.current) {
+              remoteAudioRef.current.muted = isSpeakerMutedRef.current;
+              void remoteAudioRef.current.play().catch(() => setAutoplayBlocked(true));
+            }
+          }
           setConnState('connected');
           setVoiceError('');
-        } else if (conn === 'failed' || ice === 'failed') {
-          setConnState('failed');
-          setVoiceError('Direct audio connection dropped. Tap Skip to try another student.');
-        } else if (conn === 'disconnected' || ice === 'disconnected') {
-          setConnState('reconnecting');
-        } else if (conn === 'connecting' || conn === 'new' || ice === 'checking' || ice === 'new') {
-          setConnState('connecting');
+          return;
+        }
+
+        if (conn === 'failed' || ice === 'failed') {
+          p2pConnectedRef.current = false;
+          if (!iceRestartTriedRef.current && isInitiator) {
+            iceRestartTriedRef.current = true;
+            setConnState('reconnecting');
+            void sendOffer(pc, true);
+          }
+          activateRelayFallback();
+          return;
+        }
+
+        if (conn === 'disconnected' || ice === 'disconnected') {
+          p2pConnectedRef.current = false;
+          if (!relayBridgeRef.current) {
+            setConnState('reconnecting');
+          }
+          if (disconnectTimerRef.current === null) {
+            disconnectTimerRef.current = window.setTimeout(() => {
+              disconnectTimerRef.current = null;
+              if (cancelled || activeRoomIdRef.current !== roomId || p2pConnectedRef.current) return;
+              if (!iceRestartTriedRef.current && isInitiator) {
+                iceRestartTriedRef.current = true;
+                void sendOffer(pc, true);
+              }
+              activateRelayFallback();
+            }, 4_500);
+          }
+          return;
+        }
+
+        if (conn === 'connecting' || conn === 'new' || ice === 'checking' || ice === 'new') {
+          if (!relayBridgeRef.current && !p2pConnectedRef.current) {
+            setConnState('connecting');
+          }
         }
       };
+
       pc.onconnectionstatechange = updateState;
       pc.oniceconnectionstatechange = updateState;
 
       // Sync initial mute state
       onSendSignalRef.current('mute', isMutedRef.current ? '1' : '0', roomId);
 
-      // Flush any signals that arrived while awaiting mic permission
+      // Flush any signals that arrived before pc was created
       const buffered = pendingSignalsRef.current.splice(0);
       for (const item of buffered) {
         if (item.roomId === roomId) {
@@ -532,23 +745,29 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
         }
       }
 
-      // Deterministic caller creates the WebRTC SDP Offer (zero race condition / glare)
+      // Deterministic caller creates the initial WebRTC SDP Offer
       if (isInitiator && offerSentForRoomRef.current !== roomId) {
         offerSentForRoomRef.current = roomId;
-        try {
-          const offer = await pc.createOffer({ offerToReceiveAudio: true });
-          if (cancelled || activeRoomIdRef.current !== roomId) return;
-          const cleanOffer: RTCSessionDescriptionInit = {
-            type: offer.type,
-            sdp: preferCleanVoiceSdp(offer.sdp),
-          };
-          await pc.setLocalDescription(cleanOffer);
-          onSendSignalRef.current('offer', JSON.stringify(cleanOffer), roomId);
-        } catch (err) {
-          console.error('WebRTC offer error:', err);
-          setVoiceError('Could not start voice connection. Tap Skip to retry.');
-        }
+        await sendOffer(pc, false);
       }
+
+      // Auto ICE-restart after 5.5s if P2P hasn't connected yet
+      restartTimerRef.current = window.setTimeout(() => {
+        restartTimerRef.current = null;
+        if (cancelled || activeRoomIdRef.current !== roomId || p2pConnectedRef.current) return;
+        if (!iceRestartTriedRef.current && isInitiator) {
+          iceRestartTriedRef.current = true;
+          void sendOffer(pc, true);
+        }
+      }, 5_500);
+
+      // Seamless WSS audio relay fallback if direct P2P is still blocked after 8.5s
+      // (fixes same-Wi-Fi AP isolation, no NAT hairpinning, mDNS blocks, firewalls & CG-NAT)
+      stallTimerRef.current = window.setTimeout(() => {
+        stallTimerRef.current = null;
+        if (cancelled || activeRoomIdRef.current !== roomId || p2pConnectedRef.current) return;
+        activateRelayFallback();
+      }, rtcResult.hasTurn ? 12_000 : 8_500);
     };
 
     void startCall();
@@ -557,7 +776,17 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
       cancelled = true;
       cleanupPeer();
     };
-  }, [roomId, partner?.uid, myUid, cleanupPeer, processSingleSignal]);
+  }, [
+    roomId,
+    partner?.uid,
+    myUid,
+    cleanupPeer,
+    clearConnectionTimers,
+    flushOutgoingIce,
+    processSingleSignal,
+    queueOutgoingIce,
+    stopRelayFallback,
+  ]);
 
   const handleEnablePermissions = async () => {
     setRequestingPerm(true);
@@ -589,14 +818,19 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
   };
 
   const handleManualAudioUnlock = async () => {
+    relayBridgeRef.current?.unlockAudio();
     if (remoteAudioRef.current) {
-      remoteAudioRef.current.muted = isSpeakerMuted;
+      remoteAudioRef.current.muted = relayBridgeRef.current ? true : isSpeakerMuted;
       remoteAudioRef.current.volume = 1;
       await applyPreferredAudioOutput(remoteAudioRef.current);
-      remoteAudioRef.current.play().then(
-        () => setAutoplayBlocked(false),
-        () => setAutoplayBlocked(true)
-      );
+      if (!relayBridgeRef.current) {
+        remoteAudioRef.current.play().then(
+          () => setAutoplayBlocked(false),
+          () => setAutoplayBlocked(true)
+        );
+      } else {
+        setAutoplayBlocked(false);
+      }
     }
   };
 
@@ -642,8 +876,8 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
 
   return (
     <div className={isHidden ? 'hidden' : 'space-y-5'}>
-      {/* Hidden audio element playing clean native P2P WebRTC remote stream */}
-      <audio ref={remoteAudioRef} autoPlay playsInline preload="auto" className="hidden" />
+      {/* Screen-reader-only audio element (avoids mobile Safari/WebView display:none autoplay suppression) */}
+      <audio ref={remoteAudioRef} autoPlay playsInline preload="auto" className="sr-only" />
 
       {/* Header + Live Presence Counters */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">

@@ -254,6 +254,96 @@ app.get('/api/presence', (req, res) => {
   res.json(getPresenceSnapshot());
 });
 
+// WebRTC ICE server config (redundant STUN + optional TURN credentials from server env vars)
+const DEFAULT_STUN_SERVERS: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
+  { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun.stunprotocol.org:3478' },
+];
+
+let cachedRtcConfig: { iceServers: typeof DEFAULT_STUN_SERVERS; hasTurn: boolean; expiresAt: number } | null = null;
+
+async function resolveIceServers(): Promise<{ iceServers: typeof DEFAULT_STUN_SERVERS; hasTurn: boolean }> {
+  const now = Date.now();
+  if (cachedRtcConfig && cachedRtcConfig.expiresAt > now) {
+    return { iceServers: cachedRtcConfig.iceServers, hasTurn: cachedRtcConfig.hasTurn };
+  }
+
+  const iceServers = [...DEFAULT_STUN_SERVERS];
+  let hasTurn = false;
+  let ttlMs = 10 * 60_000;
+
+  // Option A: Cloudflare Realtime TURN short-lived credentials
+  const cfKeyId = (process.env.CLOUDFLARE_TURN_KEY_ID || '').trim();
+  const cfToken = (process.env.CLOUDFLARE_TURN_API_TOKEN || '').trim();
+  if (cfKeyId && cfToken) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5_000);
+    try {
+      const resp = await fetch(
+        `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(cfKeyId)}/credentials/generate-ice-servers`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${cfToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ ttl: 3600 }),
+          signal: controller.signal,
+        }
+      );
+      if (resp.ok) {
+        const json = (await resp.json()) as {
+          iceServers?: Array<{ urls: string | string[]; username?: string; credential?: string }>;
+        };
+        if (Array.isArray(json.iceServers) && json.iceServers.length > 0) {
+          iceServers.push(...json.iceServers);
+          hasTurn = true;
+          ttlMs = 20 * 60_000;
+        }
+      }
+    } catch {
+      // gracefully fall back to STUN + built-in relay
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Option B: Standard static/managed TURN server (Coturn / ExpressTURN / Metered)
+  const rawTurnUrls = (process.env.TURN_URLS || '').trim();
+  const turnUser = (process.env.TURN_USERNAME || '').trim();
+  const turnCred = (process.env.TURN_CREDENTIAL || '').trim();
+  if (rawTurnUrls && turnUser && turnCred) {
+    const urls = rawTurnUrls
+      .split(',')
+      .map((u) => u.trim())
+      .filter((u) => /^turns?:/i.test(u));
+    if (urls.length > 0) {
+      iceServers.push({ urls, username: turnUser, credential: turnCred });
+      hasTurn = true;
+    }
+  }
+
+  cachedRtcConfig = { iceServers, hasTurn, expiresAt: now + ttlMs };
+  return { iceServers, hasTurn };
+}
+
+app.get('/api/rtc-config', async (req, res) => {
+  const ip = getClientIp(req);
+  if (!generalReadLimiter.allow(`rtccfg:${ip}`, 600, 60_000)) {
+    return res.status(429).json({ error: 'Too many requests. Please slow down.' });
+  }
+  const config = await resolveIceServers();
+  res.setHeader('Cache-Control', 'private, max-age=300');
+  res.json({
+    iceServers: config.iceServers,
+    hasTurn: config.hasTurn,
+    relayFallbackPath: '/ws-voice',
+  });
+});
+
 // Fast Student ID Verification (English + Bangla)
 app.post('/api/verify-id', async (req, res) => {
   if (!isSameOrigin(req)) {
@@ -1121,22 +1211,179 @@ server.headersTimeout = 66_000;
 server.requestTimeout = 30_000;
 
 const wss = new WebSocketServer({
-  server,
-  path: '/ws',
+  noServer: true,
   maxPayload: MAX_WS_PAYLOAD_BYTES,
-  verifyClient: (info, done) => {
-    if (clients.size >= MAX_TOTAL_WS_CLIENTS) {
-      return done(false, 503, 'Server busy');
+});
+
+// RAM-only room-scoped binary audio relay fallback for same-Wi-Fi AP isolation,
+// routers without NAT hairpinning, strict campus firewalls, and mobile CG-NAT.
+const MAX_VOICE_RELAY_CLIENTS = 10_000;
+const MAX_VOICE_FRAME_BYTES = 24 * 1024;
+const VOICE_ID_RE = /^[a-zA-Z0-9_-]{2,200}$/;
+
+interface VoiceRelayPeer {
+  id: string;
+  ip: string;
+  roomId: string;
+  uid: string;
+  ws: WebSocket;
+  isAlive: boolean;
+  limiter: SlidingRateLimiter;
+}
+
+const voiceRelayWss = new WebSocketServer({
+  noServer: true,
+  maxPayload: MAX_VOICE_FRAME_BYTES,
+});
+
+const voiceRelayRooms = new Map<string, Map<string, VoiceRelayPeer>>();
+const voiceRelayPeers = new Map<string, VoiceRelayPeer>();
+
+function broadcastVoiceRelayStatus(roomId: string) {
+  const room = voiceRelayRooms.get(roomId);
+  if (!room) return;
+  const payload = JSON.stringify({ type: 'relay:status', peers: room.size });
+  for (const peer of room.values()) {
+    safeSendRaw(peer.ws, payload);
+  }
+}
+
+voiceRelayWss.on('error', (err) => {
+  console.error('[ws-voice] server error:', err);
+});
+
+voiceRelayWss.on('connection', (ws, req) => {
+  const parsed = new URL(req.url || '/ws-voice', 'http://localhost');
+  const roomId = (parsed.searchParams.get('room') || '').trim();
+  const uid = (parsed.searchParams.get('uid') || '').trim();
+  if (!VOICE_ID_RE.test(roomId) || !VOICE_ID_RE.test(uid)) {
+    ws.close(1008, 'Invalid room or user');
+    return;
+  }
+
+  let room = voiceRelayRooms.get(roomId);
+  if (!room) {
+    room = new Map();
+    voiceRelayRooms.set(roomId, room);
+  }
+  // Replace stale socket for the exact same uid; reject 3rd distinct participant
+  const existingPeer = room.get(uid);
+  if (existingPeer) {
+    try {
+      existingPeer.ws.close(1000, 'Replaced');
+    } catch {
+      // ignore
     }
-    if (!isSameOrigin(info.req)) {
-      return done(false, 403, 'Forbidden origin');
+    voiceRelayPeers.delete(existingPeer.id);
+    room.delete(uid);
+  } else if (room.size >= 2) {
+    ws.close(1008, 'Room full');
+    return;
+  }
+
+  const peerId = crypto.randomUUID();
+  const ip = getClientIp(req);
+  connectionsByIp.set(ip, (connectionsByIp.get(ip) || 0) + 1);
+  const peer: VoiceRelayPeer = {
+    id: peerId,
+    ip,
+    roomId,
+    uid,
+    ws,
+    isAlive: true,
+    limiter: new SlidingRateLimiter(),
+  };
+  room.set(uid, peer);
+  voiceRelayPeers.set(peerId, peer);
+  broadcastVoiceRelayStatus(roomId);
+
+  ws.on('pong', () => {
+    peer.isAlive = true;
+  });
+
+  ws.on('error', () => {
+    // ignore transient socket errors
+  });
+
+  ws.on('message', (data, isBinary) => {
+    if (!isBinary) {
+      if (!peer.limiter.allow('ctl', 20, 5_000)) return;
+      try {
+        const msg = JSON.parse(data.toString()) as { type?: string };
+        if (msg.type === 'relay:ping') {
+          safeSend(ws, { type: 'relay:status', peers: room?.size || 0 });
+        }
+      } catch {
+        // ignore malformed control frame
+      }
+      return;
     }
-    const ip = getClientIp(info.req);
-    if ((connectionsByIp.get(ip) || 0) >= MAX_WS_PER_IP) {
-      return done(false, 429, 'Too many connections');
+    if (!peer.limiter.allow('audio', 45, 1_000)) return;
+    const activeRoom = voiceRelayRooms.get(roomId);
+    if (!activeRoom) return;
+    for (const [otherUid, otherPeer] of activeRoom.entries()) {
+      if (otherUid === uid) continue;
+      if (otherPeer.ws.readyState === WebSocket.OPEN && otherPeer.ws.bufferedAmount < 128 * 1024) {
+        try {
+          otherPeer.ws.send(data, { binary: true });
+        } catch {
+          // ignore broken partner socket
+        }
+      }
     }
-    done(true);
-  },
+  });
+
+  ws.on('close', () => {
+    voiceRelayPeers.delete(peerId);
+    const prevIpCount = connectionsByIp.get(peer.ip) || 1;
+    if (prevIpCount <= 1) connectionsByIp.delete(peer.ip);
+    else connectionsByIp.set(peer.ip, prevIpCount - 1);
+
+    const activeRoom = voiceRelayRooms.get(roomId);
+    if (activeRoom && activeRoom.get(uid)?.id === peerId) {
+      activeRoom.delete(uid);
+      if (activeRoom.size === 0) {
+        voiceRelayRooms.delete(roomId);
+      } else {
+        broadcastVoiceRelayStatus(roomId);
+      }
+    }
+  });
+});
+
+function rejectUpgrade(socket: import('stream').Duplex, status: string) {
+  try {
+    socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
+    socket.destroy();
+  } catch {
+    // ignore
+  }
+}
+
+server.on('upgrade', (req, socket, head) => {
+  const pathname = (req.url || '/').split('?')[0];
+  if (pathname === '/ws') {
+    if (clients.size >= MAX_TOTAL_WS_CLIENTS) return rejectUpgrade(socket, '503 Service Unavailable');
+    if (!isSameOrigin(req)) return rejectUpgrade(socket, '403 Forbidden');
+    const ip = getClientIp(req);
+    if ((connectionsByIp.get(ip) || 0) >= MAX_WS_PER_IP) return rejectUpgrade(socket, '429 Too Many Requests');
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req);
+    });
+    return;
+  }
+  if (pathname === '/ws-voice') {
+    if (voiceRelayPeers.size >= MAX_VOICE_RELAY_CLIENTS) return rejectUpgrade(socket, '503 Service Unavailable');
+    if (!isSameOrigin(req)) return rejectUpgrade(socket, '403 Forbidden');
+    const ip = getClientIp(req);
+    if ((connectionsByIp.get(ip) || 0) >= MAX_WS_PER_IP) return rejectUpgrade(socket, '429 Too Many Requests');
+    voiceRelayWss.handleUpgrade(req, socket, head, (ws) => {
+      voiceRelayWss.emit('connection', ws, req);
+    });
+    return;
+  }
+  // Ignore non-app upgrade paths (e.g., disabled Vite HMR socket) cleanly without crashing
+  rejectUpgrade(socket, '404 Not Found');
 });
 
 type MatchMode = 'global' | 'interest';
@@ -1533,6 +1780,18 @@ const heartbeatTimer = setInterval(() => {
       meta.ws.ping();
     } catch {
       meta.ws.terminate();
+    }
+  }
+  for (const peer of voiceRelayPeers.values()) {
+    if (!peer.isAlive) {
+      peer.ws.terminate();
+      continue;
+    }
+    peer.isAlive = false;
+    try {
+      peer.ws.ping();
+    } catch {
+      peer.ws.terminate();
     }
   }
 }, HEARTBEAT_INTERVAL_MS);

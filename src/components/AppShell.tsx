@@ -132,6 +132,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   const [isVoiceMuted, setIsVoiceMuted] = useState(false);
   const [isSpeakerMuted, setIsSpeakerMuted] = useState(false);
   const voiceSignalHandlerRef = useRef<VoiceSignalHandler | null>(null);
+  const pendingVoiceSignalsRef = useRef<Array<{ roomId: string; signal: VoiceSignal }>>([]);
   const [reqToast, setReqToast] = useState<FriendRequest | null>(null);
   const reqToastTimerRef = useRef<number | null>(null);
   const seenIncomingIdsRef = useRef<Set<string>>(new Set());
@@ -258,6 +259,7 @@ export const AppShell: React.FC<AppShellProps> = ({
           );
         },
         onMatchEnded: (reason) => {
+          pendingVoiceSignalsRef.current = [];
           setActiveRoomId(null);
           setPartner(null);
           setStrangerMessages([]);
@@ -284,7 +286,11 @@ export const AppShell: React.FC<AppShellProps> = ({
           });
         },
         onSignal: (roomId, signal) => {
-          voiceSignalHandlerRef.current?.(roomId, signal);
+          if (voiceSignalHandlerRef.current) {
+            voiceSignalHandlerRef.current(roomId, signal);
+          } else if (pendingVoiceSignalsRef.current.length < 100) {
+            pendingVoiceSignalsRef.current.push({ roomId, signal });
+          }
         },
         onTyping: (isTyping) => {
           setPartnerTyping(isTyping);
@@ -352,6 +358,12 @@ export const AppShell: React.FC<AppShellProps> = ({
 
   const registerVoiceSignalHandler = useCallback((handler: VoiceSignalHandler | null) => {
     voiceSignalHandlerRef.current = handler;
+    if (handler && pendingVoiceSignalsRef.current.length > 0) {
+      const queued = pendingVoiceSignalsRef.current.splice(0);
+      for (const item of queued) {
+        handler(item.roomId, item.signal);
+      }
+    }
   }, []);
 
   const sendTyping = useCallback((isTyping: boolean) => {

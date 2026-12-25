@@ -1352,15 +1352,22 @@ export class FirestoreRealtimeClient {
     );
 
     if (enteredMode === 'voice') {
+      const KIND_ORDER: Record<VoiceSignal['kind'], number> = {
+        offer: 0,
+        answer: 1,
+        ice: 2,
+        mute: 3,
+      };
       const sigQ = query(
         collection(db, `liveRooms/${roomId}/signals`),
-        orderBy('createdAt', 'asc'),
-        limit(60)
+        orderBy('createdAt', 'desc'),
+        limit(120)
       );
       this.unsubRoomSignals = onSnapshot(
         sigQ,
         (snap) => {
           if (!this.active || this.roomEpoch !== myRoomEpoch) return;
+          const incoming: VoiceSignal[] = [];
           snap.docChanges().forEach((change) => {
             if (change.type !== 'added') return;
             const d = change.doc;
@@ -1373,7 +1380,7 @@ export class FirestoreRealtimeClient {
               createdAt?: unknown;
             };
             if (!data || data.senderUid === this.profile.uid) return;
-            this.cb.onSignal?.(roomId, {
+            incoming.push({
               id: d.id,
               senderUid: data.senderUid,
               kind: data.kind,
@@ -1381,8 +1388,21 @@ export class FirestoreRealtimeClient {
               createdAt: toMs(data.createdAt) || Date.now(),
             });
           });
+          if (incoming.length > 1) {
+            incoming.sort((a, b) => {
+              if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+              return (KIND_ORDER[a.kind] ?? 9) - (KIND_ORDER[b.kind] ?? 9);
+            });
+          }
+          for (const sig of incoming) {
+            this.cb.onSignal?.(roomId, sig);
+          }
         },
         (err) => {
+          if (isFirestoreQuotaError(err)) {
+            tripFirestoreQuotaPause();
+            return;
+          }
           console.error('Live room signals error:', err);
         }
       );
@@ -1398,7 +1418,7 @@ export class FirestoreRealtimeClient {
     }
     const trimmed = payload.slice(0, 12000);
     if (isFirestoreQuotaPaused()) return;
-    try {
+    const attemptWrite = async () => {
       const ref = await addDoc(collection(db, `liveRooms/${roomId}/signals`), {
         senderUid: this.profile.uid,
         kind,
@@ -1410,10 +1430,25 @@ export class FirestoreRealtimeClient {
       } else {
         void deleteDoc(ref).catch(() => {});
       }
+    };
+    try {
+      await attemptWrite();
     } catch (err) {
       if (isFirestoreQuotaError(err)) {
         tripFirestoreQuotaPause();
         return;
+      }
+      if ((kind === 'offer' || kind === 'answer') && this.currentRoomId === roomId && !isFirestoreQuotaPaused()) {
+        try {
+          await new Promise((r) => window.setTimeout(r, 350));
+          await attemptWrite();
+          return;
+        } catch (retryErr) {
+          if (isFirestoreQuotaError(retryErr)) {
+            tripFirestoreQuotaPause();
+            return;
+          }
+        }
       }
       console.error('Send voice signal error:', err);
     }
@@ -1494,7 +1529,7 @@ export class FirestoreRealtimeClient {
         updatedAt: serverTimestamp(),
       }).catch(() => {});
       if (signalsToDelete.length > 0) {
-        signalsToDelete.slice(0, 40).forEach((sigId) => {
+        signalsToDelete.slice(0, 100).forEach((sigId) => {
           void deleteDoc(doc(db, `liveRooms/${roomId}/signals/${sigId}`)).catch(() => {});
         });
       }
