@@ -76,13 +76,13 @@ export interface LiveRoomDoc {
   typingUntil: number;
 }
 
-const PRESENCE_STALE_MS = 105_000;
-const BACKGROUND_CHAT_STALE_MS = 3 * 60 * 1000;
-const QUEUE_STALE_MS = 115_000;
-const HEARTBEAT_MS = 45_000;
+const PRESENCE_STALE_MS = 210_000;
+const BACKGROUND_CHAT_STALE_MS = 5 * 60 * 1000;
+const QUEUE_STALE_MS = 210_000;
+const HEARTBEAT_MS = 90_000;
 const SWEEP_INTERVAL_MS = 6_000;
-const REST_POLL_MS = 45_000;
-const SDK_STALE_MS = 55_000;
+const REST_POLL_MS = 90_000;
+const SDK_STALE_MS = 200_000;
 const PARTNER_GRACE_MS = 10_000;
 const MIN_MANUAL_WRITE_GAP_MS = 15_000;
 const MATCH_POLL_FAST_MS = 4_500;
