@@ -78,10 +78,11 @@ export interface LiveRoomDoc {
 }
 
 const PRESENCE_STALE_MS = 210_000;
+const WS_CONNECT_GRACE_MS = 3_000;
 const BACKGROUND_CHAT_STALE_MS = 5 * 60 * 1000;
 const QUEUE_STALE_MS = 210_000;
 const HEARTBEAT_MS = 90_000;
-const SWEEP_INTERVAL_MS = 6_000;
+const SWEEP_INTERVAL_MS = 1_500;
 const REST_POLL_MS = 90_000;
 const SDK_STALE_MS = 200_000;
 const PARTNER_GRACE_MS = 10_000;
@@ -198,6 +199,7 @@ export class FirestoreRealtimeClient {
   private restPollTimer: number | null = null;
   private presenceWs: WebSocket | null = null;
   private presenceWsConnected = false;
+  private hasWsPresenceSnapshot = false;
   private presenceWsRetryTimer: number | null = null;
   private presenceWsRetries = 0;
   private liveWsOnlineUids = new Set<string>();
@@ -380,12 +382,16 @@ export class FirestoreRealtimeClient {
           }
           this.liveWsOfflines.delete(uid);
         }
-        // Keep users online if their live WebSocket is still open (including minimized in Recent Apps).
         const wsAlive = this.presenceWsConnected && this.liveWsOnlineUids.has(uid);
         if (!wsAlive) {
-          const isBgChat = Boolean(data.isBackground && data.status === 'chatting');
-          const staleLimit = isBgChat ? BACKGROUND_CHAT_STALE_MS : PRESENCE_STALE_MS;
-          if (data.lastMs > 0 && now - data.lastMs > staleLimit) continue;
+          if (this.presenceWsConnected && this.hasWsPresenceSnapshot) {
+            // Live /ws-presence is authoritative: only keep brand-new Firestore entries for 3s while WS connects.
+            if (!data.lastMs || now - data.lastMs > WS_CONNECT_GRACE_MS) continue;
+          } else {
+            const isBgChat = Boolean(data.isBackground && data.status === 'chatting');
+            const staleLimit = isBgChat ? BACKGROUND_CHAT_STALE_MS : PRESENCE_STALE_MS;
+            if (data.lastMs > 0 && now - data.lastMs > staleLimit) continue;
+          }
         }
       }
       liveUids.add(uid);
@@ -505,6 +511,7 @@ export class FirestoreRealtimeClient {
       this.presenceWs = null;
     }
     this.presenceWsConnected = false;
+    this.hasWsPresenceSnapshot = false;
   }
 
   private disconnectPresenceWs() {
@@ -514,6 +521,7 @@ export class FirestoreRealtimeClient {
       this.presenceWsRetryTimer = null;
     }
     this.presenceWsConnected = false;
+    this.hasWsPresenceSnapshot = false;
     this.liveWsOnlineUids.clear();
     if (this.presenceWs) {
       const sock = this.presenceWs;
@@ -604,6 +612,7 @@ export class FirestoreRealtimeClient {
       }
       if (msg.type === 'presence:snapshot') {
         this.liveWsOnlineUids = new Set(Array.isArray(msg.onlineUids) ? msg.onlineUids : []);
+        this.hasWsPresenceSnapshot = true;
         this.liveWsOfflines.clear();
         if (Array.isArray(msg.recentOfflines)) {
           for (const entry of msg.recentOfflines) {
@@ -662,6 +671,7 @@ export class FirestoreRealtimeClient {
         this.presenceWs = null;
       }
       this.presenceWsConnected = false;
+      this.hasWsPresenceSnapshot = false;
       if (!this.active) return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       if (this.presenceWsRetryTimer === null) {

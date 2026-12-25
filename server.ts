@@ -1304,7 +1304,9 @@ voiceRelayWss.on('connection', (ws, req) => {
 // OS process kills (Android/iOS swipe-away) within ~1 second via TCP FIN/RST.
 const MAX_PRESENCE_WS_CLIENTS = 50_000;
 const PRESENCE_OFFLINE_GRACE_MS = 1_000;
-const PRESENCE_BYE_GRACE_MS = 300;
+const PRESENCE_BYE_GRACE_MS = 250;
+const PRESENCE_PING_INTERVAL_MS = 1_000;
+const PRESENCE_PING_TIMEOUT_MS = 3_000;
 const RECENT_OFFLINE_TTL_MS = 3 * 60_000;
 const MAX_RECENT_OFFLINES = 5_000;
 
@@ -1314,6 +1316,9 @@ interface LivePresenceWsPeer {
   uid: string;
   ws: WebSocket;
   isAlive: boolean;
+  lastAliveAt: number;
+  pingInFlight: boolean;
+  timedOut: boolean;
   isBg: boolean;
   explicitBye: boolean;
   activeForumRoom: string | null;
@@ -1472,7 +1477,7 @@ function broadcastPresenceDelta(
 ) {
   pendingPresenceDeltas.push({ ...payload, excludeId });
   if (!presenceDeltaFlushTimer) {
-    presenceDeltaFlushTimer = setTimeout(flushPresenceDeltas, 350);
+    presenceDeltaFlushTimer = setTimeout(flushPresenceDeltas, 150);
   }
 }
 
@@ -1490,18 +1495,23 @@ const presencePingTimer = setInterval(() => {
     if (now - ts > RECENT_OFFLINE_TTL_MS) recentOfflineAt.delete(uid);
   }
   for (const peer of livePresencePeers.values()) {
-    if (!peer.isAlive) {
+    if (now - peer.lastAliveAt >= PRESENCE_PING_TIMEOUT_MS) {
+      peer.timedOut = true;
+      peer.isAlive = false;
       peer.ws.terminate();
       continue;
     }
-    peer.isAlive = false;
-    try {
-      peer.ws.ping();
-    } catch {
-      peer.ws.terminate();
+    if (!peer.pingInFlight && now - peer.lastAliveAt >= PRESENCE_PING_INTERVAL_MS) {
+      peer.pingInFlight = true;
+      try {
+        peer.ws.ping();
+      } catch {
+        peer.timedOut = true;
+        peer.ws.terminate();
+      }
     }
   }
-}, 10_000);
+}, PRESENCE_PING_INTERVAL_MS);
 
 const voiceRelayPingTimer = setInterval(() => {
   for (const peer of voiceRelayPeers.values()) {
@@ -1534,12 +1544,16 @@ livePresenceWss.on('connection', (ws, req) => {
   const ip = getClientIp(req);
   connectionsByIp.set(ip, (connectionsByIp.get(ip) || 0) + 1);
 
+  const connectedAt = Date.now();
   const peer: LivePresenceWsPeer = {
     id: peerId,
     ip,
     uid,
     ws,
     isAlive: true,
+    lastAliveAt: connectedAt,
+    pingInFlight: false,
+    timedOut: false,
     isBg: false,
     explicitBye: false,
     activeForumRoom: null,
@@ -1585,6 +1599,8 @@ livePresenceWss.on('connection', (ws, req) => {
 
   ws.on('pong', () => {
     peer.isAlive = true;
+    peer.pingInFlight = false;
+    peer.lastAliveAt = Date.now();
   });
 
   ws.on('error', () => {
@@ -1593,6 +1609,9 @@ livePresenceWss.on('connection', (ws, req) => {
 
   ws.on('message', (raw) => {
     if (!peer.limiter.allow('ctl', 30, 5_000)) return;
+    peer.isAlive = true;
+    peer.pingInFlight = false;
+    peer.lastAliveAt = Date.now();
     try {
       const msg = JSON.parse(raw.toString()) as {
         type?: string;
@@ -1655,15 +1674,24 @@ livePresenceWss.on('connection', (ws, req) => {
         if (pendingOfflineTimers.has(uid)) {
           clearTimeout(pendingOfflineTimers.get(uid)!);
         }
-        const delayMs = peer.explicitBye ? PRESENCE_BYE_GRACE_MS : PRESENCE_OFFLINE_GRACE_MS;
-        const timer = setTimeout(() => {
+        const delayMs = peer.timedOut
+          ? 0
+          : peer.explicitBye
+            ? PRESENCE_BYE_GRACE_MS
+            : PRESENCE_OFFLINE_GRACE_MS;
+        const emitOffline = () => {
           pendingOfflineTimers.delete(uid);
           if (livePresenceByUid.has(uid)) return;
           const offAt = Date.now();
           recordRecentOffline(uid, offAt);
           broadcastPresenceDelta({ type: 'presence:delta', offline: uid, at: offAt });
-        }, delayMs);
-        pendingOfflineTimers.set(uid, timer);
+        };
+        if (delayMs === 0) {
+          emitOffline();
+        } else {
+          const timer = setTimeout(emitOffline, delayMs);
+          pendingOfflineTimers.set(uid, timer);
+        }
       }
     }
   });
