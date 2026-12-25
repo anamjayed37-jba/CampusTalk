@@ -687,7 +687,8 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
           p2pAudioVerifiedRef.current = true;
         }
         if (relayLiveRef.current) return;
-        if (p2pAudioVerifiedRef.current) setConnState('connected');
+        // Packet counts are cumulative, so also require the link to be up right now
+        if (p2pAudioVerifiedRef.current && p2pConnectedRef.current) setConnState('connected');
         setLocalLevel(isMutedRef.current ? 0 : local);
         setRemoteLevel(isSpeakerMutedRef.current ? 0 : remote);
       });

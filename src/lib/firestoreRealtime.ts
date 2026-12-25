@@ -86,6 +86,8 @@ const REST_POLL_MS = 90_000;
 const SDK_STALE_MS = 200_000;
 const PARTNER_GRACE_MS = 10_000;
 const PARTNER_CHECK_GAP_MS = 20_000;
+// Records left behind by closed apps; far older than any live heartbeat
+const ABANDONED_MS = 30 * 60_000;
 const MIN_MANUAL_WRITE_GAP_MS = 15_000;
 const MATCH_POLL_FAST_MS = 4_500;
 const MATCH_POLL_BACKOFF_MS = 8_000;
@@ -243,6 +245,7 @@ export class FirestoreRealtimeClient {
   private currentPartnerUid = '';
   private roomJoinedAt = 0;
   private partnerCheckedAt = 0;
+  private clockCalibrated = false;
   private lastPartnerUid = '';
   private lastMsgSentAt = 0;
   private lastTypingSentAt = 0;
@@ -288,6 +291,7 @@ export class FirestoreRealtimeClient {
 
   private calibrateServerClock(serverMs: number) {
     if (!serverMs) return;
+    this.clockCalibrated = true;
     const nextOffset = serverMs - Date.now();
     if (Math.abs(nextOffset - this.serverClockOffsetMs) > 3_000) {
       this.serverClockOffsetMs = nextOffset;
@@ -659,6 +663,18 @@ export class FirestoreRealtimeClient {
 
     this.latestPresenceEntries = normalized;
     this.hasPresenceBaseline = true;
+
+    // Remove abandoned records so they stop filling the limited presence list.
+    // Only once our clock is matched to the server, so a wrong device clock deletes nothing.
+    if (this.clockCalibrated) {
+      const cutoff = this.estimatedServerNow() - ABANDONED_MS;
+      normalized
+        .filter((e) => e.uid !== this.profile.uid && e.lastMs > 0 && e.lastMs < cutoff)
+        .slice(0, 10)
+        .forEach((e) => {
+          void deleteDoc(doc(db, 'livePresence', e.uid)).catch(() => {});
+        });
+    }
     this.evaluatePresence();
   }
 
@@ -1365,6 +1381,7 @@ export class FirestoreRealtimeClient {
       const q = query(
         collection(db, 'liveQueues'),
         where('mode', '==', me.mode),
+        where('status', '==', 'waiting'),
         limit(15)
       );
       const snap = await getDocs(q);
@@ -1376,7 +1393,13 @@ export class FirestoreRealtimeClient {
         const data = d.data() as QueueDocData;
         if (data.uid === this.profile.uid || data.status !== 'waiting') return;
         const updatedMs = toMs(data.updatedAt);
-        if (updatedMs > 0 && serverNow - updatedMs > QUEUE_STALE_MS) return;
+        if (updatedMs > 0 && serverNow - updatedMs > QUEUE_STALE_MS) {
+          // Abandoned searches would otherwise occupy the 15 results for good
+          if (this.clockCalibrated && serverNow - updatedMs > ABANDONED_MS) {
+            void deleteDoc(d.ref).catch(() => {});
+          }
+          return;
+        }
         // Skip ghost queue entries whose presence is already gone/stale
         if (this.hasPresenceBaseline) {
           const p = this.latestPresenceEntries.find((e) => e.uid === data.uid);

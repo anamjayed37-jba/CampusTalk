@@ -1,3 +1,4 @@
+import { getSessionToken } from './api';
 import { getApiUrl, getVoiceRelayWsUrl } from './endpoints';
 import {
   downsampleToInt16,
@@ -36,9 +37,11 @@ export async function fetchRtcConfig(): Promise<RTCConfiguration> {
   }
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 7_000);
+  const sessionToken = getSessionToken();
   try {
     const resp = await fetch(getApiUrl('/api/rtc-config'), {
       method: 'GET',
+      headers: sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {},
       credentials: 'same-origin',
       signal: controller.signal,
     });
