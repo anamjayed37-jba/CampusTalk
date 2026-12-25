@@ -169,6 +169,8 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
   const stopStatsMeterRef = useRef<(() => void) | null>(null);
   const relayBridgeRef = useRef<VoiceRelayBridge | null>(null);
   const activateRelayRef = useRef<((notifyPartner?: boolean) => void) | null>(null);
+  // True only while the /ws-voice relay is really carrying audio to the partner
+  const relayLiveRef = useRef(false);
   const p2pConnectedRef = useRef(false);
   const p2pAudioVerifiedRef = useRef(false);
   const relayForcedRef = useRef(false);
@@ -320,7 +322,7 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
   useEffect(() => {
     relayBridgeRef.current?.setSpeakerMuted(isSpeakerMuted);
     if (remoteAudioRef.current) {
-      remoteAudioRef.current.muted = isSpeakerMuted;
+      remoteAudioRef.current.muted = relayLiveRef.current || isSpeakerMuted;
       remoteAudioRef.current.volume = 1;
       if (!isSpeakerMuted && remoteStreamRef.current) {
         void applyPreferredAudioOutput(remoteAudioRef.current).then(() => {
@@ -358,6 +360,7 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
       relayBridgeRef.current.stop();
       relayBridgeRef.current = null;
     }
+    relayLiveRef.current = false;
   }, []);
 
   const cleanupPeer = useCallback(() => {
@@ -582,11 +585,6 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
 
       if (relayBridgeRef.current) return;
 
-      // Silence P2P element while relay handles playback so audio never doubles
-      if (remoteAudioRef.current) {
-        remoteAudioRef.current.muted = true;
-      }
-
       relayBridgeRef.current = createVoiceRelayBridge({
         roomId,
         uid: myUid,
@@ -595,6 +593,12 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
         initialSpeakerMuted: isSpeakerMutedRef.current,
         onStatusChange: (status) => {
           if (cancelled || activeRoomIdRef.current !== roomId) return;
+          // Silence the direct audio element only while the relay is live, so audio never
+          // doubles and a missing relay (static hosting) never mutes a working P2P/TURN call
+          relayLiveRef.current = status === 'connected';
+          if (remoteAudioRef.current) {
+            remoteAudioRef.current.muted = relayLiveRef.current || isSpeakerMutedRef.current;
+          }
           if (!relayForcedRef.current && p2pAudioVerifiedRef.current) return;
           if (status === 'connected') {
             setConnState('connected');
@@ -677,7 +681,8 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
         if (remotePackets > 0) {
           p2pAudioVerifiedRef.current = true;
         }
-        if (relayBridgeRef.current) return;
+        if (relayLiveRef.current) return;
+        if (p2pAudioVerifiedRef.current) setConnState('connected');
         setLocalLevel(isMutedRef.current ? 0 : local);
         setRemoteLevel(isSpeakerMutedRef.current ? 0 : remote);
       });
@@ -707,10 +712,10 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
           if (el.srcObject !== stream) {
             el.srcObject = stream;
           }
-          el.muted = relayBridgeRef.current ? true : isSpeakerMutedRef.current;
+          el.muted = relayLiveRef.current || isSpeakerMutedRef.current;
           el.volume = 1;
           void applyPreferredAudioOutput(el).then(() => {
-            if (cancelled || activeRoomIdRef.current !== roomId || relayBridgeRef.current) return;
+            if (cancelled || activeRoomIdRef.current !== roomId) return;
             el.play().then(
               () => setAutoplayBlocked(false),
               () => setAutoplayBlocked(true)
@@ -726,20 +731,9 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
 
         if (conn === 'connected' || ice === 'connected' || ice === 'completed') {
           p2pConnectedRef.current = true;
-          if (relayBridgeRef.current) {
-            // Do not drop an active synced relay for a potentially one-way/half-open ICE state
-            if (!relayForcedRef.current && p2pAudioVerifiedRef.current) {
-              clearConnectionTimers();
-              stopRelayFallback();
-              if (remoteAudioRef.current && remoteStreamRef.current) {
-                remoteAudioRef.current.muted = isSpeakerMutedRef.current;
-                void remoteAudioRef.current.play().catch(() => setAutoplayBlocked(true));
-              }
-              setConnState('connected');
-              setVoiceError('');
-            }
-            return;
-          }
+          // A live relay keeps the call; otherwise use the direct/TURN path and drop any dead relay
+          if (relayLiveRef.current) return;
+          if (!relayForcedRef.current) stopRelayFallback();
           setConnState('connected');
           setVoiceError('');
           return;
@@ -758,7 +752,7 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
 
         if (conn === 'disconnected' || ice === 'disconnected') {
           p2pConnectedRef.current = false;
-          if (!relayBridgeRef.current) {
+          if (!relayLiveRef.current) {
             setConnState('reconnecting');
           }
           if (disconnectTimerRef.current === null) {
@@ -777,7 +771,7 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
         }
 
         if (conn === 'connecting' || conn === 'new' || ice === 'checking' || ice === 'new') {
-          if (!relayBridgeRef.current && !p2pConnectedRef.current) {
+          if (!relayLiveRef.current && !p2pConnectedRef.current) {
             setConnState('connecting');
           }
         }
@@ -808,7 +802,7 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
         await sendOffer(pc, false);
       }
 
-      // Auto ICE-restart after 3.0s if direct P2P hasn't connected with real audio yet
+      // Auto ICE-restart after 6s if direct P2P hasn't connected with real audio yet
       restartTimerRef.current = window.setTimeout(() => {
         restartTimerRef.current = null;
         if (cancelled || activeRoomIdRef.current !== roomId || p2pAudioVerifiedRef.current) return;
@@ -816,15 +810,15 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
           iceRestartTriedRef.current = true;
           void sendOffer(pc, true);
         }
-      }, 3_000);
+      }, 6_000);
 
-      // 100% free built-in WSS audio relay fallback if direct P2P has NO verified inbound audio after 4.5s
+      // 100% free built-in WSS audio relay fallback if direct P2P has NO verified inbound audio after 9s
       // (works across separate homes, ISPs, mobile data CG-NAT, firewalls & same-Wi-Fi AP isolation)
       stallTimerRef.current = window.setTimeout(() => {
         stallTimerRef.current = null;
         if (cancelled || activeRoomIdRef.current !== roomId || p2pAudioVerifiedRef.current) return;
         activateRelayFallback(true);
-      }, 4_500);
+      }, 9_000);
     };
 
     void startCall();
@@ -851,7 +845,7 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
     const unlockOnGesture = () => {
       unlockSharedVoiceAudioContext();
       relayBridgeRef.current?.unlockAudio();
-      if (!relayBridgeRef.current && remoteAudioRef.current && remoteStreamRef.current && !isSpeakerMutedRef.current) {
+      if (!relayLiveRef.current && remoteAudioRef.current && remoteStreamRef.current && !isSpeakerMutedRef.current) {
         remoteAudioRef.current.muted = false;
         void remoteAudioRef.current.play().then(
           () => setAutoplayBlocked(false),
