@@ -11,6 +11,7 @@ import { decodeActivity } from './src/shared/chatActivities.ts';
 import { UNIVERSITY_DIRECTORY } from './src/shared/universities.ts';
 import {
   SlidingRateLimiter,
+  cleanupVerifyCache,
   isOriginAllowed,
   sharedVerifyLimiter,
   verifyStudentIdRequest,
@@ -1517,6 +1518,7 @@ function leaveRoom(client: ClientMeta, reason: 'left' | 'disconnected' | 'blocke
 
 const heartbeatTimer = setInterval(() => {
   sharedVerifyLimiter.cleanup();
+  cleanupVerifyCache();
   authRateLimiter.cleanup();
   mediaRateLimiter.cleanup();
   generalReadLimiter.cleanup();

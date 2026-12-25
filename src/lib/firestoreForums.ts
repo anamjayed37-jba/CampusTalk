@@ -120,7 +120,7 @@ export function subscribeGlobalForumMessages(
   const q = query(
     collection(db, 'liveForums', slug, 'messages'),
     orderBy('createdAtMs', 'desc'),
-    limit(150)
+    limit(80)
   );
   return onSnapshot(
     q,
@@ -219,7 +219,7 @@ export async function fetchGlobalForumRecentCount(slug: string): Promise<{
   const q = query(
     collection(db, 'liveForums', slug, 'messages'),
     orderBy('createdAtMs', 'desc'),
-    limit(50)
+    limit(25)
   );
   const snap = await getDocs(q);
   let count = 0;

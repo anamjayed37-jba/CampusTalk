@@ -252,8 +252,9 @@ export function attachRtcAudioStatsMeter(
   };
 
   const timer = window.setInterval(() => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     void poll();
-  }, 130);
+  }, 220);
 
   return () => {
     closed = true;

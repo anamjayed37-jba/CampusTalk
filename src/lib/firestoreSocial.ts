@@ -60,7 +60,7 @@ export function subscribeLiveSocial(
   };
 
   const unsubFriends = onSnapshot(
-    query(collection(db, 'liveSocial', myUid, 'friends'), limit(200)),
+    query(collection(db, 'liveSocial', myUid, 'friends'), limit(100)),
     (snap) => {
       friends = snap.docs.map((d) => {
         const data = d.data() as Record<string, unknown>;
@@ -79,7 +79,7 @@ export function subscribeLiveSocial(
   );
 
   const unsubBlocked = onSnapshot(
-    query(collection(db, 'liveSocial', myUid, 'blocked'), limit(200)),
+    query(collection(db, 'liveSocial', myUid, 'blocked'), limit(100)),
     (snap) => {
       blocked = snap.docs.map((d) => {
         const data = d.data() as Record<string, unknown>;
@@ -99,7 +99,7 @@ export function subscribeLiveSocial(
       collection(db, 'liveFriendRequests'),
       where('toUid', '==', myUid),
       where('status', '==', 'pending'),
-      limit(50)
+      limit(25)
     ),
     (snap) => {
       incomingRequests = snap.docs
@@ -130,7 +130,7 @@ export function subscribeLiveSocial(
       collection(db, 'liveFriendRequests'),
       where('fromUid', '==', myUid),
       where('status', '==', 'pending'),
-      limit(50)
+      limit(25)
     ),
     (snap) => {
       outgoingRequests = snap.docs
@@ -291,7 +291,7 @@ export function subscribeLiveDmMessages(
   const q = query(
     collection(db, 'liveDmRooms', roomId, 'messages'),
     orderBy('createdAtMs', 'desc'),
-    limit(200)
+    limit(80)
   );
   return onSnapshot(
     q,

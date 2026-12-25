@@ -230,9 +230,64 @@ export class SlidingRateLimiter {
   }
 }
 
+interface ParsedVerifyFields {
+  isStudentIdCard: boolean;
+  studentName: string;
+  program?: string;
+  department?: string;
+  universityName: string;
+  studyPeriod: string;
+  studentId: string;
+  graduationYear: number;
+  rejectionReason: string;
+}
+
+const VERIFY_CACHE_TTL_MS = 10 * 60_000;
+const VERIFY_CACHE_MAX_ENTRIES = 250;
+const verifyResultCache = new Map<string, { parsed: ParsedVerifyFields; expiresAt: number }>();
+
+async function sha256Hex(input: string): Promise<string> {
+  const bytes = new TextEncoder().encode(input);
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+  return bytesToHex(new Uint8Array(digest));
+}
+
+function getCachedVerify(hash: string): ParsedVerifyFields | null {
+  const entry = verifyResultCache.get(hash);
+  if (!entry) return null;
+  if (Date.now() >= entry.expiresAt) {
+    verifyResultCache.delete(hash);
+    return null;
+  }
+  // Refresh insertion order for lightweight LRU eviction
+  verifyResultCache.delete(hash);
+  verifyResultCache.set(hash, entry);
+  return entry.parsed;
+}
+
+function setCachedVerify(hash: string, parsed: ParsedVerifyFields) {
+  const now = Date.now();
+  if (verifyResultCache.size >= VERIFY_CACHE_MAX_ENTRIES) {
+    for (const [k, v] of verifyResultCache.entries()) {
+      if (now >= v.expiresAt) verifyResultCache.delete(k);
+    }
+    if (verifyResultCache.size >= VERIFY_CACHE_MAX_ENTRIES) {
+      const oldestKey = verifyResultCache.keys().next().value;
+      if (oldestKey) verifyResultCache.delete(oldestKey);
+    }
+  }
+  verifyResultCache.set(hash, { parsed, expiresAt: now + VERIFY_CACHE_TTL_MS });
+}
+
+export function cleanupVerifyCache(now = Date.now()) {
+  for (const [k, v] of verifyResultCache.entries()) {
+    if (now >= v.expiresAt) verifyResultCache.delete(k);
+  }
+}
+
 export const sharedVerifyLimiter = new SlidingRateLimiter();
 let activeVerifyCount = 0;
-const MAX_VERIFY_CONCURRENCY = 12;
+const MAX_VERIFY_CONCURRENCY = 20;
 
 export function normalizeStudentId(rawId: string): string {
   return bengaliToLatinDigits(rawId)
@@ -590,17 +645,25 @@ export async function verifyStudentIdRequest(params: {
   }
 
   const startedAt = Date.now();
-  activeVerifyCount += 1;
-  try {
-    const ai = new GoogleGenAI({
-      apiKey: resolvedApiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    });
+  const imageHash = await sha256Hex(`${finalMime}:${cleanBase64.length}:${cleanBase64}`).catch(() => '');
+  const cachedParsed = imageHash ? getCachedVerify(imageHash) : null;
 
-    const currentYear = new Date().getFullYear();
+  let parsed: ParsedVerifyFields;
 
-    // Ultra-concise prompt supporting BOTH English & Bangla (বাংলা) university ID cards
-    const prompt = `Read this Bangladesh university/college Student ID card (English or Bangla/বাংলা). Ignore face photos.
+  if (cachedParsed) {
+    parsed = cachedParsed;
+  } else {
+    activeVerifyCount += 1;
+    try {
+      const ai = new GoogleGenAI({
+        apiKey: resolvedApiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
+
+      const currentYear = new Date().getFullYear();
+
+      // Ultra-concise prompt supporting BOTH English & Bangla (বাংলা) university ID cards
+      const prompt = `Read this Bangladesh university/college Student ID card (English or Bangla/বাংলা). Ignore face photos.
 Return JSON:
 - isStudentIdCard: true if student ID, digital portal ID, admit/library/campus card
 - studentName: student full name (English or Bangla)
@@ -612,86 +675,105 @@ Return JSON:
 - rejectionReason: short reason only if isStudentIdCard is false
 Current year: ${currentYear}. Be fast and forgiving of angles/lighting.`;
 
-    const safeMime = (finalMime === 'image/bmp' || finalMime === 'image/gif' ? 'image/jpeg' : finalMime) as
-      | 'image/jpeg'
-      | 'image/png'
-      | 'image/webp'
-      | 'image/heic'
-      | 'image/heif';
+      const safeMime = (finalMime === 'image/bmp' || finalMime === 'image/gif' ? 'image/jpeg' : finalMime) as
+        | 'image/jpeg'
+        | 'image/png'
+        | 'image/webp'
+        | 'image/heic'
+        | 'image/heif';
 
-    const requestSchema = {
-      type: 'object' as const,
-      properties: {
-        isStudentIdCard: { type: 'boolean' as const },
-        studentName: { type: 'string' as const },
-        program: { type: 'string' as const },
-        universityName: { type: 'string' as const },
-        studyPeriod: { type: 'string' as const },
-        studentId: { type: 'string' as const },
-        graduationYear: { type: 'integer' as const },
-        rejectionReason: { type: 'string' as const },
-      },
-      required: [
-        'isStudentIdCard',
-        'studentName',
-        'program',
-        'universityName',
-        'studyPeriod',
-        'studentId',
-        'graduationYear',
-        'rejectionReason',
-      ],
-    };
-
-    const runInteraction = (model: string) =>
-      ai.interactions.create({
-        model,
-        input: [
-          { type: 'image', mime_type: safeMime, data: cleanBase64 },
-          { type: 'text', text: prompt },
+      const requestSchema = {
+        type: 'object' as const,
+        properties: {
+          isStudentIdCard: { type: 'boolean' as const },
+          studentName: { type: 'string' as const },
+          program: { type: 'string' as const },
+          universityName: { type: 'string' as const },
+          studyPeriod: { type: 'string' as const },
+          studentId: { type: 'string' as const },
+          graduationYear: { type: 'integer' as const },
+          rejectionReason: { type: 'string' as const },
+        },
+        required: [
+          'isStudentIdCard',
+          'studentName',
+          'program',
+          'universityName',
+          'studyPeriod',
+          'studentId',
+          'graduationYear',
+          'rejectionReason',
         ],
-        store: false,
-        generation_config: {
-          thinking_level: 'minimal',
-        },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: requestSchema,
-        },
-      });
-
-    // Primary ultra-fast model (zero default thinking latency); fallback seamlessly if needed
-    let interaction;
-    try {
-      interaction = await runInteraction('gemini-3.5-flash-lite');
-    } catch (primaryErr) {
-      const msg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
-      if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
-        throw primaryErr;
-      }
-      interaction = await runInteraction('gemini-helium');
-    }
-
-    const rawText = interaction.output_text?.trim();
-    if (!rawText) {
-      return {
-        status: 502,
-        body: { error: 'Could not read the ID card photo. Please try a clearer angle.' },
       };
-    }
 
-    const parsed = JSON.parse(rawText) as {
-      isStudentIdCard: boolean;
-      studentName: string;
-      program?: string;
-      department?: string;
-      universityName: string;
-      studyPeriod: string;
-      studentId: string;
-      graduationYear: number;
-      rejectionReason: string;
-    };
+      const runInteraction = (model: string) =>
+        ai.interactions.create({
+          model,
+          input: [
+            { type: 'image', mime_type: safeMime, data: cleanBase64 },
+            { type: 'text', text: prompt },
+          ],
+          store: false,
+          generation_config: {
+            thinking_level: 'minimal',
+          },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: requestSchema,
+          },
+        });
+
+      // Primary ultra-fast model (zero default thinking latency); fallback seamlessly if needed
+      let interaction;
+      try {
+        interaction = await runInteraction('gemini-3.5-flash-lite');
+      } catch (primaryErr) {
+        const msg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+        if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
+          throw primaryErr;
+        }
+        interaction = await runInteraction('gemini-helium');
+      }
+
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) {
+        return {
+          status: 502,
+          body: { error: 'Could not read the ID card photo. Please try a clearer angle.' },
+        };
+      }
+
+      parsed = JSON.parse(rawText) as ParsedVerifyFields;
+      if (imageHash) {
+        setCachedVerify(imageHash, parsed);
+      }
+    } catch (err) {
+      console.error('Student ID verification error:', err instanceof Error ? err.message : err);
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
+        return {
+          status: 502,
+          body: { error: 'Verification service API key needs attention in Settings > Secrets.' },
+        };
+      }
+      if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
+        return {
+          status: 429,
+          body: { error: 'Verification limit reached temporarily. Please wait a moment and try again.' },
+        };
+      }
+      return {
+        status: 500,
+        body: { error: 'Scan failed. Please try a clearer photo of your Student ID.' },
+      };
+    } finally {
+      activeVerifyCount = Math.max(0, activeVerifyCount - 1);
+    }
+  }
+
+  const currentYear = new Date().getFullYear();
+  try {
 
     const matchedUni = matchBangladeshUniversity(parsed.universityName || '');
     const rawStudentId = bengaliToLatinDigits((parsed.studentId || '').trim()).slice(0, 40);
@@ -805,7 +887,5 @@ Current year: ${currentYear}. Be fast and forgiving of angles/lighting.`;
       status: 500,
       body: { error: 'Scan failed. Please try a clearer photo of your Student ID.' },
     };
-  } finally {
-    activeVerifyCount = Math.max(0, activeVerifyCount - 1);
   }
 }

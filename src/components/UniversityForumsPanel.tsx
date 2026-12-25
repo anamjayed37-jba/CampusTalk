@@ -322,7 +322,10 @@ export const UniversityForumsPanel: React.FC<UniversityForumsPanelProps> = ({
       }
     };
     void load();
-    const timer = window.setInterval(load, 45_000);
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void load();
+    }, 180_000);
     return () => {
       mounted = false;
       window.clearInterval(timer);
