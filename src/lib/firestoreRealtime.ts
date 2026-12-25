@@ -24,7 +24,7 @@ import {
   tripFirestoreQuotaPause,
 } from './firebase';
 import firebaseConfig from '../../firebase-applet-config.json';
-import { getPresenceWsUrl } from './endpoints';
+import { getApiUrl, getPresenceWsUrl } from './endpoints';
 import { checkSlang } from '../shared/slangFilter';
 import type { LivePresence, PublicProfile, StrangerMessage, StrangerPartner, VoiceSignal } from '../types';
 
@@ -200,8 +200,13 @@ export class FirestoreRealtimeClient {
   private presenceWs: WebSocket | null = null;
   private presenceWsConnected = false;
   private hasWsPresenceSnapshot = false;
+  private presenceWsPingTimer: number | null = null;
   private presenceWsRetryTimer: number | null = null;
   private presenceWsRetries = 0;
+  private httpBeatTimer: number | null = null;
+  private httpBeatStartDelayTimer: number | null = null;
+  private hasHttpPresenceSnapshot = false;
+  private liveHttpOnlineUids = new Set<string>();
   private liveWsOnlineUids = new Set<string>();
   private liveWsOfflines = new Map<string, number>();
   private activeForumRoom: string | null = null;
@@ -368,6 +373,13 @@ export class FirestoreRealtimeClient {
     const onlineFriends = new Set<string>();
     const liveUids = new Set<string>();
 
+    const hasServerLive =
+      (this.presenceWsConnected && this.hasWsPresenceSnapshot) || this.hasHttpPresenceSnapshot;
+    const serverLiveUids =
+      this.presenceWsConnected && this.hasWsPresenceSnapshot
+        ? this.liveWsOnlineUids
+        : this.liveHttpOnlineUids;
+
     for (const data of this.latestPresenceEntries) {
       const uid = data.uid;
       if (!uid || liveUids.has(uid)) continue;
@@ -382,10 +394,11 @@ export class FirestoreRealtimeClient {
           }
           this.liveWsOfflines.delete(uid);
         }
-        const wsAlive = this.presenceWsConnected && this.liveWsOnlineUids.has(uid);
-        if (!wsAlive) {
-          if (this.presenceWsConnected && this.hasWsPresenceSnapshot) {
-            // Live /ws-presence is authoritative: only keep brand-new Firestore entries for 3s while WS connects.
+        const serverAlive = hasServerLive && serverLiveUids.has(uid);
+        if (!serverAlive) {
+          if (hasServerLive) {
+            // Live server presence (WS or HTTP fallback) is authoritative:
+            // only keep brand-new Firestore entries for 3s while their heartbeat connects.
             if (!data.lastMs || now - data.lastMs > WS_CONNECT_GRACE_MS) continue;
           } else {
             const isBgChat = Boolean(data.isBackground && data.status === 'chatting');
@@ -411,9 +424,9 @@ export class FirestoreRealtimeClient {
       }
     }
 
-    // Count live WebSocket-connected users instantly even before their first Firestore snapshot arrives
-    if (this.presenceWsConnected) {
-      for (const uid of this.liveWsOnlineUids) {
+    // Count live server-connected users instantly even before their first Firestore snapshot arrives
+    if (hasServerLive) {
+      for (const uid of serverLiveUids) {
         if (!uid || liveUids.has(uid)) continue;
         liveUids.add(uid);
         online += 1;
@@ -500,8 +513,93 @@ export class FirestoreRealtimeClient {
     }
   }
 
+  private startPresenceWsPing() {
+    this.stopPresenceWsPing();
+    this.sendPresenceWsJson({ type: 'ping' });
+    this.presenceWsPingTimer = window.setInterval(() => {
+      if (!this.active || !this.presenceWsConnected) {
+        this.stopPresenceWsPing();
+        return;
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      this.sendPresenceWsJson({ type: 'ping' });
+    }, 1_000);
+  }
+
+  private stopPresenceWsPing() {
+    if (this.presenceWsPingTimer !== null) {
+      window.clearInterval(this.presenceWsPingTimer);
+      this.presenceWsPingTimer = null;
+    }
+  }
+
+  private sendHttpPresenceBeat(bye = false) {
+    if (typeof window === 'undefined') return;
+    if (!bye && (!this.active || (typeof navigator !== 'undefined' && navigator.onLine === false))) {
+      return;
+    }
+    const url = getApiUrl('/api/presence/beat');
+    try {
+      const promise = fetch(url, {
+        method: 'POST',
+        keepalive: bye,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uid: this.profile.uid, bye }),
+      });
+      if (bye) {
+        void promise.catch(() => {});
+        return;
+      }
+      void promise
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: { onlineUids?: string[]; serverNow?: number } | null) => {
+          if (!data || !this.active || this.presenceWsConnected) return;
+          if (typeof data.serverNow === 'number' && data.serverNow > 0) {
+            this.calibrateServerClock(data.serverNow);
+          }
+          if (Array.isArray(data.onlineUids)) {
+            this.liveHttpOnlineUids = new Set(data.onlineUids);
+            this.hasHttpPresenceSnapshot = true;
+            this.evaluatePresence();
+          }
+        })
+        .catch(() => {});
+    } catch {
+      // ignore offline/unload fetch errors
+    }
+  }
+
+  private startHttpPresenceBeat() {
+    if (this.httpBeatTimer !== null || !this.active || this.presenceWsConnected) return;
+    this.sendHttpPresenceBeat(false);
+    this.httpBeatTimer = window.setInterval(() => {
+      if (!this.active || this.presenceWsConnected) {
+        this.stopHttpPresenceBeat();
+        return;
+      }
+      this.sendHttpPresenceBeat(false);
+    }, 1_500);
+  }
+
+  private stopHttpPresenceBeat() {
+    if (this.httpBeatStartDelayTimer !== null) {
+      window.clearTimeout(this.httpBeatStartDelayTimer);
+      this.httpBeatStartDelayTimer = null;
+    }
+    if (this.httpBeatTimer !== null) {
+      window.clearInterval(this.httpBeatTimer);
+      this.httpBeatTimer = null;
+    }
+    this.hasHttpPresenceSnapshot = false;
+    this.liveHttpOnlineUids.clear();
+  }
+
   private sendPresenceBye() {
+    this.stopPresenceWsPing();
+    const hadHttp = this.hasHttpPresenceSnapshot || this.httpBeatTimer !== null;
+    this.stopHttpPresenceBeat();
     this.sendPresenceWsJson({ type: 'bye' });
+    if (hadHttp) this.sendHttpPresenceBeat(true);
     if (this.presenceWs) {
       try {
         this.presenceWs.close(1000, 'Bye');
@@ -516,6 +614,8 @@ export class FirestoreRealtimeClient {
 
   private disconnectPresenceWs() {
     this.clearPartnerOfflineTimer();
+    this.stopPresenceWsPing();
+    this.stopHttpPresenceBeat();
     if (this.presenceWsRetryTimer !== null) {
       window.clearTimeout(this.presenceWsRetryTimer);
       this.presenceWsRetryTimer = null;
@@ -552,11 +652,21 @@ export class FirestoreRealtimeClient {
       return;
     }
 
+    if (this.httpBeatStartDelayTimer === null && this.httpBeatTimer === null) {
+      this.httpBeatStartDelayTimer = window.setTimeout(() => {
+        this.httpBeatStartDelayTimer = null;
+        if (this.active && !this.presenceWsConnected) {
+          this.startHttpPresenceBeat();
+        }
+      }, 2_000);
+    }
+
     const url = getPresenceWsUrl(this.profile.uid);
     let sock: WebSocket;
     try {
       sock = new WebSocket(url);
     } catch {
+      this.startHttpPresenceBeat();
       return;
     }
     this.presenceWs = sock;
@@ -568,6 +678,8 @@ export class FirestoreRealtimeClient {
       }
       this.presenceWsConnected = true;
       this.presenceWsRetries = 0;
+      this.stopHttpPresenceBeat();
+      this.startPresenceWsPing();
       this.sendPresenceWsJson({ type: 'bg', bg: this.isBackground });
       if (this.watchedForumRooms.length > 0) {
         this.sendPresenceWsJson({ type: 'forum:watch', rooms: this.watchedForumRooms });
@@ -599,6 +711,13 @@ export class FirestoreRealtimeClient {
       }
       if (typeof msg.serverNow === 'number' && msg.serverNow > 0) {
         this.calibrateServerClock(msg.serverNow);
+      }
+      if (msg.type === 'hb') {
+        this.sendPresenceWsJson({ type: 'hb:ack' });
+        return;
+      }
+      if (msg.type === 'pong') {
+        return;
       }
       if (msg.type === 'forum:counts' && msg.counts && typeof msg.counts === 'object') {
         this.forumCounts = { ...this.forumCounts, ...msg.counts };
@@ -670,10 +789,12 @@ export class FirestoreRealtimeClient {
       if (this.presenceWs === sock) {
         this.presenceWs = null;
       }
+      this.stopPresenceWsPing();
       this.presenceWsConnected = false;
       this.hasWsPresenceSnapshot = false;
       if (!this.active) return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      this.startHttpPresenceBeat();
       if (this.presenceWsRetryTimer === null) {
         this.presenceWsRetries += 1;
         const delay = Math.min(10_000, 1_000 * this.presenceWsRetries);

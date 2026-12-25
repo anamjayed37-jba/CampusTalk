@@ -1333,8 +1333,25 @@ const livePresenceWss = new WebSocketServer({
 
 const livePresencePeers = new Map<string, LivePresenceWsPeer>();
 const livePresenceByUid = new Map<string, Set<string>>();
+const httpPresenceLastSeen = new Map<string, number>();
 const pendingOfflineTimers = new Map<string, NodeJS.Timeout>();
 const recentOfflineAt = new Map<string, number>();
+const httpPresenceRateLimiter = new SlidingRateLimiter();
+
+function getAllLiveOnlineUids(now = Date.now()): string[] {
+  const out = new Set<string>();
+  for (const uid of livePresenceByUid.keys()) out.add(uid);
+  for (const [uid, ts] of httpPresenceLastSeen.entries()) {
+    if (now - ts < PRESENCE_PING_TIMEOUT_MS) out.add(uid);
+  }
+  return Array.from(out);
+}
+
+function isUidLiveAnywhere(uid: string, now = Date.now()): boolean {
+  if (livePresenceByUid.has(uid)) return true;
+  const ts = httpPresenceLastSeen.get(uid);
+  return typeof ts === 'number' && now - ts < PRESENCE_PING_TIMEOUT_MS;
+}
 
 // RAM-only live forum room attendance: roomKey -> uid -> Set<peerId>
 const forumRoomByUid = new Map<string, Map<string, Set<string>>>();
@@ -1494,6 +1511,15 @@ const presencePingTimer = setInterval(() => {
   for (const [uid, ts] of recentOfflineAt.entries()) {
     if (now - ts > RECENT_OFFLINE_TTL_MS) recentOfflineAt.delete(uid);
   }
+  for (const [uid, ts] of httpPresenceLastSeen.entries()) {
+    if (now - ts >= PRESENCE_PING_TIMEOUT_MS) {
+      httpPresenceLastSeen.delete(uid);
+      if (!livePresenceByUid.has(uid)) {
+        recordRecentOffline(uid, now);
+        broadcastPresenceDelta({ type: 'presence:delta', offline: uid, at: now });
+      }
+    }
+  }
   for (const peer of livePresencePeers.values()) {
     if (now - peer.lastAliveAt >= PRESENCE_PING_TIMEOUT_MS) {
       peer.timedOut = true;
@@ -1501,8 +1527,9 @@ const presencePingTimer = setInterval(() => {
       peer.ws.terminate();
       continue;
     }
-    if (!peer.pingInFlight && now - peer.lastAliveAt >= PRESENCE_PING_INTERVAL_MS) {
-      peer.pingInFlight = true;
+    if (now - peer.lastAliveAt >= PRESENCE_PING_INTERVAL_MS) {
+      // Application-level JSON heartbeat: proxies cannot spoof this, only live JS in the browser replies.
+      safeSend(peer.ws, { type: 'hb', serverNow: now });
       try {
         peer.ws.ping();
       } catch {
@@ -1570,7 +1597,7 @@ livePresenceWss.on('connection', (ws, req) => {
   recentOfflineAt.delete(uid);
 
   const existingSet = livePresenceByUid.get(uid);
-  const wasFirstForUid = !existingSet || existingSet.size === 0;
+  const wasLiveAnywhere = isUidLiveAnywhere(uid, Date.now());
   if (existingSet) {
     existingSet.add(peerId);
   } else {
@@ -1582,25 +1609,26 @@ livePresenceWss.on('connection', (ws, req) => {
   const now = Date.now();
   const offlines: Array<[string, number]> = [];
   for (const [offUid, offAt] of recentOfflineAt.entries()) {
-    if (now - offAt <= RECENT_OFFLINE_TTL_MS && !livePresenceByUid.has(offUid)) {
+    if (now - offAt <= RECENT_OFFLINE_TTL_MS && !isUidLiveAnywhere(offUid, now)) {
       offlines.push([offUid, offAt]);
     }
   }
   safeSend(ws, {
     type: 'presence:snapshot',
-    onlineUids: Array.from(livePresenceByUid.keys()),
+    onlineUids: getAllLiveOnlineUids(now),
     recentOfflines: offlines.slice(-200),
     serverNow: now,
   });
 
-  if (wasFirstForUid) {
+  if (!wasLiveAnywhere) {
     broadcastPresenceDelta({ type: 'presence:delta', online: uid, at: now }, peerId);
   }
 
+  // NOTE: Do NOT update peer.lastAliveAt on protocol 'pong' because reverse proxies
+  // (Cloud Run / Cloudflare / Envoy) can answer RFC 6455 pings on behalf of a dead phone.
   ws.on('pong', () => {
     peer.isAlive = true;
     peer.pingInFlight = false;
-    peer.lastAliveAt = Date.now();
   });
 
   ws.on('error', () => {
@@ -1608,7 +1636,7 @@ livePresenceWss.on('connection', (ws, req) => {
   });
 
   ws.on('message', (raw) => {
-    if (!peer.limiter.allow('ctl', 30, 5_000)) return;
+    if (!peer.limiter.allow('ctl', 60, 5_000)) return;
     peer.isAlive = true;
     peer.pingInFlight = false;
     peer.lastAliveAt = Date.now();
@@ -1619,7 +1647,9 @@ livePresenceWss.on('connection', (ws, req) => {
         room?: string;
         rooms?: unknown;
       };
-      if (msg.type === 'bg') {
+      if (msg.type === 'hb:ack') {
+        return;
+      } else if (msg.type === 'bg') {
         peer.isBg = Boolean(msg.bg);
         if (peer.isBg) leaveLiveForumRoom(peer);
       } else if (msg.type === 'bye') {
@@ -1627,7 +1657,6 @@ livePresenceWss.on('connection', (ws, req) => {
         leaveLiveForumRoom(peer);
         ws.close(1000, 'Bye');
       } else if (msg.type === 'ping') {
-        peer.isAlive = true;
         safeSend(ws, { type: 'pong', serverNow: Date.now() });
       } else if (msg.type === 'forum:watch' && Array.isArray(msg.rooms)) {
         const counts: Record<string, number> = {};
@@ -1681,7 +1710,7 @@ livePresenceWss.on('connection', (ws, req) => {
             : PRESENCE_OFFLINE_GRACE_MS;
         const emitOffline = () => {
           pendingOfflineTimers.delete(uid);
-          if (livePresenceByUid.has(uid)) return;
+          if (isUidLiveAnywhere(uid, Date.now())) return;
           const offAt = Date.now();
           recordRecentOffline(uid, offAt);
           broadcastPresenceDelta({ type: 'presence:delta', offline: uid, at: offAt });
@@ -1695,6 +1724,42 @@ livePresenceWss.on('connection', (ws, req) => {
       }
     }
   });
+});
+
+// RAM-only HTTP presence heartbeat fallback (used automatically if /ws-presence is blocked or down)
+app.post('/api/presence/beat', (req, res) => {
+  if (!isWsOriginAllowed(req)) {
+    return res.status(403).json({ error: 'Origin not allowed' });
+  }
+  const ip = getClientIp(req);
+  if (!httpPresenceRateLimiter.allow(`beat:${ip}`, 150, 10_000)) {
+    return res.status(429).json({ error: 'Too many requests' });
+  }
+  const uid = String(req.body?.uid || '').trim();
+  if (!VOICE_ID_RE.test(uid)) {
+    return res.status(400).json({ error: 'Invalid uid' });
+  }
+  const now = Date.now();
+  if (req.body?.bye === true) {
+    httpPresenceLastSeen.delete(uid);
+    if (!livePresenceByUid.has(uid)) {
+      recordRecentOffline(uid, now);
+      broadcastPresenceDelta({ type: 'presence:delta', offline: uid, at: now });
+    }
+    return res.json({ ok: true, onlineUids: getAllLiveOnlineUids(now), serverNow: now });
+  }
+  const wasLive = isUidLiveAnywhere(uid, now);
+  const pending = pendingOfflineTimers.get(uid);
+  if (pending) {
+    clearTimeout(pending);
+    pendingOfflineTimers.delete(uid);
+  }
+  recentOfflineAt.delete(uid);
+  httpPresenceLastSeen.set(uid, now);
+  if (!wasLive) {
+    broadcastPresenceDelta({ type: 'presence:delta', online: uid, at: now });
+  }
+  return res.json({ ok: true, onlineUids: getAllLiveOnlineUids(now), serverNow: now });
 });
 
 function rejectUpgrade(socket: import('stream').Duplex, status: string) {
