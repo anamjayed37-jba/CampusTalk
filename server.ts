@@ -1,4 +1,5 @@
 import http from 'http';
+import { resolveIceServers } from './src/shared/rtcIce';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
@@ -265,26 +266,15 @@ app.get('/api/presence', (req, res) => {
   res.json(getPresenceSnapshot());
 });
 
-// 100% free WebRTC ICE server config (no-key global STUN + built-in /ws-voice relay fallback)
-const FREE_STUN_SERVERS: Array<{ urls: string }> = [
-  { urls: 'stun:stun.cloudflare.com:3478' },
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun2.l.google.com:19302' },
-  { urls: 'stun:stun3.l.google.com:19302' },
-  { urls: 'stun:stun4.l.google.com:19302' },
-];
-
-app.get('/api/rtc-config', (req, res) => {
+// WebRTC ICE server config (STUN, plus TURN when its env vars are set)
+app.get('/api/rtc-config', async (req, res) => {
   const ip = getClientIp(req);
   if (!generalReadLimiter.allow(`rtccfg:${ip}`, 600, 60_000)) {
     return res.status(429).json({ error: 'Too many requests. Please slow down.' });
   }
-  res.setHeader('Cache-Control', 'private, max-age=600');
-  res.json({
-    iceServers: FREE_STUN_SERVERS,
-    relayFallbackPath: '/ws-voice',
-  });
+  res.setHeader('Cache-Control', 'no-store');
+  const config = await resolveIceServers(process.env);
+  res.json({ ...config, relayFallbackPath: '/ws-voice' });
 });
 
 // Fast Student ID Verification (English + Bangla)
