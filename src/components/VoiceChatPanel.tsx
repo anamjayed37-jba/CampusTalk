@@ -600,6 +600,11 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
             remoteAudioRef.current.muted = relayLiveRef.current || isSpeakerMutedRef.current;
           }
           if (!relayForcedRef.current && p2pAudioVerifiedRef.current) return;
+          // A missing or dead relay must not mark a working direct/TURN call as reconnecting
+          if (status !== 'connected' && p2pConnectedRef.current) {
+            setConnState('connected');
+            return;
+          }
           if (status === 'connected') {
             setConnState('connected');
             setVoiceError('');
@@ -823,8 +828,25 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
 
     void startCall();
 
+    // Keep trying to repair a dropped call: the caller restarts ICE up to 5 times per outage
+    let repairAttempts = 0;
+    const repairTimer = window.setInterval(() => {
+      const pc = pcRef.current;
+      if (cancelled || !pc || activeRoomIdRef.current !== roomId) return;
+      if (pc.connectionState === 'connected') {
+        repairAttempts = 0;
+        return;
+      }
+      const broken = pc.connectionState === 'failed' || pc.connectionState === 'disconnected';
+      // A restart offer still waiting for its answer stays "connecting", so count that too
+      if (!isInitiator || relayLiveRef.current || (!broken && repairAttempts === 0) || repairAttempts >= 5) return;
+      repairAttempts += 1;
+      void sendOffer(pc, true);
+    }, 8_000);
+
     return () => {
       cancelled = true;
+      window.clearInterval(repairTimer);
       cleanupPeer();
     };
   }, [
