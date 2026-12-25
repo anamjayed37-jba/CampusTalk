@@ -23,6 +23,7 @@ import {
   tripFirestoreQuotaPause,
 } from './firebase';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { getPresenceWsUrl } from './endpoints';
 import { checkSlang } from '../shared/slangFilter';
 import type { LivePresence, PublicProfile, StrangerMessage, StrangerPartner, VoiceSignal } from '../types';
 
@@ -497,8 +498,7 @@ export class FirestoreRealtimeClient {
       return;
     }
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${window.location.host}/ws-presence?uid=${encodeURIComponent(this.profile.uid)}`;
+    const url = getPresenceWsUrl(this.profile.uid);
     let sock: WebSocket;
     try {
       sock = new WebSocket(url);

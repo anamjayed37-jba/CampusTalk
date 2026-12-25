@@ -563,8 +563,14 @@ export function isOriginAllowed(
     const originHost = parsedOrigin.host.toLowerCase();
     const originHostname = parsedOrigin.hostname.toLowerCase();
 
-    const fwdHost = String(forwardedHostHeader || '').split(',')[0].trim().toLowerCase();
-    const directHost = String(hostHeader || '').split(',')[0].trim().toLowerCase();
+    const stripDefaultPort = (raw: string | undefined) => {
+      const first = String(raw || '').split(',')[0].trim().toLowerCase();
+      if (first.endsWith(':443')) return first.slice(0, -4);
+      if (first.endsWith(':80')) return first.slice(0, -3);
+      return first;
+    };
+    const fwdHost = stripDefaultPort(forwardedHostHeader);
+    const directHost = stripDefaultPort(hostHeader);
 
     if (fwdHost && originHost === fwdHost) return true;
     if (directHost && originHost === directHost) return true;

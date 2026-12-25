@@ -28,9 +28,11 @@ import {
   queryMicPermission,
   requestVoicePermissions,
   stopMediaStream,
+  unlockSharedVoiceAudioContext,
   type MicPermissionStatus,
   type VoiceRelayBridge,
 } from '../lib/voiceMedia';
+import { isRelayRequestSignal, RELAY_SIGNAL_PAYLOAD } from '../lib/voiceProtocol';
 import {
   ChatActivityMessageCard,
   ChatFunToolbar,
@@ -166,7 +168,12 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
   const remoteAudioRef = useRef<HTMLAudioElement>(null);
   const stopStatsMeterRef = useRef<(() => void) | null>(null);
   const relayBridgeRef = useRef<VoiceRelayBridge | null>(null);
+  const activateRelayRef = useRef<((notifyPartner?: boolean) => void) | null>(null);
   const p2pConnectedRef = useRef(false);
+  const p2pAudioVerifiedRef = useRef(false);
+  const relayForcedRef = useRef(false);
+  const partnerRequestedRelayRef = useRef(false);
+  const relayNotifiedRoomRef = useRef<string | null>(null);
   const makingOfferRef = useRef(false);
   const isPoliteRef = useRef(false);
   const iceRestartTriedRef = useRef(false);
@@ -358,7 +365,12 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
     stopRelayFallback();
     activeRoomIdRef.current = null;
     offerSentForRoomRef.current = null;
+    activateRelayRef.current = null;
     p2pConnectedRef.current = false;
+    p2pAudioVerifiedRef.current = false;
+    relayForcedRef.current = false;
+    partnerRequestedRelayRef.current = false;
+    relayNotifiedRoomRef.current = null;
     makingOfferRef.current = false;
     iceRestartTriedRef.current = false;
     outgoingIceRef.current = [];
@@ -460,6 +472,15 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
         return;
       }
 
+      if (signal.kind === 'ice' && isRelayRequestSignal(signal.payload)) {
+        partnerRequestedRelayRef.current = true;
+        relayForcedRef.current = true;
+        if (activateRelayRef.current && activeRoomIdRef.current === sigRoomId) {
+          activateRelayRef.current(false);
+        }
+        return;
+      }
+
       const pc = pcRef.current;
       if (!pc || activeRoomIdRef.current !== sigRoomId) {
         if (pendingSignalsRef.current.length < 100) {
@@ -532,6 +553,9 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
     activeRoomIdRef.current = roomId;
     offerSentForRoomRef.current = null;
     p2pConnectedRef.current = false;
+    p2pAudioVerifiedRef.current = false;
+    relayForcedRef.current = partnerRequestedRelayRef.current;
+    relayNotifiedRoomRef.current = null;
     makingOfferRef.current = false;
     iceRestartTriedRef.current = false;
     outgoingIceRef.current = [];
@@ -544,11 +568,21 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
     const isInitiator = myUid < partner.uid;
     isPoliteRef.current = !isInitiator;
 
-    const activateRelayFallback = () => {
-      if (cancelled || activeRoomIdRef.current !== roomId || p2pConnectedRef.current) return;
+    const activateRelayFallback = (notifyPartner = true) => {
+      if (cancelled || activeRoomIdRef.current !== roomId) return;
+      if (!relayForcedRef.current && p2pAudioVerifiedRef.current) return;
+
+      relayForcedRef.current = true;
+
+      // Always invite the partner onto /ws-voice so neither side gets stuck alone at peers: 1
+      if (notifyPartner && relayNotifiedRoomRef.current !== roomId) {
+        relayNotifiedRoomRef.current = roomId;
+        onSendSignalRef.current('ice', RELAY_SIGNAL_PAYLOAD, roomId);
+      }
+
       if (relayBridgeRef.current) return;
 
-      // Silence P2P element if relay handles playback so audio never doubles
+      // Silence P2P element while relay handles playback so audio never doubles
       if (remoteAudioRef.current) {
         remoteAudioRef.current.muted = true;
       }
@@ -560,7 +594,8 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
         initialMuted: isMutedRef.current,
         initialSpeakerMuted: isSpeakerMutedRef.current,
         onStatusChange: (status) => {
-          if (cancelled || activeRoomIdRef.current !== roomId || p2pConnectedRef.current) return;
+          if (cancelled || activeRoomIdRef.current !== roomId) return;
+          if (!relayForcedRef.current && p2pAudioVerifiedRef.current) return;
           if (status === 'connected') {
             setConnState('connected');
             setVoiceError('');
@@ -571,16 +606,18 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
           }
         },
         onLevels: ({ local, remote }) => {
-          if (cancelled || activeRoomIdRef.current !== roomId || p2pConnectedRef.current) return;
+          if (cancelled || activeRoomIdRef.current !== roomId) return;
+          if (!relayForcedRef.current && p2pAudioVerifiedRef.current) return;
           setLocalLevel(local);
           setRemoteLevel(remote);
         },
         onAudioBlocked: (blocked) => {
-          if (cancelled || activeRoomIdRef.current !== roomId || p2pConnectedRef.current) return;
+          if (cancelled || activeRoomIdRef.current !== roomId) return;
           setAutoplayBlocked(blocked);
         },
       });
     };
+    activateRelayRef.current = activateRelayFallback;
 
     const sendOffer = async (pc: RTCPeerConnection, iceRestart = false) => {
       if (cancelled || activeRoomIdRef.current !== roomId) return;
@@ -633,10 +670,14 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
         if (perm.error) setVoiceError(perm.error);
       }
 
-      // Use zero-interference WebRTC getStats() for speaking bars so raw P2P audio stays untouched
+      // Use zero-interference WebRTC getStats() for speaking bars & real inbound RTP verification
       if (stopStatsMeterRef.current) stopStatsMeterRef.current();
-      stopStatsMeterRef.current = attachRtcAudioStatsMeter(pc, ({ local, remote }) => {
-        if (cancelled || activeRoomIdRef.current !== roomId || relayBridgeRef.current) return;
+      stopStatsMeterRef.current = attachRtcAudioStatsMeter(pc, ({ local, remote, remotePackets }) => {
+        if (cancelled || activeRoomIdRef.current !== roomId) return;
+        if (remotePackets > 0) {
+          p2pAudioVerifiedRef.current = true;
+        }
+        if (relayBridgeRef.current) return;
         setLocalLevel(isMutedRef.current ? 0 : local);
         setRemoteLevel(isSpeakerMutedRef.current ? 0 : remote);
       });
@@ -685,13 +726,19 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
 
         if (conn === 'connected' || ice === 'connected' || ice === 'completed') {
           p2pConnectedRef.current = true;
-          clearConnectionTimers();
           if (relayBridgeRef.current) {
-            stopRelayFallback();
-            if (remoteAudioRef.current && remoteStreamRef.current) {
-              remoteAudioRef.current.muted = isSpeakerMutedRef.current;
-              void remoteAudioRef.current.play().catch(() => setAutoplayBlocked(true));
+            // Do not drop an active synced relay for a potentially one-way/half-open ICE state
+            if (!relayForcedRef.current && p2pAudioVerifiedRef.current) {
+              clearConnectionTimers();
+              stopRelayFallback();
+              if (remoteAudioRef.current && remoteStreamRef.current) {
+                remoteAudioRef.current.muted = isSpeakerMutedRef.current;
+                void remoteAudioRef.current.play().catch(() => setAutoplayBlocked(true));
+              }
+              setConnState('connected');
+              setVoiceError('');
             }
+            return;
           }
           setConnState('connected');
           setVoiceError('');
@@ -705,7 +752,7 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
             setConnState('reconnecting');
             void sendOffer(pc, true);
           }
-          activateRelayFallback();
+          activateRelayFallback(true);
           return;
         }
 
@@ -717,13 +764,14 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
           if (disconnectTimerRef.current === null) {
             disconnectTimerRef.current = window.setTimeout(() => {
               disconnectTimerRef.current = null;
-              if (cancelled || activeRoomIdRef.current !== roomId || p2pConnectedRef.current) return;
+              if (cancelled || activeRoomIdRef.current !== roomId) return;
+              if (p2pConnectedRef.current && p2pAudioVerifiedRef.current) return;
               if (!iceRestartTriedRef.current && isInitiator) {
                 iceRestartTriedRef.current = true;
                 void sendOffer(pc, true);
               }
-              activateRelayFallback();
-            }, 3_500);
+              activateRelayFallback(true);
+            }, 3_000);
           }
           return;
         }
@@ -749,29 +797,34 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
         }
       }
 
+      // If partner already asked to switch to /ws-voice before our pc finished initializing, join right away
+      if (partnerRequestedRelayRef.current) {
+        activateRelayFallback(false);
+      }
+
       // Deterministic caller creates the initial WebRTC SDP Offer
       if (isInitiator && offerSentForRoomRef.current !== roomId) {
         offerSentForRoomRef.current = roomId;
         await sendOffer(pc, false);
       }
 
-      // Auto ICE-restart after 3.5s if direct P2P hasn't connected yet
+      // Auto ICE-restart after 3.0s if direct P2P hasn't connected with real audio yet
       restartTimerRef.current = window.setTimeout(() => {
         restartTimerRef.current = null;
-        if (cancelled || activeRoomIdRef.current !== roomId || p2pConnectedRef.current) return;
+        if (cancelled || activeRoomIdRef.current !== roomId || p2pAudioVerifiedRef.current) return;
         if (!iceRestartTriedRef.current && isInitiator) {
           iceRestartTriedRef.current = true;
           void sendOffer(pc, true);
         }
-      }, 3_500);
+      }, 3_000);
 
-      // 100% free built-in WSS audio relay fallback if direct P2P is blocked after 5.5s
+      // 100% free built-in WSS audio relay fallback if direct P2P has NO verified inbound audio after 4.5s
       // (works across separate homes, ISPs, mobile data CG-NAT, firewalls & same-Wi-Fi AP isolation)
       stallTimerRef.current = window.setTimeout(() => {
         stallTimerRef.current = null;
-        if (cancelled || activeRoomIdRef.current !== roomId || p2pConnectedRef.current) return;
-        activateRelayFallback();
-      }, 5_500);
+        if (cancelled || activeRoomIdRef.current !== roomId || p2pAudioVerifiedRef.current) return;
+        activateRelayFallback(true);
+      }, 4_500);
     };
 
     void startCall();
@@ -792,7 +845,30 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
     stopRelayFallback,
   ]);
 
+  // Automatically unlock Web Audio / audio element on the user's next tap while inside an active call
+  useEffect(() => {
+    if (!partner || !roomId) return;
+    const unlockOnGesture = () => {
+      unlockSharedVoiceAudioContext();
+      relayBridgeRef.current?.unlockAudio();
+      if (!relayBridgeRef.current && remoteAudioRef.current && remoteStreamRef.current && !isSpeakerMutedRef.current) {
+        remoteAudioRef.current.muted = false;
+        void remoteAudioRef.current.play().then(
+          () => setAutoplayBlocked(false),
+          () => {}
+        );
+      }
+    };
+    window.addEventListener('pointerdown', unlockOnGesture, { passive: true });
+    window.addEventListener('touchstart', unlockOnGesture, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlockOnGesture);
+      window.removeEventListener('touchstart', unlockOnGesture);
+    };
+  }, [partner?.uid, roomId]);
+
   const handleEnablePermissions = async () => {
+    unlockSharedVoiceAudioContext();
     setRequestingPerm(true);
     setVoiceError('');
     try {
@@ -823,6 +899,7 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
   };
 
   const handleManualAudioUnlock = async () => {
+    unlockSharedVoiceAudioContext();
     relayBridgeRef.current?.unlockAudio();
     if (remoteAudioRef.current) {
       remoteAudioRef.current.muted = relayBridgeRef.current ? true : isSpeakerMuted;
@@ -849,6 +926,7 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
   };
 
   const handleStartWithPermission = async () => {
+    unlockSharedVoiceAudioContext();
     if (micPermission === 'prompt') {
       setRequestingPerm(true);
       const res = await requestVoicePermissions({ releaseImmediately: true });
@@ -1200,7 +1278,11 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
                 <div className="flex flex-wrap items-center justify-center gap-2.5 sm:gap-3 pt-1">
                   <button
                     type="button"
-                    onClick={onToggleMute}
+                    onClick={() => {
+                      unlockSharedVoiceAudioContext();
+                      relayBridgeRef.current?.unlockAudio();
+                      onToggleMute();
+                    }}
                     aria-pressed={isMuted}
                     aria-label={isMuted ? 'Unmute microphone' : 'Mute microphone'}
                     className={`min-h-[48px] px-4 sm:px-5 rounded-2xl text-xs sm:text-sm font-bold inline-flex items-center gap-2 border transition-all cursor-pointer ${
@@ -1215,7 +1297,11 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
 
                   <button
                     type="button"
-                    onClick={onToggleSpeakerMute}
+                    onClick={() => {
+                      unlockSharedVoiceAudioContext();
+                      relayBridgeRef.current?.unlockAudio();
+                      onToggleSpeakerMute();
+                    }}
                     aria-pressed={isSpeakerMuted}
                     aria-label={isSpeakerMuted ? 'Unmute sound' : 'Mute sound'}
                     className={`min-h-[48px] px-4 sm:px-5 rounded-2xl text-xs sm:text-sm font-bold inline-flex items-center gap-2 border transition-all cursor-pointer ${

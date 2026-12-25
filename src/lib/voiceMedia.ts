@@ -1,3 +1,11 @@
+import { getVoiceRelayWsUrl } from './endpoints';
+import {
+  downsampleToInt16,
+  RELAY_CHUNK_SAMPLES,
+  RELAY_SAMPLE_RATE,
+  upsampleInt16ToFloat32,
+} from './voiceProtocol';
+
 export type MicPermissionStatus = 'granted' | 'denied' | 'prompt' | 'unsupported';
 
 export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
@@ -286,7 +294,7 @@ export function preferCleanVoiceSdp(sdp?: string): string | undefined {
  */
 export function attachRtcAudioStatsMeter(
   pc: RTCPeerConnection,
-  onLevels: (levels: { local: number; remote: number }) => void
+  onLevels: (levels: { local: number; remote: number; remotePackets: number }) => void
 ): () => void {
   let closed = false;
 
@@ -297,6 +305,7 @@ export function attachRtcAudioStatsMeter(
       if (closed) return;
       let local = 0;
       let remote = 0;
+      let remotePackets = 0;
 
       stats.forEach((report) => {
         if (report.type === 'media-source' && report.kind === 'audio') {
@@ -305,14 +314,19 @@ export function attachRtcAudioStatsMeter(
             local = Math.max(local, Math.min(1, raw * 2.2));
           }
         } else if (report.type === 'inbound-rtp' && report.kind === 'audio') {
-          const raw = Number((report as { audioLevel?: number }).audioLevel ?? 0);
+          const r = report as { audioLevel?: number; packetsReceived?: number };
+          const raw = Number(r.audioLevel ?? 0);
           if (Number.isFinite(raw)) {
             remote = Math.max(remote, Math.min(1, raw * 2.2));
+          }
+          const pkts = Number(r.packetsReceived ?? 0);
+          if (Number.isFinite(pkts)) {
+            remotePackets = Math.max(remotePackets, pkts);
           }
         }
       });
 
-      onLevels({ local, remote });
+      onLevels({ local, remote, remotePackets });
     } catch {
       // ignore transient getStats errors
     }
@@ -326,7 +340,7 @@ export function attachRtcAudioStatsMeter(
   return () => {
     closed = true;
     window.clearInterval(timer);
-    onLevels({ local: 0, remote: 0 });
+    onLevels({ local: 0, remote: 0, remotePackets: 0 });
   };
 }
 
@@ -338,41 +352,46 @@ export interface VoiceRelayBridge {
   stop: () => void;
 }
 
-const RELAY_SAMPLE_RATE = 16_000;
-const RELAY_CHUNK_SAMPLES = 2_048; // ~128ms mono 16kHz PCM => 4 KB per frame
+let sharedVoiceAudioCtx: AudioContext | null = null;
 
-function downsampleToInt16(input: Float32Array, inputRate: number, outputRate: number): Int16Array {
-  if (inputRate === outputRate) {
-    const out = new Int16Array(input.length);
-    for (let i = 0; i < input.length; i += 1) {
-      const s = Math.max(-1, Math.min(1, input[i]));
-      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+/**
+ * Creates or resumes a shared AudioContext synchronously inside a user gesture
+ * (tap/click) so browsers (especially mobile Safari/Chrome) never leave relay
+ * capture or playback stuck in a silent 'suspended' state.
+ */
+export function unlockSharedVoiceAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  if (!sharedVoiceAudioCtx || sharedVoiceAudioCtx.state === 'closed') {
+    const Ctx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!Ctx) return null;
+    try {
+      sharedVoiceAudioCtx = new Ctx();
+    } catch {
+      return null;
     }
-    return out;
   }
-  const ratio = inputRate / outputRate;
-  const newLen = Math.max(1, Math.floor(input.length / ratio));
-  const out = new Int16Array(newLen);
-  for (let i = 0; i < newLen; i += 1) {
-    const start = Math.floor(i * ratio);
-    const end = Math.min(input.length, Math.floor((i + 1) * ratio));
-    let sum = 0;
-    let count = 0;
-    for (let j = start; j < end; j += 1) {
-      sum += input[j];
-      count += 1;
-    }
-    const avg = count > 0 ? sum / count : 0;
-    const s = Math.max(-1, Math.min(1, avg));
-    out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  if (sharedVoiceAudioCtx.state === 'suspended') {
+    void sharedVoiceAudioCtx.resume().catch(() => {});
   }
-  return out;
+  // Emit a 1-sample silent tick to firmly unlock iOS Safari audio output inside the gesture
+  try {
+    const buf = sharedVoiceAudioCtx.createBuffer(1, 1, sharedVoiceAudioCtx.sampleRate);
+    const src = sharedVoiceAudioCtx.createBufferSource();
+    src.buffer = buf;
+    src.connect(sharedVoiceAudioCtx.destination);
+    src.start(0);
+  } catch {
+    // ignore
+  }
+  return sharedVoiceAudioCtx;
 }
 
 /**
  * Fallback live audio bridge over same-origin WSS (/ws-voice).
- * Activates ONLY when direct WebRTC P2P is blocked by same-Wi-Fi AP isolation,
- * routers lacking NAT hairpinning, strict firewalls, or carrier CG-NAT.
+ * Activates automatically whenever direct WebRTC P2P is blocked or silent across
+ * separate home Wi-Fi routers, mobile CG-NAT, strict firewalls, or AP isolation.
  * Works identically across iOS Safari, Android Chrome, Desktop, and WebViews.
  */
 export function createVoiceRelayBridge(params: {
@@ -391,6 +410,7 @@ export function createVoiceRelayBridge(params: {
   let speakerMuted = params.initialSpeakerMuted;
   let ws: WebSocket | null = null;
   let reconnectTimer: number | null = null;
+  let keepaliveTimer: number | null = null;
   let reconnectAttempts = 0;
   let nextPlayTime = 0;
   let audioCtx: AudioContext | null = null;
@@ -403,21 +423,38 @@ export function createVoiceRelayBridge(params: {
   let lastLevelEmit = 0;
   let peerConnected = false;
 
+  const handleStateChange = () => {
+    if (closed || !audioCtx) return;
+    const isRunning = audioCtx.state === 'running';
+    params.onAudioBlocked?.(!isRunning);
+    if (isRunning && currentStream && !processor && ws && ws.readyState === WebSocket.OPEN) {
+      startCapture();
+    }
+  };
+
   const ensureAudioContext = (): AudioContext | null => {
     if (closed) return null;
-    if (!audioCtx) {
-      const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!Ctx) return null;
-      try {
-        audioCtx = new Ctx();
-      } catch {
-        return null;
+    if (!audioCtx || audioCtx.state === 'closed') {
+      if (sharedVoiceAudioCtx && sharedVoiceAudioCtx.state !== 'closed') {
+        audioCtx = sharedVoiceAudioCtx;
+      } else {
+        const Ctx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (!Ctx) return null;
+        try {
+          sharedVoiceAudioCtx = new Ctx();
+          audioCtx = sharedVoiceAudioCtx;
+        } catch {
+          return null;
+        }
       }
+      audioCtx.addEventListener('statechange', handleStateChange);
     }
     if (audioCtx.state === 'suspended') {
       void audioCtx.resume().then(
         () => {
-          if (!closed) params.onAudioBlocked?.(audioCtx?.state === 'suspended');
+          if (!closed) params.onAudioBlocked?.(audioCtx?.state !== 'running');
         },
         () => {
           if (!closed) params.onAudioBlocked?.(true);
@@ -446,31 +483,32 @@ export function createVoiceRelayBridge(params: {
     if (closed || speakerMuted || buffer.byteLength < 2) return;
     const ctx = ensureAudioContext();
     if (!ctx) return;
-    const int16 = new Int16Array(buffer);
-    if (int16.length === 0) return;
 
-    const audioBuf = ctx.createBuffer(1, int16.length, RELAY_SAMPLE_RATE);
-    const channel = audioBuf.getChannelData(0);
-    let peak = 0;
-    for (let i = 0; i < int16.length; i += 1) {
-      const v = int16[i] / 32768;
-      channel[i] = v;
-      const a = Math.abs(v);
-      if (a > peak) peak = a;
-    }
+    const { samples, peak } = upsampleInt16ToFloat32(buffer, RELAY_SAMPLE_RATE, ctx.sampleRate);
+    if (samples.length === 0) return;
+
     remoteLevel = Math.max(remoteLevel, Math.min(1, peak * 2.4));
     emitLevels();
 
-    const src = ctx.createBufferSource();
-    src.buffer = audioBuf;
-    src.connect(ctx.destination);
-    const now = ctx.currentTime;
-    // Small 100ms jitter buffer; reset if drifted behind or too far ahead
-    if (nextPlayTime < now || nextPlayTime - now > 0.65) {
-      nextPlayTime = now + 0.1;
+    if (ctx.state !== 'running') return;
+
+    try {
+      const audioBuf = ctx.createBuffer(1, samples.length, ctx.sampleRate);
+      audioBuf.getChannelData(0).set(samples);
+
+      const src = ctx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(ctx.destination);
+      const now = ctx.currentTime;
+      // Small 100ms jitter buffer; reset if drifted behind or too far ahead
+      if (nextPlayTime < now || nextPlayTime - now > 0.65) {
+        nextPlayTime = now + 0.1;
+      }
+      src.start(nextPlayTime);
+      nextPlayTime += audioBuf.duration;
+    } catch {
+      // ignore transient decode/playback glitch
     }
-    src.start(nextPlayTime);
-    nextPlayTime += audioBuf.duration;
   };
 
   const stopCaptureNodes = () => {
@@ -488,9 +526,11 @@ export function createVoiceRelayBridge(params: {
   };
 
   const startCapture = () => {
-    if (!currentStream || processor) return;
+    if (closed || !currentStream || processor) return;
     const ctx = ensureAudioContext();
     if (!ctx) return;
+    const audioTrack = currentStream.getAudioTracks()[0];
+    if (!audioTrack || audioTrack.readyState === 'ended') return;
     try {
       micSource = ctx.createMediaStreamSource(currentStream);
       processor = ctx.createScriptProcessor(4096, 1, 1);
@@ -503,7 +543,7 @@ export function createVoiceRelayBridge(params: {
           return;
         }
         const activeTrack = currentStream?.getAudioTracks()[0];
-        if (activeTrack && !activeTrack.enabled) {
+        if (activeTrack && (!activeTrack.enabled || activeTrack.readyState === 'ended')) {
           pendingSamples = [];
           return;
         }
@@ -538,11 +578,18 @@ export function createVoiceRelayBridge(params: {
     }
   };
 
+  const clearKeepalive = () => {
+    if (keepaliveTimer !== null) {
+      window.clearInterval(keepaliveTimer);
+      keepaliveTimer = null;
+    }
+  };
+
   const connect = () => {
     if (closed) return;
+    clearKeepalive();
     params.onStatusChange('connecting');
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${window.location.host}/ws-voice?room=${encodeURIComponent(params.roomId)}&uid=${encodeURIComponent(params.uid)}`;
+    const url = getVoiceRelayWsUrl(params.roomId, params.uid);
     let socket: WebSocket;
     try {
       socket = new WebSocket(url);
@@ -554,7 +601,7 @@ export function createVoiceRelayBridge(params: {
     ws = socket;
 
     socket.onopen = () => {
-      if (closed) {
+      if (closed || ws !== socket) {
         socket.close();
         return;
       }
@@ -565,10 +612,18 @@ export function createVoiceRelayBridge(params: {
       } catch {
         // ignore
       }
+      keepaliveTimer = window.setInterval(() => {
+        if (closed || ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+        try {
+          socket.send(JSON.stringify({ type: 'relay:ping' }));
+        } catch {
+          // ignore
+        }
+      }, 18_000);
     };
 
     socket.onmessage = (ev) => {
-      if (closed) return;
+      if (closed || ws !== socket) return;
       if (typeof ev.data === 'string') {
         try {
           const msg = JSON.parse(ev.data) as { type?: string; peers?: number };
@@ -587,12 +642,14 @@ export function createVoiceRelayBridge(params: {
     };
 
     socket.onclose = () => {
+      if (ws === socket) ws = null;
+      clearKeepalive();
       if (closed) return;
       peerConnected = false;
       params.onStatusChange('disconnected');
-      if (reconnectAttempts < 4) {
+      if (reconnectAttempts < 6) {
         reconnectAttempts += 1;
-        const delay = Math.min(4_000, 800 * reconnectAttempts);
+        const delay = Math.min(5_000, 700 * reconnectAttempts + Math.floor(Math.random() * 250));
         reconnectTimer = window.setTimeout(connect, delay);
       }
     };
@@ -602,6 +659,7 @@ export function createVoiceRelayBridge(params: {
     };
   };
 
+  ensureAudioContext();
   connect();
 
   return {
@@ -611,6 +669,11 @@ export function createVoiceRelayBridge(params: {
         pendingSamples = [];
         localLevel = 0;
         emitLevels(true);
+      } else {
+        const ctx = ensureAudioContext();
+        if (ctx && ctx.state === 'running' && currentStream && !processor && ws && ws.readyState === WebSocket.OPEN) {
+          startCapture();
+        }
       }
     },
     setSpeakerMuted: (next: boolean) => {
@@ -631,15 +694,25 @@ export function createVoiceRelayBridge(params: {
       }
     },
     unlockAudio: () => {
-      const ctx = ensureAudioContext();
-      if (ctx && ctx.state === 'running') {
-        params.onAudioBlocked?.(false);
+      const ctx = unlockSharedVoiceAudioContext() || ensureAudioContext();
+      if (ctx) {
+        if (!audioCtx || audioCtx !== ctx) {
+          audioCtx?.removeEventListener('statechange', handleStateChange);
+          audioCtx = ctx;
+          audioCtx.addEventListener('statechange', handleStateChange);
+        }
+        const isRunning = ctx.state === 'running';
+        params.onAudioBlocked?.(!isRunning);
+        if (currentStream && !processor && ws && ws.readyState === WebSocket.OPEN) {
+          startCapture();
+        }
       }
     },
     stop: () => {
       closed = true;
       peerConnected = false;
       pendingSamples = [];
+      clearKeepalive();
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
         reconnectTimer = null;
@@ -656,18 +729,10 @@ export function createVoiceRelayBridge(params: {
         }
         ws = null;
       }
-      try {
-        processor?.disconnect();
-        micSource?.disconnect();
-        silentGain?.disconnect();
-      } catch {
-        // ignore
-      }
-      processor = null;
-      micSource = null;
-      silentGain = null;
+      stopCaptureNodes();
       if (audioCtx) {
-        void audioCtx.close().catch(() => {});
+        audioCtx.removeEventListener('statechange', handleStateChange);
+        // Keep sharedVoiceAudioCtx alive across calls so user-gesture unlock persists!
         audioCtx = null;
       }
       params.onLevels({ local: 0, remote: 0 });

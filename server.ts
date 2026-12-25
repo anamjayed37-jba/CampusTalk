@@ -111,6 +111,17 @@ function isSameOrigin(req: http.IncomingMessage): boolean {
   );
 }
 
+// WebSocket upgrades inside embedded iframes (e.g. preview frames) or mobile WebViews
+// send Sec-Fetch-Site: cross-site even when Origin strictly matches our exact host.
+// Validate Origin against Host / X-Forwarded-Host / allowlist so evil origins stay blocked (403).
+function isWsOriginAllowed(req: http.IncomingMessage): boolean {
+  return isOriginAllowed(
+    typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
+    typeof req.headers.host === 'string' ? req.headers.host : undefined,
+    typeof req.headers['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'] : undefined
+  );
+}
+
 function hasOwn(obj: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(obj, key);
 }
@@ -1478,7 +1489,7 @@ server.on('upgrade', (req, socket, head) => {
   const pathname = (req.url || '/').split('?')[0];
   if (pathname === '/ws') {
     if (clients.size >= MAX_TOTAL_WS_CLIENTS) return rejectUpgrade(socket, '503 Service Unavailable');
-    if (!isSameOrigin(req)) return rejectUpgrade(socket, '403 Forbidden');
+    if (!isWsOriginAllowed(req)) return rejectUpgrade(socket, '403 Forbidden');
     const ip = getClientIp(req);
     if ((connectionsByIp.get(ip) || 0) >= MAX_WS_PER_IP) return rejectUpgrade(socket, '429 Too Many Requests');
     wss.handleUpgrade(req, socket, head, (ws) => {
@@ -1488,7 +1499,7 @@ server.on('upgrade', (req, socket, head) => {
   }
   if (pathname === '/ws-voice') {
     if (voiceRelayPeers.size >= MAX_VOICE_RELAY_CLIENTS) return rejectUpgrade(socket, '503 Service Unavailable');
-    if (!isSameOrigin(req)) return rejectUpgrade(socket, '403 Forbidden');
+    if (!isWsOriginAllowed(req)) return rejectUpgrade(socket, '403 Forbidden');
     const ip = getClientIp(req);
     if ((connectionsByIp.get(ip) || 0) >= MAX_WS_PER_IP) return rejectUpgrade(socket, '429 Too Many Requests');
     voiceRelayWss.handleUpgrade(req, socket, head, (ws) => {
@@ -1498,7 +1509,7 @@ server.on('upgrade', (req, socket, head) => {
   }
   if (pathname === '/ws-presence') {
     if (livePresencePeers.size >= MAX_PRESENCE_WS_CLIENTS) return rejectUpgrade(socket, '503 Service Unavailable');
-    if (!isSameOrigin(req)) return rejectUpgrade(socket, '403 Forbidden');
+    if (!isWsOriginAllowed(req)) return rejectUpgrade(socket, '403 Forbidden');
     const ip = getClientIp(req);
     if ((connectionsByIp.get(ip) || 0) >= MAX_WS_PER_IP) return rejectUpgrade(socket, '429 Too Many Requests');
     livePresenceWss.handleUpgrade(req, socket, head, (ws) => {
