@@ -78,6 +78,8 @@ export interface LiveRoomDoc {
 }
 
 const PRESENCE_STALE_MS = 210_000;
+const FIRESTORE_ONLY_STALE_MS = 16_000;
+const FIRESTORE_ONLY_HEARTBEAT_MS = 10_000;
 const WS_CONNECT_GRACE_MS = 3_000;
 const BACKGROUND_CHAT_STALE_MS = 5 * 60 * 1000;
 const QUEUE_STALE_MS = 210_000;
@@ -205,8 +207,10 @@ export class FirestoreRealtimeClient {
   private presenceWsRetries = 0;
   private httpBeatTimer: number | null = null;
   private httpBeatStartDelayTimer: number | null = null;
+  private httpBeatUnavailable = false;
   private hasHttpPresenceSnapshot = false;
   private liveHttpOnlineUids = new Set<string>();
+  private lastFirestoreHeartbeatAt = 0;
   private liveWsOnlineUids = new Set<string>();
   private liveWsOfflines = new Map<string, number>();
   private activeForumRoom: string | null = null;
@@ -402,7 +406,7 @@ export class FirestoreRealtimeClient {
             if (!data.lastMs || now - data.lastMs > WS_CONNECT_GRACE_MS) continue;
           } else {
             const isBgChat = Boolean(data.isBackground && data.status === 'chatting');
-            const staleLimit = isBgChat ? BACKGROUND_CHAT_STALE_MS : PRESENCE_STALE_MS;
+            const staleLimit = isBgChat ? BACKGROUND_CHAT_STALE_MS : FIRESTORE_ONLY_STALE_MS;
             if (data.lastMs > 0 && now - data.lastMs > staleLimit) continue;
           }
         }
@@ -413,10 +417,11 @@ export class FirestoreRealtimeClient {
         onlineFriends.add(uid);
       }
       // Strictly count actively heartbeating foreground searchers as waiting (never background/stale ghosts)
+      const waitingLimit = hasServerLive ? PRESENCE_STALE_MS : FIRESTORE_ONLY_STALE_MS;
       const isFreshWaiting =
         data.status === 'waiting' &&
         !data.isBackground &&
-        (data.lastMs === 0 || now - data.lastMs <= PRESENCE_STALE_MS);
+        (data.lastMs === 0 || now - data.lastMs <= waitingLimit);
       if (isFreshWaiting) {
         if (data.queueMode === 'global') globalWaiting += 1;
         else if (data.queueMode === 'voice') voiceWaiting += 1;
@@ -551,7 +556,22 @@ export class FirestoreRealtimeClient {
         return;
       }
       void promise
-        .then((res) => (res.ok ? res.json() : null))
+        .then((res) => {
+          if (res.status === 404 || res.status === 405) {
+            this.httpBeatUnavailable = true;
+            this.stopHttpPresenceBeat();
+            return null;
+          }
+          const ct = res.headers.get('content-type') || '';
+          if (!res.ok || !ct.includes('application/json')) {
+            if (!this.hasHttpPresenceSnapshot && !ct.includes('application/json')) {
+              this.httpBeatUnavailable = true;
+              this.stopHttpPresenceBeat();
+            }
+            return null;
+          }
+          return res.json();
+        })
         .then((data: { onlineUids?: string[]; serverNow?: number } | null) => {
           if (!data || !this.active || this.presenceWsConnected) return;
           if (typeof data.serverNow === 'number' && data.serverNow > 0) {
@@ -570,10 +590,17 @@ export class FirestoreRealtimeClient {
   }
 
   private startHttpPresenceBeat() {
-    if (this.httpBeatTimer !== null || !this.active || this.presenceWsConnected) return;
+    if (
+      this.httpBeatUnavailable ||
+      this.httpBeatTimer !== null ||
+      !this.active ||
+      this.presenceWsConnected
+    ) {
+      return;
+    }
     this.sendHttpPresenceBeat(false);
     this.httpBeatTimer = window.setInterval(() => {
-      if (!this.active || this.presenceWsConnected) {
+      if (!this.active || this.presenceWsConnected || this.httpBeatUnavailable) {
         this.stopHttpPresenceBeat();
         return;
       }
@@ -797,6 +824,11 @@ export class FirestoreRealtimeClient {
       this.startHttpPresenceBeat();
       if (this.presenceWsRetryTimer === null) {
         this.presenceWsRetries += 1;
+        // Stop retrying missing /ws-presence endpoints on static hosts (e.g. Cloudflare Pages)
+        // until the network reconnects or the tab regains focus.
+        if (this.presenceWsRetries >= 3 && !this.hasWsPresenceSnapshot) {
+          return;
+        }
         const delay = Math.min(10_000, 1_000 * this.presenceWsRetries);
         this.presenceWsRetryTimer = window.setTimeout(() => {
           this.presenceWsRetryTimer = null;
@@ -908,7 +940,7 @@ export class FirestoreRealtimeClient {
       this.connectPresenceWs();
     }
 
-    const hbJitter = Math.floor(Math.random() * 2500);
+    const hbJitter = Math.floor(Math.random() * 1500);
     this.heartbeatTimer = window.setInterval(() => {
       if (!this.active || isFirestoreQuotaPaused()) return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -923,14 +955,21 @@ export class FirestoreRealtimeClient {
       ) {
         return;
       }
-      void this.writePresence();
+      const hasServerLive =
+        (this.presenceWsConnected && this.hasWsPresenceSnapshot) || this.hasHttpPresenceSnapshot;
+      const targetInterval = hasServerLive ? HEARTBEAT_MS : FIRESTORE_ONLY_HEARTBEAT_MS;
+      const now = Date.now();
+      if (now - this.lastFirestoreHeartbeatAt >= targetInterval) {
+        this.lastFirestoreHeartbeatAt = now;
+        void this.writePresence();
+      }
       // Keep active queue doc fresh so pairing only sees live searchers
-      if (this.currentQueueMode && !this.currentRoomId) {
+      if (this.currentQueueMode && !this.currentRoomId && now - this.lastFirestoreHeartbeatAt < 2_000) {
         void updateDoc(doc(db, 'liveQueues', this.profile.uid), {
           updatedAt: serverTimestamp(),
         }).catch(() => {});
       }
-    }, HEARTBEAT_MS + hbJitter);
+    }, FIRESTORE_ONLY_HEARTBEAT_MS + hbJitter);
 
     // Local sweep drops disconnected users once their heartbeat expires, with zero extra DB reads
     this.sweepTimer = window.setInterval(() => {
@@ -962,6 +1001,8 @@ export class FirestoreRealtimeClient {
     const handleOnline = () => {
       if (!this.active) return;
       this.consecutiveWriteFailures = 0;
+      this.httpBeatUnavailable = false;
+      this.presenceWsRetries = 0;
       void this.writePresence();
       this.connectPresenceWs();
       if (!this.sdkSnapshotReceived || Date.now() - this.lastSdkSnapshotAt > SDK_STALE_MS) {
@@ -987,6 +1028,11 @@ export class FirestoreRealtimeClient {
             this.queueEpoch += 1;
             this.stopQueueWatch();
             this.cb.onQueueLeft();
+          }
+          // On static/Firestore-only hosts (e.g. Cloudflare Pages), remove presence immediately when hidden/locked.
+          if (!this.presenceWsConnected && !this.hasHttpPresenceSnapshot) {
+            this.sendQueueAndPresenceDeleteBeacon();
+          } else if (this.currentQueueMode) {
             this.sendQueueDeleteBeacon();
           }
         }
@@ -1005,8 +1051,9 @@ export class FirestoreRealtimeClient {
         return;
       }
       const now = Date.now();
-      if (now - this.lastManualWriteAt >= MIN_MANUAL_WRITE_GAP_MS) {
+      if (!this.presenceWsConnected || now - this.lastManualWriteAt >= MIN_MANUAL_WRITE_GAP_MS) {
         this.lastManualWriteAt = now;
+        this.lastFirestoreHeartbeatAt = now;
         void this.writePresence();
       }
       void this.syncRoomHealth();
