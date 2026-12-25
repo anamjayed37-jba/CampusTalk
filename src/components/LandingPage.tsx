@@ -15,6 +15,7 @@ import {
   HeartHandshake,
   Lock,
   MessageSquare,
+  Mic,
   Palette,
   Pause,
   Play,
@@ -42,9 +43,9 @@ interface LandingPageProps {
 }
 
 type UniFilter = 'all' | 'Public' | 'Private';
-type StoryKey = 'stranger' | 'interest' | 'forums' | 'friends';
+type StoryKey = 'stranger' | 'voice' | 'interest' | 'forums' | 'friends';
 
-const STORY_ORDER: StoryKey[] = ['stranger', 'interest', 'forums', 'friends'];
+const STORY_ORDER: StoryKey[] = ['stranger', 'voice', 'interest', 'forums', 'friends'];
 
 const Reveal: React.FC<{
   children: React.ReactNode;
@@ -312,6 +313,22 @@ export const LandingPage: React.FC<LandingPageProps> = ({
         { from: 'a', text: 'Hey! Which campus are you from?' },
         { from: 'b', text: 'Guess in 3 tries! Want to play an RPS duel?' },
         { from: 'a', text: 'You’re on! Dropping the card now.' },
+      ],
+    },
+    {
+      key: 'voice',
+      title: 'Voice Chat',
+      shortTitle: 'Voice',
+      desc: 'Skip the typing and talk live 1-on-1 anonymously using direct browser-to-browser audio. Mute, skip anytime, and play Tic-Tac-Toe or RPS Duel while talking.',
+      cta: 'Try Voice Chat',
+      accentText: 'text-[#0ea5a4]',
+      accentBg: 'bg-[#e6faf8] text-[#0ea5a4]',
+      icon: <Mic className="w-5 h-5" />,
+      meta: 'Direct P2P audio · Mute, skip & games',
+      previewLines: [
+        { from: 'a', text: 'Live voice connected · 01:24' },
+        { from: 'b', text: 'Mic on! Let’s play Tic-Tac-Toe while chatting.' },
+        { from: 'a', text: 'Game card dropped — your move!' },
       ],
     },
     {
@@ -687,7 +704,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 <div>
                   <p className="inline-flex items-center gap-2.5 text-sm font-semibold text-[#6246ea] mb-3">
                     <span className="w-6 h-px bg-[#7c5cff]" aria-hidden="true" />
-                    One space, four ways to connect
+                    One space, five ways to connect
                   </p>
                   <h2 className="font-display font-extrabold text-3xl sm:text-[44px] leading-[1.08] tracking-tight text-[#0e152b] mb-4">
                     Swipe between vibes.
@@ -695,7 +712,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                     <span className="ct-grad-text-dark">Never a dull chat.</span>
                   </h2>
                   <p className="text-[#4a5672] text-[15.5px] sm:text-[17px] leading-relaxed max-w-[560px] mb-6">
-                    Switch effortlessly between nationwide Stranger Chat, same-campus Interest Chat, daily 24-hour University Forums, and permanent private Friends messaging.
+                    Switch effortlessly between nationwide Stranger Chat, live peer-to-peer Voice Chat, same-campus Interest Chat, daily 24-hour University Forums, and permanent private Friends messaging.
                   </p>
                   <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm text-[#4f5d7c]">
                     <span className="inline-flex items-center gap-2 font-medium">

@@ -161,7 +161,7 @@ service cloud.firestore {
         && isValidId(data.uid)
         && isBoundedString(data.nickname, 1, 24)
         && data.status in ['online', 'waiting', 'chatting']
-        && data.queueMode in ['global', 'interest', 'none']
+        && data.queueMode in ['global', 'voice', 'interest', 'none']
         && (!('isBackground' in data) || data.isBackground is bool)
         && data.lastSeenAt is timestamp;
     }
@@ -172,7 +172,7 @@ service cloud.firestore {
         && data.uid == userId
         && isValidId(data.uid)
         && data.status in ['waiting', 'matched']
-        && data.mode in ['global', 'interest']
+        && data.mode in ['global', 'voice', 'interest']
         && isBoundedString(data.nickname, 1, 24)
         && isBoundedString(data.university, 0, 120)
         && isBoundedString(data.universityKey, 0, 120)
@@ -197,7 +197,7 @@ service cloud.firestore {
         && isValidId(data.participants[0])
         && isValidId(data.participants[1])
         && data.participants[0] != data.participants[1]
-        && data.mode in ['global', 'interest']
+        && data.mode in ['global', 'voice', 'interest']
         && isBoundedString(data.sharedInterest, 0, 60)
         && data.status in ['active', 'ended']
         && isBoundedString(data.endedBy, 0, 128)
@@ -228,6 +228,15 @@ service cloud.firestore {
         && isValidId(data.senderUid)
         && isBoundedString(data.senderNickname, 1, 24)
         && isBoundedString(data.text, 1, 800)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidLiveRoomSignal(data) {
+      return data.keys().hasAll(['senderUid', 'kind', 'payload', 'createdAt'])
+        && data.keys().hasOnly(['senderUid', 'kind', 'payload', 'createdAt'])
+        && isValidId(data.senderUid)
+        && data.kind in ['offer', 'answer', 'ice', 'mute']
+        && isBoundedString(data.payload, 1, 12000)
         && data.createdAt is timestamp;
     }
 
@@ -515,7 +524,7 @@ service cloud.firestore {
     // 8. Global Zero-Login Matchmaking Queues (auto-privacy-masked in Global mode — zero PII)
     match /liveQueues/{userId} {
       allow get: if isValidId(userId);
-      allow list: if existing().mode in ['global', 'interest'];
+      allow list: if existing().mode in ['global', 'voice', 'interest'];
       allow create: if isValidId(userId)
         && isValidLiveQueue(incoming(), userId)
         && incoming().status == 'waiting'
@@ -561,6 +570,20 @@ service cloud.firestore {
           && isValidLiveRoomMessage(incoming())
           && incoming().createdAt == request.time
           && incoming().senderUid in get(/databases/$(database)/documents/liveRooms/$(roomId)).data.participants;
+      }
+
+      match /signals/{signalId} {
+        allow get: if isValidId(roomId) && isValidId(signalId);
+        allow list: if isValidId(roomId) && exists(/databases/$(database)/documents/liveRooms/$(roomId));
+        allow create: if isValidId(roomId)
+          && isValidId(signalId)
+          && isValidLiveRoomSignal(incoming())
+          && incoming().createdAt == request.time
+          && incoming().senderUid in get(/databases/$(database)/documents/liveRooms/$(roomId)).data.participants;
+        allow delete: if isValidId(roomId)
+          && isValidId(signalId)
+          && exists(/databases/$(database)/documents/liveRooms/$(roomId))
+          && resource.data.senderUid in get(/databases/$(database)/documents/liveRooms/$(roomId)).data.participants;
       }
     }
 

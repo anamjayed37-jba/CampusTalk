@@ -19,11 +19,11 @@ import {
 import { db } from './firebase';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { checkSlang } from '../shared/slangFilter';
-import type { LivePresence, PublicProfile, StrangerMessage, StrangerPartner } from '../types';
+import type { LivePresence, PublicProfile, StrangerMessage, StrangerPartner, VoiceSignal } from '../types';
 
 const FIRESTORE_REST_BASE = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents`;
 
-export type RealtimeMode = 'global' | 'interest';
+export type RealtimeMode = 'global' | 'voice' | 'interest';
 
 export interface QueueDocData {
   uid: string;
@@ -117,7 +117,7 @@ function canPairDocs(me: QueueDocData, other: QueueDocData): { ok: boolean; shar
   }
 
   const shared = interestsOverlap(me.interests, other.interests);
-  if (me.mode === 'global') {
+  if (me.mode === 'global' || me.mode === 'voice') {
     const canShow =
       me.showInterestsInGlobal && other.showInterestsInGlobal ? shared : '';
     return { ok: true, shared: canShow };
@@ -174,6 +174,7 @@ export interface FirestoreRealtimeCallbacks {
   onMatchFound: (roomId: string, mode: RealtimeMode, partner: StrangerPartner, sharedInterest: string) => void;
   onMatchEnded: (reason: 'left' | 'disconnected' | 'self_offline') => void;
   onMessage: (msg: StrangerMessage) => void;
+  onSignal?: (roomId: string, signal: VoiceSignal) => void;
   onTyping: (isTyping: boolean) => void;
   onSlangBlocked: (reason: string) => void;
   onSessionCleared?: () => void;
@@ -215,6 +216,7 @@ export class FirestoreRealtimeClient {
   private unsubMyQueue: (() => void) | null = null;
   private unsubRoom: (() => void) | null = null;
   private unsubRoomMsgs: (() => void) | null = null;
+  private unsubRoomSignals: (() => void) | null = null;
 
   private currentQueueMode: RealtimeMode | null = null;
   private currentQueueInterest = '';
@@ -225,6 +227,8 @@ export class FirestoreRealtimeClient {
   private lastMsgSentAt = 0;
   private isPairing = false;
   private seenMsgIds = new Set<string>();
+  private seenSignalIds = new Set<string>();
+  private sentSignalIds = new Set<string>();
 
   constructor(
     profile: PublicProfile,
@@ -285,6 +289,7 @@ export class FirestoreRealtimeClient {
       onlineCount: 0,
       waitingCount: 0,
       globalWaiting: 0,
+      voiceWaiting: 0,
       interestWaiting: 0,
     });
     this.cb.onOnlineFriends(new Set());
@@ -311,6 +316,7 @@ export class FirestoreRealtimeClient {
     const now = this.estimatedServerNow();
     let online = 0;
     let globalWaiting = 0;
+    let voiceWaiting = 0;
     let interestWaiting = 0;
     const onlineFriends = new Set<string>();
     const liveUids = new Set<string>();
@@ -336,6 +342,7 @@ export class FirestoreRealtimeClient {
         (data.lastMs === 0 || now - data.lastMs <= PRESENCE_STALE_MS);
       if (isFreshWaiting) {
         if (data.queueMode === 'global') globalWaiting += 1;
+        else if (data.queueMode === 'voice') voiceWaiting += 1;
         else if (data.queueMode === 'interest') interestWaiting += 1;
       }
     }
@@ -347,8 +354,9 @@ export class FirestoreRealtimeClient {
 
     this.cb.onPresence({
       onlineCount: online,
-      waitingCount: globalWaiting + interestWaiting,
+      waitingCount: globalWaiting + voiceWaiting + interestWaiting,
       globalWaiting,
+      voiceWaiting,
       interestWaiting,
     });
     this.cb.onOnlineFriends(onlineFriends);
@@ -1143,6 +1151,9 @@ export class FirestoreRealtimeClient {
     const myRoomEpoch = ++this.roomEpoch;
     this.currentRoomId = roomId;
     this.seenMsgIds.clear();
+    this.seenSignalIds.clear();
+    this.sentSignalIds.clear();
+    let enteredMode: RealtimeMode = 'global';
 
     try {
       const snap = await getDoc(doc(db, 'liveRooms', roomId));
@@ -1161,6 +1172,7 @@ export class FirestoreRealtimeClient {
         return;
       }
       const partner = extractPartnerFromRoom(room, this.profile.uid);
+      enteredMode = room.mode;
       this.currentPartnerUid = partner.uid;
       this.roomJoinedAt = Date.now();
       this.lastPartnerUid = partner.uid;
@@ -1243,6 +1255,64 @@ export class FirestoreRealtimeClient {
         console.error('Live room messages error:', err);
       }
     );
+
+    if (enteredMode === 'voice') {
+      const sigQ = query(
+        collection(db, `liveRooms/${roomId}/signals`),
+        orderBy('createdAt', 'asc'),
+        limit(120)
+      );
+      this.unsubRoomSignals = onSnapshot(
+        sigQ,
+        (snap) => {
+          if (!this.active || this.roomEpoch !== myRoomEpoch) return;
+          snap.docChanges().forEach((change) => {
+            if (change.type !== 'added') return;
+            const d = change.doc;
+            if (this.seenSignalIds.has(d.id)) return;
+            this.seenSignalIds.add(d.id);
+            const data = d.data() as {
+              senderUid: string;
+              kind: VoiceSignal['kind'];
+              payload: string;
+              createdAt?: unknown;
+            };
+            if (!data || data.senderUid === this.profile.uid) return;
+            this.cb.onSignal?.(roomId, {
+              id: d.id,
+              senderUid: data.senderUid,
+              kind: data.kind,
+              payload: data.payload,
+              createdAt: toMs(data.createdAt) || Date.now(),
+            });
+          });
+        },
+        (err) => {
+          console.error('Live room signals error:', err);
+        }
+      );
+    }
+  }
+
+  async sendSignal(kind: VoiceSignal['kind'], payload: string, targetRoomId?: string) {
+    const roomId = targetRoomId || this.currentRoomId;
+    if (!roomId || !payload) return;
+    const trimmed = payload.slice(0, 12000);
+    try {
+      const ref = await addDoc(collection(db, `liveRooms/${roomId}/signals`), {
+        senderUid: this.profile.uid,
+        kind,
+        payload: trimmed,
+        createdAt: serverTimestamp(),
+      });
+      if (this.currentRoomId === roomId) {
+        this.sentSignalIds.add(ref.id);
+      } else {
+        void deleteDoc(ref).catch(() => {});
+      }
+    } catch (err) {
+      console.error('Send voice signal error:', err);
+    }
   }
 
   async sendMessage(text: string) {
@@ -1292,6 +1362,9 @@ export class FirestoreRealtimeClient {
 
   async leaveRoom(reason: 'left' | 'disconnected' | 'blocked', notifyLocal = true) {
     const roomId = this.currentRoomId;
+    const signalsToDelete = Array.from(this.sentSignalIds);
+    this.sentSignalIds.clear();
+    this.seenSignalIds.clear();
     this.roomEpoch += 1;
     this.stopRoomWatch();
     this.currentRoomId = null;
@@ -1304,6 +1377,11 @@ export class FirestoreRealtimeClient {
         endedReason: reason === 'blocked' ? 'left' : reason,
         updatedAt: serverTimestamp(),
       }).catch(() => {});
+      if (signalsToDelete.length > 0) {
+        signalsToDelete.slice(0, 40).forEach((sigId) => {
+          void deleteDoc(doc(db, `liveRooms/${roomId}/signals/${sigId}`)).catch(() => {});
+        });
+      }
     }
     if (notifyLocal) {
       this.cb.onMatchEnded(reason === 'disconnected' ? 'disconnected' : 'left');
@@ -1337,6 +1415,10 @@ export class FirestoreRealtimeClient {
     if (this.unsubRoomMsgs) {
       this.unsubRoomMsgs();
       this.unsubRoomMsgs = null;
+    }
+    if (this.unsubRoomSignals) {
+      this.unsubRoomSignals();
+      this.unsubRoomSignals = null;
     }
   }
 

@@ -108,7 +108,16 @@ export interface LivePresence {
   onlineCount: number;
   waitingCount: number;
   globalWaiting: number;
+  voiceWaiting?: number;
   interestWaiting: number;
+}
+
+export interface VoiceSignal {
+  id: string;
+  senderUid: string;
+  kind: 'offer' | 'answer' | 'ice' | 'mute';
+  payload: string;
+  createdAt: number;
 }
 
 export interface StrangerPartner {
@@ -130,5 +139,5 @@ export interface StrangerMessage {
   timestamp: number;
 }
 
-export type AppSection = 'global' | 'interest' | 'forums' | 'friends' | 'profile';
+export type AppSection = 'global' | 'voice' | 'interest' | 'forums' | 'friends' | 'profile';
 export type ViewRoute = 'landing' | 'verify' | 'app';

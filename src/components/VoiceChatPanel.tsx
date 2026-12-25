@@ -1,0 +1,1030 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Ban,
+  Check,
+  Clock,
+  Loader2,
+  Mic,
+  MicOff,
+  PhoneCall,
+  PhoneOff,
+  ShieldAlert,
+  SkipForward,
+  Sparkles,
+  UserPlus,
+  Users,
+  Volume2,
+  VolumeX,
+  WifiOff,
+} from 'lucide-react';
+import { getChatVibeTheme, type ChatVibeId } from '../shared/chatActivities';
+import {
+  attachAudioLevelMeter,
+  requestVoicePermissions,
+  stopMediaStream,
+  unlockAudioPlayback,
+  type MicPermissionStatus,
+} from '../lib/voiceMedia';
+import {
+  ChatActivityMessageCard,
+  ChatFunToolbar,
+  FloatingReactionsOverlay,
+  useParsedChatActivities,
+  type BurstItem,
+} from './ChatActivityCards';
+import type { LivePresence, StrangerMessage, StrangerPartner, VoiceSignal } from '../types';
+
+const VIBE_STORAGE_KEY = 'campustalk_chat_vibe';
+
+const RTC_CONFIG: RTCConfiguration = {
+  iceServers: [
+    { urls: 'stun:stun.cloudflare.com:3478' },
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ],
+  iceCandidatePoolSize: 4,
+};
+
+function loadSavedVibe(): ChatVibeId {
+  try {
+    const v = window.localStorage.getItem(VIBE_STORAGE_KEY);
+    if (v === 'midnight' || v === 'aurora' || v === 'sakura' || v === 'sunset' || v === 'ocean') {
+      return v;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'midnight';
+}
+
+function formatDuration(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export type VoiceSignalHandler = (roomId: string, signal: VoiceSignal) => void;
+
+interface VoiceChatPanelProps {
+  presence: LivePresence;
+  myUid: string;
+  roomId: string | null;
+  isSearching: boolean;
+  partner: StrangerPartner | null;
+  sharedInterest: string;
+  messages: StrangerMessage[];
+  endedNotice: string;
+  slangWarning: string;
+  friendRequestSent: boolean;
+  alreadyFriend: boolean;
+  wsConnected?: boolean;
+  actionError?: string;
+  otherModeNotice?: string;
+  onJumpToOtherMode?: () => void;
+  micPermission: MicPermissionStatus;
+  onMicPermissionChange: (next: MicPermissionStatus) => void;
+  onRegisterSignalHandler: (handler: VoiceSignalHandler | null) => void;
+  onSendSignal: (kind: VoiceSignal['kind'], payload: string, targetRoomId?: string) => void;
+  onStartSearch: () => void;
+  onCancelSearch: () => void;
+  onSendActivity: (encoded: string) => void;
+  onLeaveCall: () => void;
+  onAddFriend: () => void;
+  onBlockPartner: () => void;
+  isMuted: boolean;
+  onToggleMute: () => void;
+  isSpeakerMuted: boolean;
+  onToggleSpeakerMute: () => void;
+  isHidden?: boolean;
+}
+
+function VoiceLevelBars({ level, active, colorClass }: { level: number; active: boolean; colorClass: string }) {
+  const weights = [0.55, 1, 0.78, 0.92, 0.5];
+  return (
+    <div className="flex items-end justify-center gap-1 h-5" aria-hidden="true">
+      {weights.map((w, idx) => {
+        const h = active ? Math.max(4, Math.round(4 + level * w * 16)) : 4;
+        return (
+          <span
+            key={idx}
+            style={{ height: `${h}px` }}
+            className={`w-1 rounded-full transition-[height] duration-100 ease-out ${
+              active ? colorClass : 'bg-white/20'
+            }`}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
+export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
+  presence,
+  myUid,
+  roomId,
+  isSearching,
+  partner,
+  sharedInterest,
+  messages,
+  endedNotice,
+  slangWarning,
+  friendRequestSent,
+  alreadyFriend,
+  wsConnected = true,
+  actionError,
+  otherModeNotice,
+  onJumpToOtherMode,
+  micPermission,
+  onMicPermissionChange,
+  onRegisterSignalHandler,
+  onSendSignal,
+  onStartSearch,
+  onCancelSearch,
+  onSendActivity,
+  onLeaveCall,
+  onAddFriend,
+  onBlockPartner,
+  isMuted,
+  onToggleMute,
+  isSpeakerMuted,
+  onToggleSpeakerMute,
+  isHidden = false,
+}) => {
+  const [vibeId, setVibeId] = useState<ChatVibeId>(loadSavedVibe);
+  const [bursts, setBursts] = useState<BurstItem[]>([]);
+  const [matchPop, setMatchPop] = useState<string | null>(null);
+  const [voiceError, setVoiceError] = useState('');
+  const [connState, setConnState] = useState<'idle' | 'connecting' | 'connected' | 'reconnecting' | 'failed'>('idle');
+  const [partnerMuted, setPartnerMuted] = useState(false);
+  const [localLevel, setLocalLevel] = useState(0);
+  const [remoteLevel, setRemoteLevel] = useState(0);
+  const [callSeconds, setCallSeconds] = useState(0);
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  const [requestingPerm, setRequestingPerm] = useState(false);
+
+  const pcRef = useRef<RTCPeerConnection | null>(null);
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const remoteStreamRef = useRef<MediaStream | null>(null);
+  const remoteAudioRef = useRef<HTMLAudioElement>(null);
+  const stopLocalMeterRef = useRef<(() => void) | null>(null);
+  const stopRemoteMeterRef = useRef<(() => void) | null>(null);
+  const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
+  const pendingSignalsRef = useRef<Array<{ roomId: string; signal: VoiceSignal }>>([]);
+  const activeRoomIdRef = useRef<string | null>(null);
+  const isMutedRef = useRef(isMuted);
+  const isSpeakerMutedRef = useRef(isSpeakerMuted);
+  const onSendSignalRef = useRef(onSendSignal);
+  const onMicPermissionChangeRef = useRef(onMicPermissionChange);
+  const seenReactionIdsRef = useRef<Set<string>>(new Set());
+  const prevPartnerUidRef = useRef<string | null>(null);
+  const burstSeqRef = useRef(0);
+  const gamesEndRef = useRef<HTMLDivElement>(null);
+  const offerSentForRoomRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    isMutedRef.current = isMuted;
+  }, [isMuted]);
+  useEffect(() => {
+    isSpeakerMutedRef.current = isSpeakerMuted;
+  }, [isSpeakerMuted]);
+  useEffect(() => {
+    onSendSignalRef.current = onSendSignal;
+  }, [onSendSignal]);
+  useEffect(() => {
+    onMicPermissionChangeRef.current = onMicPermissionChange;
+  }, [onMicPermissionChange]);
+
+  const parsed = useParsedChatActivities(messages);
+  const vibe = getChatVibeTheme(vibeId);
+
+  const triggerBurst = useCallback((emoji: string) => {
+    const newItems: BurstItem[] = Array.from({ length: 4 }, (_, idx) => ({
+      key: ++burstSeqRef.current,
+      emoji,
+      leftPct: 18 + Math.random() * 64 + (idx - 1.5) * 4,
+      driftPx: (Math.random() - 0.5) * 44,
+    }));
+    setBursts((prev) => [...prev.slice(-14), ...newItems]);
+    const keys = new Set(newItems.map((n) => n.key));
+    window.setTimeout(() => {
+      setBursts((prev) => prev.filter((item) => !keys.has(item.key)));
+    }, 1750);
+  }, []);
+
+  useEffect(() => {
+    for (const r of parsed.reactions) {
+      if (!seenReactionIdsRef.current.has(r.id)) {
+        seenReactionIdsRef.current.add(r.id);
+        if (r.senderUid !== myUid) {
+          triggerBurst(r.emoji);
+        }
+      }
+    }
+  }, [parsed.reactions, myUid, triggerBurst]);
+
+  useEffect(() => {
+    const nextUid = partner?.uid || null;
+    if (nextUid && nextUid !== prevPartnerUidRef.current) {
+      setMatchPop(partner?.nickname || 'Stranger');
+      seenReactionIdsRef.current.clear();
+      const t = window.setTimeout(() => setMatchPop(null), 2400);
+      prevPartnerUidRef.current = nextUid;
+      return () => window.clearTimeout(t);
+    }
+    prevPartnerUidRef.current = nextUid;
+  }, [partner?.uid, partner?.nickname]);
+
+  const activityMessages = useMemo(
+    () => messages.filter((m) => parsed.byMessageId.has(m.id) && !parsed.hiddenIds.has(m.id)),
+    [messages, parsed.byMessageId, parsed.hiddenIds]
+  );
+
+  useEffect(() => {
+    if (!isHidden && activityMessages.length > 0) {
+      gamesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [activityMessages.length, isHidden]);
+
+  // Call duration timer
+  useEffect(() => {
+    if (!partner || connState !== 'connected') {
+      if (!partner) setCallSeconds(0);
+      return;
+    }
+    const id = window.setInterval(() => {
+      setCallSeconds((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [partner, connState]);
+
+  // Sync local mic mute state onto active WebRTC track & notify partner
+  useEffect(() => {
+    const stream = localStreamRef.current;
+    if (stream) {
+      stream.getAudioTracks().forEach((track) => {
+        track.enabled = !isMuted;
+      });
+    }
+    if (activeRoomIdRef.current) {
+      onSendSignalRef.current('mute', isMuted ? '1' : '0', activeRoomIdRef.current);
+    }
+    if (isMuted) setLocalLevel(0);
+  }, [isMuted]);
+
+  // Sync speaker mute onto remote audio element
+  useEffect(() => {
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.muted = isSpeakerMuted;
+      if (!isSpeakerMuted && remoteStreamRef.current) {
+        remoteAudioRef.current.play().then(
+          () => setAutoplayBlocked(false),
+          () => setAutoplayBlocked(true)
+        );
+      }
+    }
+    if (isSpeakerMuted) setRemoteLevel(0);
+  }, [isSpeakerMuted]);
+
+  const cleanupPeer = useCallback(() => {
+    activeRoomIdRef.current = null;
+    offerSentForRoomRef.current = null;
+    pendingIceRef.current = [];
+    pendingSignalsRef.current = [];
+
+    if (stopLocalMeterRef.current) {
+      stopLocalMeterRef.current();
+      stopLocalMeterRef.current = null;
+    }
+    if (stopRemoteMeterRef.current) {
+      stopRemoteMeterRef.current();
+      stopRemoteMeterRef.current = null;
+    }
+    if (pcRef.current) {
+      try {
+        pcRef.current.onicecandidate = null;
+        pcRef.current.ontrack = null;
+        pcRef.current.onconnectionstatechange = null;
+        pcRef.current.oniceconnectionstatechange = null;
+        pcRef.current.close();
+      } catch {
+        // ignore
+      }
+      pcRef.current = null;
+    }
+    stopMediaStream(localStreamRef.current);
+    localStreamRef.current = null;
+    remoteStreamRef.current = null;
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.srcObject = null;
+    }
+    setLocalLevel(0);
+    setRemoteLevel(0);
+    setPartnerMuted(false);
+    setAutoplayBlocked(false);
+    setConnState('idle');
+  }, []);
+
+  const processSingleSignal = useCallback(
+    async (sigRoomId: string, signal: VoiceSignal) => {
+      if (signal.senderUid === myUid) return;
+      if (activeRoomIdRef.current !== sigRoomId) return;
+
+      if (signal.kind === 'mute') {
+        setPartnerMuted(signal.payload === '1');
+        if (signal.payload === '1') setRemoteLevel(0);
+        return;
+      }
+
+      const pc = pcRef.current;
+      if (!pc) {
+        if (pendingSignalsRef.current.length < 60) {
+          pendingSignalsRef.current.push({ roomId: sigRoomId, signal });
+        }
+        return;
+      }
+
+      try {
+        if (signal.kind === 'offer') {
+          const desc = JSON.parse(signal.payload) as RTCSessionDescriptionInit;
+          if (pc.signalingState !== 'stable') {
+            await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+          }
+          await pc.setRemoteDescription(new RTCSessionDescription(desc));
+          const queued = pendingIceRef.current.splice(0);
+          for (const cand of queued) {
+            await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+          }
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          onSendSignalRef.current('answer', JSON.stringify(answer), sigRoomId);
+        } else if (signal.kind === 'answer') {
+          const desc = JSON.parse(signal.payload) as RTCSessionDescriptionInit;
+          if (pc.signalingState === 'have-local-offer') {
+            await pc.setRemoteDescription(new RTCSessionDescription(desc));
+            const queued = pendingIceRef.current.splice(0);
+            for (const cand of queued) {
+              await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+            }
+          }
+        } else if (signal.kind === 'ice') {
+          const cand = JSON.parse(signal.payload) as RTCIceCandidateInit;
+          if (pc.remoteDescription) {
+            await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+          } else {
+            pendingIceRef.current.push(cand);
+          }
+        }
+      } catch (err) {
+        console.debug('WebRTC signal apply skipped:', err);
+      }
+    },
+    [myUid]
+  );
+
+  // Register synchronous lossless signal listener with AppShell
+  useEffect(() => {
+    onRegisterSignalHandler((sigRoomId, signal) => {
+      void processSingleSignal(sigRoomId, signal);
+    });
+    return () => {
+      onRegisterSignalHandler(null);
+    };
+  }, [onRegisterSignalHandler, processSingleSignal]);
+
+  // Initialize P2P WebRTC connection when matched in a Voice Chat room
+  useEffect(() => {
+    if (!roomId || !partner) {
+      cleanupPeer();
+      return;
+    }
+
+    let cancelled = false;
+    activeRoomIdRef.current = roomId;
+    offerSentForRoomRef.current = null;
+    pendingIceRef.current = [];
+    setVoiceError('');
+    setPartnerMuted(false);
+    setCallSeconds(0);
+    setConnState('connecting');
+
+    const isInitiator = myUid < partner.uid;
+
+    const startCall = async () => {
+      await unlockAudioPlayback();
+      const perm = await requestVoicePermissions({ releaseImmediately: false });
+      if (cancelled || activeRoomIdRef.current !== roomId) {
+        stopMediaStream(perm.stream);
+        return;
+      }
+
+      onMicPermissionChangeRef.current(perm.status);
+
+      const pc = new RTCPeerConnection(RTC_CONFIG);
+      pcRef.current = pc;
+
+      if (perm.stream) {
+        localStreamRef.current = perm.stream;
+        perm.stream.getAudioTracks().forEach((track) => {
+          track.enabled = !isMutedRef.current;
+          pc.addTrack(track, perm.stream!);
+        });
+        stopLocalMeterRef.current = attachAudioLevelMeter(perm.stream, (lvl) => {
+          if (!isMutedRef.current) setLocalLevel(lvl);
+          else setLocalLevel(0);
+        });
+      } else {
+        // Receive-only fallback if user denied mic so they can still hear & play games
+        try {
+          pc.addTransceiver('audio', { direction: 'recvonly' });
+        } catch {
+          // ignore
+        }
+        if (perm.error) setVoiceError(perm.error);
+      }
+
+      pc.onicecandidate = (ev) => {
+        if (cancelled || activeRoomIdRef.current !== roomId) return;
+        if (ev.candidate) {
+          onSendSignalRef.current('ice', JSON.stringify(ev.candidate.toJSON()), roomId);
+        }
+      };
+
+      pc.ontrack = (ev) => {
+        if (cancelled || activeRoomIdRef.current !== roomId) return;
+        const stream = ev.streams[0] || new MediaStream([ev.track]);
+        remoteStreamRef.current = stream;
+        if (remoteAudioRef.current) {
+          remoteAudioRef.current.srcObject = stream;
+          remoteAudioRef.current.muted = isSpeakerMutedRef.current;
+          remoteAudioRef.current.play().then(
+            () => setAutoplayBlocked(false),
+            () => setAutoplayBlocked(true)
+          );
+        }
+        if (stopRemoteMeterRef.current) stopRemoteMeterRef.current();
+        stopRemoteMeterRef.current = attachAudioLevelMeter(stream, (lvl) => {
+          setRemoteLevel(lvl);
+        });
+      };
+
+      const updateState = () => {
+        if (cancelled || activeRoomIdRef.current !== roomId) return;
+        const conn = pc.connectionState;
+        const ice = pc.iceConnectionState;
+        if (conn === 'connected' || ice === 'connected' || ice === 'completed') {
+          setConnState('connected');
+          setVoiceError('');
+        } else if (conn === 'failed' || ice === 'failed') {
+          setConnState('failed');
+          setVoiceError('Direct audio connection dropped. Tap Skip to try another student.');
+        } else if (conn === 'disconnected' || ice === 'disconnected') {
+          setConnState('reconnecting');
+        } else if (conn === 'connecting' || conn === 'new' || ice === 'checking' || ice === 'new') {
+          setConnState('connecting');
+        }
+      };
+      pc.onconnectionstatechange = updateState;
+      pc.oniceconnectionstatechange = updateState;
+
+      // Sync initial mute state
+      onSendSignalRef.current('mute', isMutedRef.current ? '1' : '0', roomId);
+
+      // Flush any signals that arrived while awaiting mic permission
+      const buffered = pendingSignalsRef.current.splice(0);
+      for (const item of buffered) {
+        if (item.roomId === roomId) {
+          await processSingleSignal(item.roomId, item.signal);
+        }
+      }
+
+      // Deterministic caller creates the WebRTC SDP Offer (zero race condition / glare)
+      if (isInitiator && offerSentForRoomRef.current !== roomId) {
+        offerSentForRoomRef.current = roomId;
+        try {
+          const offer = await pc.createOffer({ offerToReceiveAudio: true });
+          if (cancelled || activeRoomIdRef.current !== roomId) return;
+          await pc.setLocalDescription(offer);
+          onSendSignalRef.current('offer', JSON.stringify(offer), roomId);
+        } catch (err) {
+          console.error('WebRTC offer error:', err);
+          setVoiceError('Could not start voice connection. Tap Skip to retry.');
+        }
+      }
+    };
+
+    void startCall();
+
+    return () => {
+      cancelled = true;
+      cleanupPeer();
+    };
+  }, [roomId, partner?.uid, myUid, cleanupPeer, processSingleSignal]);
+
+  const handleEnablePermissions = async () => {
+    setRequestingPerm(true);
+    setVoiceError('');
+    try {
+      const res = await requestVoicePermissions({ releaseImmediately: !partner });
+      onMicPermissionChange(res.status);
+      if (res.error) {
+        setVoiceError(res.error);
+      } else if (res.stream && pcRef.current && partner) {
+        stopMediaStream(localStreamRef.current);
+        localStreamRef.current = res.stream;
+        res.stream.getAudioTracks().forEach((track) => {
+          track.enabled = !isMuted;
+          const sender = pcRef.current?.getSenders().find((s) => s.track?.kind === 'audio');
+          if (sender) {
+            void sender.replaceTrack(track);
+          } else {
+            pcRef.current?.addTrack(track, res.stream!);
+          }
+        });
+        if (stopLocalMeterRef.current) stopLocalMeterRef.current();
+        stopLocalMeterRef.current = attachAudioLevelMeter(res.stream, (lvl) => {
+          if (!isMutedRef.current) setLocalLevel(lvl);
+          else setLocalLevel(0);
+        });
+      }
+    } finally {
+      setRequestingPerm(false);
+    }
+  };
+
+  const handleManualAudioUnlock = async () => {
+    await unlockAudioPlayback();
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.muted = isSpeakerMuted;
+      remoteAudioRef.current.play().then(
+        () => setAutoplayBlocked(false),
+        () => setAutoplayBlocked(true)
+      );
+    }
+  };
+
+  const handleChangeVibe = (next: ChatVibeId) => {
+    setVibeId(next);
+    try {
+      window.localStorage.setItem(VIBE_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleStartWithPermission = async () => {
+    if (micPermission === 'prompt') {
+      setRequestingPerm(true);
+      const res = await requestVoicePermissions({ releaseImmediately: true });
+      onMicPermissionChange(res.status);
+      setRequestingPerm(false);
+      if (res.error) setVoiceError(res.error);
+    } else {
+      await unlockAudioPlayback();
+    }
+    onStartSearch();
+  };
+
+  const partnerSubline = (() => {
+    const parts: string[] = [];
+    if (partner?.showUniversity && partner.university) parts.push(partner.university);
+    if (partner?.showInterests && sharedInterest) parts.push(`Shared: ${sharedInterest}`);
+    return parts.length > 0 ? parts.join(' · ') : 'Anonymous student';
+  })();
+
+  const voiceWaiting = presence.voiceWaiting || 0;
+  const connLabel =
+    connState === 'connected'
+      ? `Live voice · ${formatDuration(callSeconds)}`
+      : connState === 'reconnecting'
+        ? 'Reconnecting audio…'
+        : connState === 'failed'
+          ? 'Audio connection lost'
+          : 'Connecting live voice…';
+
+  return (
+    <div className={isHidden ? 'hidden' : 'space-y-5'}>
+      {/* Hidden audio element playing live P2P WebRTC remote stream */}
+      <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
+
+      {/* Header + Live Presence Counters */}
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div>
+          <h1 className="font-display font-extrabold text-2xl sm:text-3xl text-white tracking-tight">
+            Voice Chat
+          </h1>
+          <p className="text-sm text-[#a8b2ca] mt-1">
+            Talk live 1-on-1 anonymously with direct peer-to-peer audio and play games together.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-3 text-xs text-[#c6d0e8] shrink-0">
+          <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/[0.05] border border-white/10 tabular-nums">
+            {wsConnected ? (
+              <>
+                <Users className="w-3.5 h-3.5 text-[#6ee7c2]" />
+                <span className="font-bold text-white">{presence.onlineCount}</span>
+                <span className="text-[#a8b2ca]">online</span>
+              </>
+            ) : (
+              <>
+                <WifiOff className="w-3.5 h-3.5 text-[#ff8eb2]" />
+                <span className="font-bold text-[#ff9fbd]">Offline</span>
+              </>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/[0.05] border border-white/10 tabular-nums">
+            <Clock className="w-3.5 h-3.5 text-[#b7a7ff]" />
+            <span className="font-bold text-white">{wsConnected ? voiceWaiting : 0}</span>
+            <span className="text-[#a8b2ca]">in queue</span>
+          </div>
+        </div>
+      </div>
+
+      {!wsConnected && (
+        <div className="ct-pop-in px-4 py-2.5 rounded-2xl bg-[#ff8eb2]/12 border border-[#ff8eb2]/35 text-xs text-[#ffc4d6] flex items-center gap-2">
+          <WifiOff className="w-3.5 h-3.5 shrink-0" />
+          <span>You are offline — waiting for internet connection…</span>
+        </div>
+      )}
+
+      {(actionError || voiceError) && (
+        <div className="ct-pop-in px-4 py-2.5 rounded-2xl bg-[#ff8eb2]/10 border border-[#ff8eb2]/30 text-xs text-[#ffc4d6] flex flex-wrap items-center justify-between gap-2">
+          <span className="flex items-center gap-2">
+            <ShieldAlert className="w-4 h-4 shrink-0" />
+            <span>{actionError || voiceError}</span>
+          </span>
+          {micPermission !== 'granted' && (
+            <button
+              type="button"
+              onClick={() => void handleEnablePermissions()}
+              disabled={requestingPerm}
+              className="px-3 py-1.5 rounded-lg bg-[#ff8eb2]/25 border border-[#ff8eb2]/45 text-white font-bold hover:bg-[#ff8eb2]/40 transition-colors cursor-pointer"
+            >
+              {requestingPerm ? 'Checking…' : 'Enable Mic'}
+            </button>
+          )}
+        </div>
+      )}
+
+      {otherModeNotice && (
+        <div className="ct-pop-in px-4 py-3 rounded-2xl bg-[#9278ff]/12 border border-[#9278ff]/35 text-xs text-[#e3dcff] flex flex-wrap items-center justify-between gap-2">
+          <span>{otherModeNotice}</span>
+          {onJumpToOtherMode && (
+            <button
+              onClick={onJumpToOtherMode}
+              className="px-3 py-1.5 rounded-lg bg-[#9278ff]/25 border border-[#9278ff]/45 text-white font-bold hover:bg-[#9278ff]/40 transition-colors cursor-pointer"
+            >
+              Return to active chat
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Main Voice Stage */}
+      <div className="relative ct-card rounded-3xl overflow-hidden min-h-[500px] flex flex-col">
+        {matchPop && (
+          <div role="status" aria-live="polite" className="ct-popup-fade pointer-events-none absolute top-16 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-2xl ct-glass-panel shadow-2xl border border-[#6ee7c2]/50 flex items-center gap-2 text-xs font-extrabold text-[#9ef3d5] whitespace-nowrap max-w-[calc(100%-2rem)]">
+            <PhoneCall className="w-4 h-4 text-[#6ee7c2]" />
+            <span>Voice connected with {matchPop}!</span>
+          </div>
+        )}
+
+        {/* Idle State */}
+        {!isSearching && !partner && (
+          <div className={`ct-stage-swap flex-1 flex flex-col items-center justify-center p-8 sm:p-12 text-center ${vibe.stageClass}`}>
+            <div className="relative mb-6">
+              <div className="w-20 h-20 rounded-3xl bg-gradient-to-br from-[#9278ff]/30 via-[#54b8ff]/22 to-[#6ee7c2]/22 border border-white/15 flex items-center justify-center text-[#d5caff] shadow-xl">
+                <Mic className="w-9 h-9" />
+              </div>
+            </div>
+            <h2 className="font-display font-extrabold text-xl sm:text-2xl text-white mb-2">
+              Ready for a live voice chat?
+            </h2>
+            <p className="text-sm text-[#a8b2ca] max-w-md leading-relaxed mb-3">
+              Connect anonymously with another verified Bangladesh university student using direct browser-to-browser audio — zero recording, mute or skip anytime, and play live games while talking.
+            </p>
+            <p className="text-xs text-[#9ef3d5] mb-6 tabular-nums">
+              {voiceWaiting > 0
+                ? `${voiceWaiting} student${voiceWaiting === 1 ? '' : 's'} waiting for Voice Chat`
+                : 'No Google API calls — direct peer-to-peer live voice.'}
+            </p>
+
+            {endedNotice && (
+              <div className="ct-pop-in mb-5 px-4 py-2 rounded-xl bg-white/[0.06] border border-white/12 text-xs text-[#c6d0e8]">
+                {endedNotice}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              {micPermission !== 'granted' && micPermission !== 'unsupported' && (
+                <button
+                  type="button"
+                  onClick={() => void handleEnablePermissions()}
+                  disabled={requestingPerm}
+                  className="inline-flex items-center gap-2 px-5 py-3.5 rounded-2xl text-sm font-bold text-[#e6eaff] bg-white/[0.07] border border-white/15 hover:bg-white/14 transition-colors cursor-pointer"
+                >
+                  {requestingPerm ? <Loader2 className="w-4 h-4 animate-spin" /> : <Volume2 className="w-4 h-4 text-[#6ee7c2]" />}
+                  <span>Allow Mic & Sound</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleStartWithPermission()}
+                disabled={!wsConnected || requestingPerm}
+                className="ct-btn-primary inline-flex items-center gap-2 px-7 py-3.5 rounded-2xl text-sm font-bold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {wsConnected ? <PhoneCall className="w-4 h-4" /> : <WifiOff className="w-4 h-4" />}
+                <span>{wsConnected ? 'Start Voice Match' : 'Offline — reconnect first'}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Searching State */}
+        {isSearching && !partner && (
+          <div className={`ct-stage-swap flex-1 flex flex-col items-center justify-center p-8 sm:p-12 text-center ${vibe.stageClass}`}>
+            <div className="relative flex items-center justify-center mb-6">
+              <span aria-hidden="true" className="ct-pulse-ring absolute w-28 h-28 rounded-full border border-[#6ee7c2]/45" />
+              <div className="relative w-18 h-18 rounded-full bg-[#6ee7c2]/18 border border-[#6ee7c2]/50 flex items-center justify-center">
+                <Mic className="w-8 h-8 text-[#9ef3d5] animate-pulse" />
+              </div>
+            </div>
+            <h2 className="font-display font-extrabold text-xl text-white mb-2">
+              Finding someone to talk with…
+            </h2>
+            <p className="text-sm text-[#a8b2ca] max-w-sm mb-3 leading-relaxed">
+              Waiting for another verified student to join Voice Chat. Keep your mic ready.
+            </p>
+            <div className="text-xs text-[#9ef3d5] tabular-nums mb-6">
+              {voiceWaiting} waiting in voice · {presence.onlineCount} online right now
+            </div>
+            <button
+              type="button"
+              onClick={onCancelSearch}
+              className="px-5 py-2.5 rounded-xl text-xs font-bold text-[#e6eaff] bg-white/[0.06] border border-white/15 hover:bg-white/12 transition-colors cursor-pointer"
+            >
+              Stop searching
+            </button>
+          </div>
+        )}
+
+        {/* Matched Live Voice Call + Interactive Games */}
+        {partner && (
+          <div className="ct-stage-swap flex-1 flex flex-col min-h-0">
+            {/* Call Header */}
+            <div className="px-4 sm:px-5 py-3.5 bg-white/[0.045] border-b border-white/10 flex flex-wrap items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-full bg-gradient-to-br from-[#6ee7c2] to-[#54b8ff] flex items-center justify-center text-[#090f1f] font-extrabold text-sm shrink-0 shadow-md">
+                  {partner.nickname.slice(0, 1).toUpperCase()}
+                </div>
+                <div className="min-w-0">
+                  <div className="text-sm font-bold text-white truncate">{partner.nickname}</div>
+                  <div className="text-[11px] text-[#a8b2ca] truncate">{partnerSubline}</div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                {alreadyFriend ? (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-[#9ef3d5] bg-[#6ee7c2]/15 border border-[#6ee7c2]/30">
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Friends</span>
+                  </span>
+                ) : friendRequestSent ? (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-[#c8baff] bg-[#9278ff]/15 border border-[#9278ff]/30">
+                    Sent
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={onAddFriend}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold text-white bg-[#9278ff]/25 border border-[#9278ff]/40 hover:bg-[#9278ff]/40 transition-colors cursor-pointer"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>Friend</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={onBlockPartner}
+                  title="Block this user"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold text-[#ff8eb2] bg-[#ff8eb2]/10 border border-[#ff8eb2]/25 hover:bg-[#ff8eb2]/20 transition-colors cursor-pointer"
+                >
+                  <Ban className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Block</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Live Voice Arena + Games Feed */}
+            <div className={`relative flex-1 overflow-y-auto ct-scroll p-4 sm:p-5 space-y-4 min-h-[280px] transition-colors duration-300 ${vibe.stageClass}`}>
+              <FloatingReactionsOverlay bursts={bursts} />
+
+              {/* Live Voice Speakers Card */}
+              <div className="rounded-3xl bg-[#0a1226]/78 border border-white/12 p-5 sm:p-6 shadow-xl space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span
+                    className={`inline-flex items-center gap-2 font-bold tabular-nums ${
+                      connState === 'connected'
+                        ? 'text-[#6ee7c2]'
+                        : connState === 'failed'
+                          ? 'text-[#ff8eb2]'
+                          : 'text-[#ffd27a]'
+                    }`}
+                  >
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        connState === 'connected'
+                          ? 'bg-[#6ee7c2]'
+                          : connState === 'failed'
+                            ? 'bg-[#ff8eb2]'
+                            : 'bg-[#ffd27a] animate-pulse'
+                      }`}
+                    />
+                    <span>{connLabel}</span>
+                  </span>
+
+                  {autoplayBlocked && (
+                    <button
+                      type="button"
+                      onClick={() => void handleManualAudioUnlock()}
+                      className="px-3 py-1 rounded-lg bg-[#6ee7c2]/20 border border-[#6ee7c2]/45 text-[#9ef3d5] font-bold cursor-pointer"
+                    >
+                      Tap to turn on sound
+                    </button>
+                  )}
+                </div>
+
+                {/* Two Live Speaker Avatars */}
+                <div className="grid grid-cols-2 gap-4 sm:gap-6 items-center py-2">
+                  {/* You */}
+                  <div className="flex flex-col items-center gap-2.5">
+                    <div className="relative">
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          transform: `scale(${1 + localLevel * 0.28})`,
+                          opacity: !isMuted && localLevel > 0.08 ? 0.65 : 0,
+                        }}
+                        className="pointer-events-none absolute -inset-2 rounded-full bg-[#9278ff]/40 transition-transform duration-100"
+                      />
+                      <div className="relative w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-gradient-to-br from-[#9278ff] to-[#627eff] border-2 border-white/25 flex items-center justify-center text-white font-display font-extrabold text-xl shadow-lg">
+                        You
+                        {isMuted && (
+                          <span className="absolute -bottom-1 -right-1 w-7 h-7 rounded-full bg-[#ff5f8d] border-2 border-[#0a1226] flex items-center justify-center text-white">
+                            <MicOff className="w-3.5 h-3.5" />
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <VoiceLevelBars
+                      level={localLevel}
+                      active={!isMuted && localLevel > 0.05}
+                      colorClass="bg-[#b7a7ff]"
+                    />
+                    <div className="text-xs font-bold text-[#dce4f7]">
+                      {isMuted ? 'Mic muted' : 'Speaking live'}
+                    </div>
+                  </div>
+
+                  {/* Partner */}
+                  <div className="flex flex-col items-center gap-2.5">
+                    <div className="relative">
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          transform: `scale(${1 + remoteLevel * 0.28})`,
+                          opacity: !isSpeakerMuted && !partnerMuted && remoteLevel > 0.08 ? 0.65 : 0,
+                        }}
+                        className="pointer-events-none absolute -inset-2 rounded-full bg-[#6ee7c2]/40 transition-transform duration-100"
+                      />
+                      <div className="relative w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-gradient-to-br from-[#6ee7c2] to-[#54b8ff] border-2 border-white/25 flex items-center justify-center text-[#090f1f] font-display font-extrabold text-2xl shadow-lg">
+                        {partner.nickname.slice(0, 1).toUpperCase()}
+                        {partnerMuted && (
+                          <span className="absolute -bottom-1 -right-1 w-7 h-7 rounded-full bg-[#ff5f8d] border-2 border-[#0a1226] flex items-center justify-center text-white">
+                            <MicOff className="w-3.5 h-3.5" />
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <VoiceLevelBars
+                      level={remoteLevel}
+                      active={!isSpeakerMuted && !partnerMuted && remoteLevel > 0.05}
+                      colorClass="bg-[#6ee7c2]"
+                    />
+                    <div className="text-xs font-bold text-[#dce4f7] truncate max-w-full">
+                      {partnerMuted ? `${partner.nickname} muted` : partner.nickname}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Primary Voice Action Controls */}
+                <div className="flex flex-wrap items-center justify-center gap-2.5 sm:gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={onToggleMute}
+                    aria-pressed={isMuted}
+                    aria-label={isMuted ? 'Unmute microphone' : 'Mute microphone'}
+                    className={`min-h-[48px] px-4 sm:px-5 rounded-2xl text-xs sm:text-sm font-bold inline-flex items-center gap-2 border transition-all cursor-pointer ${
+                      isMuted
+                        ? 'bg-[#ff8eb2]/20 border-[#ff8eb2]/55 text-[#ffc4d6]'
+                        : 'bg-[#9278ff]/25 border-[#9278ff]/55 text-white hover:bg-[#9278ff]/35'
+                    }`}
+                  >
+                    {isMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                    <span>{isMuted ? 'Unmute' : 'Mute'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={onToggleSpeakerMute}
+                    aria-pressed={isSpeakerMuted}
+                    aria-label={isSpeakerMuted ? 'Unmute sound' : 'Mute sound'}
+                    className={`min-h-[48px] px-4 sm:px-5 rounded-2xl text-xs sm:text-sm font-bold inline-flex items-center gap-2 border transition-all cursor-pointer ${
+                      isSpeakerMuted
+                        ? 'bg-[#ffd27a]/20 border-[#ffd27a]/55 text-[#ffe1a6]'
+                        : 'bg-white/[0.08] border-white/15 text-white hover:bg-white/14'
+                    }`}
+                  >
+                    {isSpeakerMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                    <span>{isSpeakerMuted ? 'Sound Off' : 'Sound On'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={onStartSearch}
+                    title="Skip to next student"
+                    className="min-h-[48px] px-4 sm:px-5 rounded-2xl text-xs sm:text-sm font-bold inline-flex items-center gap-2 bg-white/[0.1] border border-white/18 text-white hover:bg-white/[0.18] transition-all cursor-pointer"
+                  >
+                    <SkipForward className="w-4 h-4" />
+                    <span>Skip</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={onLeaveCall}
+                    aria-label="End voice call"
+                    className="min-h-[48px] px-4 sm:px-5 rounded-2xl text-xs sm:text-sm font-bold inline-flex items-center gap-2 bg-[#ff4d7e]/20 border border-[#ff4d7e]/50 text-[#ffc4d6] hover:bg-[#ff4d7e]/35 transition-all cursor-pointer"
+                  >
+                    <PhoneOff className="w-4 h-4" />
+                    <span>End</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Active Games & Custom Prompts Area (while talking!) */}
+              {activityMessages.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-white/12 bg-white/[0.02] px-4 py-5 text-center text-xs text-[#a8b2ca]">
+                  <Sparkles className="w-4 h-4 text-[#b7a7ff] inline mr-1.5" />
+                  Use <b className="text-white">Games &amp; Fun</b> below to play Tic-Tac-Toe, RPS Duel, or drop your own Truth, Dare &amp; Trivia while you talk.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {activityMessages.map((m) => {
+                    const mine = m.senderUid === myUid;
+                    const activity = parsed.byMessageId.get(m.id);
+                    if (!activity) return null;
+                    return (
+                      <div key={m.id} className={`flex ${mine ? 'justify-end' : 'justify-start'}`}>
+                        <ChatActivityMessageCard
+                          activity={activity}
+                          myUid={myUid}
+                          partnerUid={partner.uid}
+                          senderLabel={mine ? 'You' : partner.nickname}
+                          parsed={parsed}
+                          onSendActivity={onSendActivity}
+                          disabled={!wsConnected}
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              <div ref={gamesEndRef} />
+            </div>
+
+            {slangWarning && (
+              <div className="ct-pop-in px-4 py-2 bg-[#ff8eb2]/12 border-t border-[#ff8eb2]/30 flex items-center gap-2 text-xs text-[#ffc4d6] shrink-0">
+                <ShieldAlert className="w-4 h-4 shrink-0" />
+                <span>{slangWarning}</span>
+              </div>
+            )}
+
+            {/* Shared Games, Custom Prompts, Reactions & Vibe Toolbar */}
+            <ChatFunToolbar
+              myUid={myUid}
+              partnerUid={partner.uid}
+              vibeId={vibeId}
+              onChangeVibe={handleChangeVibe}
+              onSendActivity={onSendActivity}
+              onTriggerLocalBurst={triggerBurst}
+              allowGames
+              allowPolls={false}
+              disabled={!wsConnected}
+            />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

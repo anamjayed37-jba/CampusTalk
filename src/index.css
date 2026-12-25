@@ -374,6 +374,21 @@
   animation: ctPageStranger 0.42s cubic-bezier(0.16, 1.08, 0.32, 1) backwards;
 }
 
+/* 3b. Voice Chat: crisp audio-wave arrival */
+@keyframes ctPageVoice {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 18px, 0) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+.ct-page-voice {
+  animation: ctPageVoice 0.38s cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
 /* 4. Interest Chat: elastic spring bloom */
 @keyframes ctPageInterest {
   0% {
@@ -821,6 +836,7 @@
   .ct-page-landing,
   .ct-page-verify,
   .ct-page-stranger,
+  .ct-page-voice,
   .ct-page-interest,
   .ct-page-forums,
   .ct-page-friends,

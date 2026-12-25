@@ -8,6 +8,9 @@ import {
   Menu,
   MessageSquare,
   MessageSquareText,
+  Mic,
+  MicOff,
+  PhoneOff,
   Sparkles,
   User,
   Users,
@@ -39,8 +42,11 @@ import type {
   SessionInfo,
   StrangerMessage,
   StrangerPartner,
+  VoiceSignal,
 } from '../types';
+import type { MicPermissionStatus } from '../lib/voiceMedia';
 import { StrangerChatPanel } from './StrangerChatPanel';
+import { VoiceChatPanel, type VoiceSignalHandler } from './VoiceChatPanel';
 import { InterestChatPanel } from './InterestChatPanel';
 import { UniversityForumsPanel, type ForumLiveEvent } from './UniversityForumsPanel';
 import { FriendsPanel, type DmLiveEvent } from './FriendsPanel';
@@ -49,6 +55,8 @@ import { ProfilePanel } from './ProfilePanel';
 interface AppShellProps {
   profile: PublicProfile;
   sessionInfo: SessionInfo;
+  micPermission: MicPermissionStatus;
+  onMicPermissionChange: (next: MicPermissionStatus) => void;
   onProfileUpdated: (next: PublicProfile) => void;
   onResetSession: () => Promise<void>;
   onBackLanding: () => void;
@@ -57,6 +65,8 @@ interface AppShellProps {
 export const AppShell: React.FC<AppShellProps> = ({
   profile,
   sessionInfo,
+  micPermission,
+  onMicPermissionChange,
   onProfileUpdated,
   onResetSession,
   onBackLanding,
@@ -66,10 +76,11 @@ export const AppShell: React.FC<AppShellProps> = ({
   useBodyScrollLock(mobileNavOpen);
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
 
-  const SECTION_ORDER: AppSection[] = ['global', 'interest', 'forums', 'friends', 'profile'];
+  const SECTION_ORDER: AppSection[] = ['global', 'voice', 'interest', 'forums', 'friends', 'profile'];
   const activeSectionIdx = Math.max(0, SECTION_ORDER.indexOf(section));
   const SECTION_ANIM_CLASS: Record<AppSection, string> = {
     global: 'ct-page-stranger',
+    voice: 'ct-page-voice',
     interest: 'ct-page-interest',
     forums: 'ct-page-forums',
     friends: 'ct-page-friends',
@@ -96,18 +107,23 @@ export const AppShell: React.FC<AppShellProps> = ({
     onlineCount: 1,
     waitingCount: 0,
     globalWaiting: 0,
+    voiceWaiting: 0,
     interestWaiting: 0,
   });
   const [onlineFriendUids, setOnlineFriendUids] = useState<Set<string>>(new Set());
-  const [matchMode, setMatchMode] = useState<'global' | 'interest' | null>(null);
+  const [matchMode, setMatchMode] = useState<'global' | 'voice' | 'interest' | null>(null);
   const [isSearching, setIsSearching] = useState(false);
+  const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
   const [partner, setPartner] = useState<StrangerPartner | null>(null);
   const [sharedInterest, setSharedInterest] = useState('');
   const [strangerMessages, setStrangerMessages] = useState<StrangerMessage[]>([]);
   const [partnerTyping, setPartnerTyping] = useState(false);
   const [endedNotice, setEndedNotice] = useState('');
-  const [endedMode, setEndedMode] = useState<'global' | 'interest' | null>(null);
+  const [endedMode, setEndedMode] = useState<'global' | 'voice' | 'interest' | null>(null);
   const [slangWarning, setSlangWarning] = useState('');
+  const [isVoiceMuted, setIsVoiceMuted] = useState(false);
+  const [isSpeakerMuted, setIsSpeakerMuted] = useState(false);
+  const voiceSignalHandlerRef = useRef<VoiceSignalHandler | null>(null);
   const [reqToast, setReqToast] = useState<FriendRequest | null>(null);
   const reqToastTimerRef = useRef<number | null>(null);
   const seenIncomingIdsRef = useRef<Set<string>>(new Set());
@@ -217,9 +233,10 @@ export const AppShell: React.FC<AppShellProps> = ({
           setIsSearching(false);
           if (!partnerRef.current) setMatchMode(null);
         },
-        onMatchFound: (_roomId, foundMode, foundPartner, shared) => {
+        onMatchFound: (roomId, foundMode, foundPartner, shared) => {
           setIsSearching(false);
           setMatchMode(foundMode);
+          setActiveRoomId(roomId);
           setPartner(foundPartner);
           setSharedInterest(shared || '');
           setStrangerMessages([]);
@@ -228,9 +245,12 @@ export const AppShell: React.FC<AppShellProps> = ({
           setEndedMode(null);
           setSlangWarning('');
           setActionError('');
-          setSection((curr) => (curr === 'global' || curr === 'interest' ? foundMode : curr));
+          setSection((curr) =>
+            curr === 'global' || curr === 'voice' || curr === 'interest' ? foundMode : curr
+          );
         },
         onMatchEnded: (reason) => {
+          setActiveRoomId(null);
           setPartner(null);
           setStrangerMessages([]);
           setIsSearching(false);
@@ -244,7 +264,7 @@ export const AppShell: React.FC<AppShellProps> = ({
               ? 'The other student went offline and left the chat.'
               : reason === 'self_offline'
                 ? 'You went offline and left the chat. Reconnect to internet to chat again.'
-                : 'Conversation ended. Click Find a stranger to meet someone new.'
+                : 'Conversation ended. Start a new match whenever you are ready.'
           );
         },
         onMessage: (msg) => {
@@ -254,6 +274,9 @@ export const AppShell: React.FC<AppShellProps> = ({
             const next = [...prev, msg];
             return next.length > 300 ? next.slice(next.length - 300) : next;
           });
+        },
+        onSignal: (roomId, signal) => {
+          voiceSignalHandlerRef.current?.(roomId, signal);
         },
         onTyping: (isTyping) => {
           setPartnerTyping(isTyping);
@@ -278,19 +301,20 @@ export const AppShell: React.FC<AppShellProps> = ({
     };
   }, [profile.uid]);
 
-  // Verify any open room is still live when switching back into Global or Interest Chat
+  // Verify any open room is still live when switching back into Stranger, Voice, or Interest Chat
   useEffect(() => {
-    if (section === 'global' || section === 'interest') {
+    if (section === 'global' || section === 'voice' || section === 'interest') {
       void rtRef.current?.syncRoomHealth();
     }
   }, [section]);
 
-  const startQueue = useCallback((mode: 'global' | 'interest', interest?: string) => {
+  const startQueue = useCallback((mode: 'global' | 'voice' | 'interest', interest?: string) => {
     if (!wsConnected || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
       setActionError('You are offline. Turn on Wi-Fi or mobile data to find a match.');
       return;
     }
     setActionError('');
+    setActiveRoomId(null);
     setPartner(null);
     setStrangerMessages([]);
     setSlangWarning('');
@@ -311,6 +335,17 @@ export const AppShell: React.FC<AppShellProps> = ({
     void rtRef.current?.sendMessage(text);
   }, []);
 
+  const sendVoiceSignal = useCallback(
+    (kind: VoiceSignal['kind'], payload: string, targetRoomId?: string) => {
+      void rtRef.current?.sendSignal(kind, payload, targetRoomId);
+    },
+    []
+  );
+
+  const registerVoiceSignalHandler = useCallback((handler: VoiceSignalHandler | null) => {
+    voiceSignalHandlerRef.current = handler;
+  }, []);
+
   const sendTyping = useCallback((isTyping: boolean) => {
     void rtRef.current?.sendTyping(isTyping);
   }, []);
@@ -318,13 +353,14 @@ export const AppShell: React.FC<AppShellProps> = ({
   const leaveStrangerChat = useCallback(() => {
     const prevMode = matchMode;
     void rtRef.current?.leaveRoom('left', false);
+    setActiveRoomId(null);
     setPartner(null);
     setStrangerMessages([]);
     setIsSearching(false);
     setPartnerTyping(false);
     setMatchMode(null);
     setEndedMode(prevMode);
-    setEndedNotice('You ended the conversation.');
+    setEndedNotice(prevMode === 'voice' ? 'You ended the voice call.' : 'You ended the conversation.');
   }, [matchMode]);
 
   const sendFriendRequest = useCallback(async () => {
@@ -426,7 +462,7 @@ export const AppShell: React.FC<AppShellProps> = ({
     await onResetSession();
   };
 
-  // Exact 5 sections: 4 at the top + Profile anchored at the bottom
+  // 6 sections: 5 at the top + Profile anchored at the bottom
   const topNavItems: Array<{
     id: AppSection;
     label: string;
@@ -435,6 +471,7 @@ export const AppShell: React.FC<AppShellProps> = ({
     badge?: number;
   }> = [
     { id: 'global', label: 'Stranger Chat', shortLabel: 'Stranger', icon: <Globe className="w-4 h-4" /> },
+    { id: 'voice', label: 'Voice Chat', shortLabel: 'Voice', icon: <Mic className="w-4 h-4" /> },
     { id: 'interest', label: 'Interest Chat', shortLabel: 'Interest', icon: <Sparkles className="w-4 h-4" /> },
     {
       id: 'forums',
@@ -654,6 +691,85 @@ export const AppShell: React.FC<AppShellProps> = ({
           }
         }}
       >
+        {section !== 'voice' && matchMode === 'voice' && partner && (
+          <div className="mb-4 ct-popup-fade rounded-2xl border border-[#6ee7c2]/45 bg-[#0c1a2e]/95 px-4 py-3 flex flex-wrap items-center justify-between gap-2 shadow-xl">
+            <button
+              type="button"
+              onClick={() => setSection('voice')}
+              className="flex items-center gap-2.5 text-left min-w-0 cursor-pointer"
+            >
+              <span className="w-2.5 h-2.5 rounded-full bg-[#6ee7c2] animate-pulse shrink-0" />
+              <span className="text-xs sm:text-sm font-bold text-white truncate">
+                Live Voice Call with {partner.nickname} — Tap to return
+              </span>
+            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setIsVoiceMuted((m) => !m)}
+                aria-label={isVoiceMuted ? 'Unmute mic' : 'Mute mic'}
+                className={`p-2 rounded-xl border text-xs font-bold cursor-pointer ${
+                  isVoiceMuted
+                    ? 'bg-[#ff8eb2]/20 border-[#ff8eb2]/45 text-[#ffc4d6]'
+                    : 'bg-white/[0.08] border-white/15 text-white'
+                }`}
+              >
+                {isVoiceMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+              </button>
+              <button
+                type="button"
+                onClick={leaveStrangerChat}
+                aria-label="End voice call"
+                className="p-2 rounded-xl bg-[#ff4d7e]/20 border border-[#ff4d7e]/45 text-[#ffc4d6] cursor-pointer"
+              >
+                <PhoneOff className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Keep VoiceChatPanel mounted while a live call is active so switching tabs never drops audio */}
+        {(section === 'voice' || (matchMode === 'voice' && partner)) && (
+          <VoiceChatPanel
+            isHidden={section !== 'voice'}
+            presence={presence}
+            myUid={profile.uid}
+            roomId={matchMode === 'voice' ? activeRoomId : null}
+            isSearching={matchMode === 'voice' && isSearching}
+            partner={matchMode === 'voice' ? partner : null}
+            sharedInterest={matchMode === 'voice' ? sharedInterest : ''}
+            messages={matchMode === 'voice' ? strangerMessages : []}
+            endedNotice={endedMode === 'voice' ? endedNotice : ''}
+            slangWarning={matchMode === 'voice' ? slangWarning : ''}
+            friendRequestSent={matchMode === 'voice' && friendRequestSent}
+            alreadyFriend={matchMode === 'voice' && alreadyFriend}
+            wsConnected={wsConnected}
+            actionError={actionError}
+            otherModeNotice={
+              (matchMode === 'global' || matchMode === 'interest') && (isSearching || partner)
+                ? isSearching
+                  ? `You are currently searching in ${matchMode === 'interest' ? 'Interest Chat' : 'Stranger Chat'}. Starting Voice Chat will switch your search.`
+                  : `You have an active ${matchMode === 'interest' ? 'Interest Chat' : 'Stranger Chat'} conversation.`
+                : undefined
+            }
+            onJumpToOtherMode={() => setSection(matchMode === 'interest' ? 'interest' : 'global')}
+            micPermission={micPermission}
+            onMicPermissionChange={onMicPermissionChange}
+            onRegisterSignalHandler={registerVoiceSignalHandler}
+            onSendSignal={sendVoiceSignal}
+            onStartSearch={() => startQueue('voice')}
+            onCancelSearch={cancelQueue}
+            onSendActivity={sendStrangerMessage}
+            onLeaveCall={leaveStrangerChat}
+            onAddFriend={sendFriendRequest}
+            onBlockPartner={() => partner && blockUser(partner.uid, partner.nickname)}
+            isMuted={isVoiceMuted}
+            onToggleMute={() => setIsVoiceMuted((m) => !m)}
+            isSpeakerMuted={isSpeakerMuted}
+            onToggleSpeakerMute={() => setIsSpeakerMuted((m) => !m)}
+          />
+        )}
+
         <div key={section} className={SECTION_ANIM_CLASS[section]}>
         {section === 'global' && (
           <StrangerChatPanel
@@ -674,13 +790,13 @@ export const AppShell: React.FC<AppShellProps> = ({
             wsConnected={wsConnected}
             actionError={actionError}
             otherModeNotice={
-              matchMode === 'interest' && (isSearching || partner)
+              (matchMode === 'interest' || matchMode === 'voice') && (isSearching || partner)
                 ? isSearching
-                  ? 'You are currently searching in Interest Chat. Starting Stranger Chat will switch your search.'
-                  : 'You have an active Interest Chat conversation.'
+                  ? `You are currently searching in ${matchMode === 'voice' ? 'Voice Chat' : 'Interest Chat'}. Starting Stranger Chat will switch your search.`
+                  : `You have an active ${matchMode === 'voice' ? 'Voice Chat call' : 'Interest Chat conversation'}.`
                 : undefined
             }
-            onJumpToOtherMode={() => setSection('interest')}
+            onJumpToOtherMode={() => setSection(matchMode === 'voice' ? 'voice' : 'interest')}
             onStartSearch={() => startQueue('global')}
             onCancelSearch={cancelQueue}
             onSendMessage={sendStrangerMessage}
@@ -707,13 +823,13 @@ export const AppShell: React.FC<AppShellProps> = ({
             wsConnected={wsConnected}
             actionError={actionError}
             otherModeNotice={
-              matchMode === 'global' && (isSearching || partner)
+              (matchMode === 'global' || matchMode === 'voice') && (isSearching || partner)
                 ? isSearching
-                  ? 'You are currently searching in Stranger Chat. Starting Interest Chat will switch your search.'
-                  : 'You have an active Stranger Chat conversation.'
+                  ? `You are currently searching in ${matchMode === 'voice' ? 'Voice Chat' : 'Stranger Chat'}. Starting Interest Chat will switch your search.`
+                  : `You have an active ${matchMode === 'voice' ? 'Voice Chat call' : 'Stranger Chat conversation'}.`
                 : undefined
             }
-            onJumpToOtherMode={() => setSection('global')}
+            onJumpToOtherMode={() => setSection(matchMode === 'voice' ? 'voice' : 'global')}
             onStartQueue={(interest) => startQueue('interest', interest)}
             onCancelSearch={cancelQueue}
             onSendStrangerMessage={sendStrangerMessage}
@@ -788,18 +904,18 @@ export const AppShell: React.FC<AppShellProps> = ({
         </div>
       </main>
 
-      {/* Mobile Bottom Navigation Bar (All 5 Sections + Sliding Active Indicator) */}
+      {/* Mobile Bottom Navigation Bar (All 6 Sections + Sliding Active Indicator) */}
       <nav
         aria-label="Mobile navigation"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-[#0b1224]/[0.97] border-t border-white/12 ct-safe-bottom"
       >
-        <div className="relative grid grid-cols-5 h-16">
+        <div className="relative grid grid-cols-6 h-16">
           <span
             aria-hidden="true"
             style={{ transform: `translate3d(${activeSectionIdx * 100}%, 0, 0)` }}
-            className="pointer-events-none absolute top-0 left-0 w-1/5 flex justify-center transition-transform duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]"
+            className="pointer-events-none absolute top-0 left-0 w-1/6 flex justify-center transition-transform duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]"
           >
-            <span className="w-9 h-[3px] rounded-full bg-gradient-to-r from-[#9278ff] via-[#54b8ff] to-[#6ee7c2]" />
+            <span className="w-8 h-[3px] rounded-full bg-gradient-to-r from-[#9278ff] via-[#54b8ff] to-[#6ee7c2]" />
           </span>
           {(
             [
@@ -835,7 +951,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                       </span>
                     )}
                   </span>
-                  <span className="text-[11px] font-bold leading-none">{item.shortLabel}</span>
+                  <span className="text-[10px] font-bold leading-none truncate max-w-full px-0.5">{item.shortLabel}</span>
                 </button>
               );
             }

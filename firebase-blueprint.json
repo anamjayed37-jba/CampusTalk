@@ -143,7 +143,7 @@
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "nickname": { "type": "string", "minLength": 1, "maxLength": 24 },
         "status": { "type": "string", "enum": ["online", "waiting", "chatting"] },
-        "queueMode": { "type": "string", "enum": ["global", "interest", "none"] },
+        "queueMode": { "type": "string", "enum": ["global", "voice", "interest", "none"] },
         "isBackground": { "type": "boolean" },
         "lastSeenAt": { "type": "string", "format": "date-time" }
       },
@@ -151,7 +151,7 @@
     },
     "LiveQueue": {
       "title": "Global Live Matchmaking Queue",
-      "description": "Anonymous matchmaking entry for Global or same-university Interest Chat (zero PII).",
+      "description": "Anonymous matchmaking entry for Stranger, Voice, or same-university Interest Chat (zero PII).",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -162,7 +162,7 @@
         "interests": { "type": "array", "description": "Visible interests (max 40)." },
         "showUniversityInGlobal": { "type": "boolean" },
         "showInterestsInGlobal": { "type": "boolean" },
-        "mode": { "type": "string", "enum": ["global", "interest"] },
+        "mode": { "type": "string", "enum": ["global", "voice", "interest"] },
         "queueInterest": { "type": "string", "maxLength": 60 },
         "blockedUids": { "type": "array", "description": "Blocked UIDs (max 200)." },
         "lastPartnerUid": { "type": "string", "maxLength": 128 },
@@ -180,7 +180,7 @@
       "type": "object",
       "properties": {
         "participants": { "type": "array", "description": "Exactly 2 distinct browser UIDs." },
-        "mode": { "type": "string", "enum": ["global", "interest"] },
+        "mode": { "type": "string", "enum": ["global", "voice", "interest"] },
         "sharedInterest": { "type": "string", "maxLength": 60 },
         "status": { "type": "string", "enum": ["active", "ended"] },
         "endedBy": { "type": "string", "maxLength": 128 },
@@ -217,6 +217,18 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["senderUid", "senderNickname", "text", "createdAt"]
+    },
+    "LiveRoomSignal": {
+      "title": "WebRTC Voice Chat Signal",
+      "description": "Ephemeral peer-to-peer WebRTC SDP offer/answer, ICE candidate, or mute state signal inside a voice room.",
+      "type": "object",
+      "properties": {
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "kind": { "type": "string", "enum": ["offer", "answer", "ice", "mute"] },
+        "payload": { "type": "string", "minLength": 1, "maxLength": 12000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["senderUid", "kind", "payload", "createdAt"]
     },
     "LiveForumMessage": {
       "title": "Global 24-Hour University Forum Message",
@@ -374,7 +386,11 @@
     },
     "/liveRooms/{roomId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/LiveRoomMessage" },
-      "description": "Messages inside a live 1-on-1 stranger chat room."
+      "description": "Messages and game cards inside a live 1-on-1 stranger or voice chat room."
+    },
+    "/liveRooms/{roomId}/signals/{signalId}": {
+      "schema": { "$ref": "#/entities/LiveRoomSignal" },
+      "description": "Peer-to-peer WebRTC signaling messages for live anonymous voice chat."
     },
     "/liveForums/{slug}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/LiveForumMessage" },
